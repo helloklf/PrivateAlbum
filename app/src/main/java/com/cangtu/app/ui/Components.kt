@@ -36,9 +36,32 @@ val PhotoCategory.badgeColor: Color
         PhotoCategory.OTHER -> Color(0xFF9FA8B8)
     }
 
-/** 网格/详情里的小分类标签：半透明深色胶囊 + 分类色圆点 + 文字 */
+/** 网格里的小分类标签：半透明深色胶囊 + 分类色圆点 + 文字；large=true 用于详情页标题旁的大号标签 */
 @Composable
-fun CategoryBadge(category: PhotoCategory, modifier: Modifier = Modifier) {
+fun CategoryBadge(category: PhotoCategory, modifier: Modifier = Modifier, large: Boolean = false) {
+    if (large) {
+        Row(
+            modifier = modifier
+                .clip(RoundedCornerShape(50))
+                .background(category.badgeColor.copy(alpha = 0.20f))
+                .padding(horizontal = 8.dp, vertical = 1.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            androidx.compose.foundation.layout.Box(
+                modifier = Modifier.size(9.dp).clip(CircleShape).background(category.badgeColor),
+            )
+            Text(
+                text = category.label,
+                color = MaterialTheme.colorScheme.onSurface,
+                fontSize = 13.sp,
+                lineHeight = 18.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+            )
+        }
+        return
+    }
     Row(
         modifier = modifier
             .clip(RoundedCornerShape(6.dp))

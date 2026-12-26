@@ -1,38 +1,72 @@
 package com.cangtu.app.ui
 
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
+import android.provider.MediaStore
+import android.widget.Toast
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.PagerDefaults
+import androidx.compose.foundation.pager.PagerSnapDistance
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogWindowProvider
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import com.cangtu.app.data.PhotoCategory
@@ -42,116 +76,415 @@ import java.util.Date
 import java.util.Locale
 import kotlin.math.roundToInt
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 fun PhotoDetailSheet(
-    photo: PhotoEntity,
+    photos: List<PhotoEntity>,
+    currentMediaId: Long,
     onDismiss: () -> Unit,
-    onSetLabel: (PhotoCategory?) -> Unit,
+    onSetLabel: (mediaId: Long, label: PhotoCategory?) -> Unit,
+    onCurrentChange: (PhotoEntity) -> Unit,
+    onDelete: (PhotoEntity) -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val context = LocalContext.current
+    val configuration = LocalConfiguration.current
+    val isLandscape = configuration.screenWidthDp > configuration.screenHeightDp
+    val startIndex = remember {
+        photos.indexOfFirst { it.mediaId == currentMediaId }.coerceAtLeast(0)
+    }
+    val pagerState = rememberPagerState(initialPage = startIndex) { photos.size }
+    // 快速滑动最多也只切一张，避免甩一下跳过十几张
+    val pagerFling = PagerDefaults.flingBehavior(
+        state = pagerState,
+        pagerSnapDistance = PagerSnapDistance.atMost(1),
+    )
 
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = sheetState) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 28.dp)
-                .verticalScroll(rememberScrollState()),
-        ) {
-            AsyncImage(
-                model = ImageRequest.Builder(context).data(photo.uri).crossfade(true).build(),
-                contentDescription = photo.displayName,
-                contentScale = ContentScale.Fit,
+    // 横滑停稳后通知外层更新选中项（外层按 id 取最新的 PhotoEntity，保证校正/分析结果实时刷新）
+    LaunchedEffect(pagerState, photos.size) {
+        snapshotFlow { pagerState.settledPage }.collect { page ->
+            photos.getOrNull(page)?.let(onCurrentChange)
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        // 横屏时让弹窗铺满屏幕宽度，左右并排才够用
+        sheetMaxWidth = configuration.screenWidthDp.dp,
+        dragHandle = {
+            Box(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 160.dp, max = 340.dp)
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(MaterialTheme.colorScheme.surfaceVariant),
+                    .padding(top = 16.dp, bottom = 10.dp)
+                    .size(width = 32.dp, height = 4.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)),
             )
-            Spacer(Modifier.height(14.dp))
-
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                CategoryBadge(photo.effectiveCategory)
-                Text(
-                    text = if (photo.corrected) {
-                        "模型判为「${photo.machineCategory.label}」，已人工校正"
+        },
+    ) {
+        // 弹窗在独立 Dialog 窗口里，主界面的状态栏隐藏管不到这里；在弹窗窗口里按横竖屏统一隐藏/显示状态栏
+        val dialogView = LocalView.current
+        DisposableEffect(isLandscape) {
+            val dialogWindow = (dialogView.parent as? DialogWindowProvider)?.window
+            if (dialogWindow != null) {
+                val controller = WindowCompat.getInsetsController(dialogWindow, dialogView)
+                val apply = {
+                    if (isLandscape) {
+                        @Suppress("DEPRECATION")
+                        dialogWindow.addFlags(android.view.WindowManager.LayoutParams.FLAG_FULLSCREEN)
+                        controller.systemBarsBehavior =
+                            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                        controller.hide(WindowInsetsCompat.Type.statusBars())
                     } else {
-                        "模型判断：${photo.machineCategory.label}"
-                    },
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                )
+                        @Suppress("DEPRECATION")
+                        dialogWindow.clearFlags(android.view.WindowManager.LayoutParams.FLAG_FULLSCREEN)
+                        controller.show(WindowInsetsCompat.Type.statusBars())
+                    }
+                }
+                apply()
+                // 窗口刚创建时可能还没获得焦点，稍后再应用一次
+                dialogView.post { runCatching { apply() } }
             }
-            Text(
-                text = "置信度 ${(photo.confidence * 100).roundToInt()}%" +
-                    if (photo.error != null) " · 分析出错" else "",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            onDispose { }
+        }
+        HorizontalPager(
+            state = pagerState,
+            flingBehavior = pagerFling,
+            // 固定为屏幕高度的 90%：弹窗顶部贴近但不顶到状态栏
+            modifier = Modifier.fillMaxWidth().fillMaxHeight(0.90f),
+            pageSpacing = 16.dp,
+        ) { page ->
+            val photo = photos.getOrNull(page) ?: return@HorizontalPager
+            val photoUri = remember(photo.uri) { Uri.parse(photo.uri) }
+            var fullPath by remember(photoUri) { mutableStateOf<String?>(null) }
+            LaunchedEffect(photoUri) { fullPath = mediaFullPath(context, photoUri) }
 
-            Spacer(Modifier.height(12.dp))
-            Text("它应该属于（点选即可校正）", style = MaterialTheme.typography.labelLarge)
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.padding(top = 4.dp),
-            ) {
-                PhotoCategory.entries.forEach { category ->
-                    val selected = photo.effectiveCategory == category
-                    FilterChip(
-                        selected = selected,
-                        onClick = {
-                            // 点模型原本的类别 = 认同模型 / 撤销校正
-                            onSetLabel(if (category == photo.machineCategory) null else category)
-                        },
-                        label = { Text(category.label) },
-                        leadingIcon = if (selected) {
-                            { Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(16.dp)) }
-                        } else {
-                            null
-                        },
+            if (isLandscape) {
+                // 横屏：左侧照片，右侧信息 + 操作按钮（可上下滚动）
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 20.dp)
+                        .padding(bottom = 10.dp),
+                ) {
+                    PhotoImageBox(
+                        photo = photo,
+                        context = context,
+                        modifier = Modifier
+                            .weight(1.15f)
+                            .fillMaxHeight()
+                            .padding(vertical = 6.dp),
+                    )
+                    Spacer(Modifier.width(16.dp))
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .verticalScroll(rememberScrollState()),
+                    ) {
+                        PhotoPageInfo(
+                            photo = photo,
+                            page = page,
+                            total = photos.size,
+                            context = context,
+                            fullPath = fullPath,
+                            onSetLabel = onSetLabel,
+                            onDelete = onDelete,
+                        )
+                        Spacer(Modifier.height(4.dp))
+                    }
+                }
+            } else {
+                // 竖屏：图片占满顶部到信息区之间的全部剩余高度，尽量利用空间
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 20.dp)
+                        .padding(bottom = 14.dp),
+                ) {
+                    PhotoCounter(page = page, total = photos.size)
+                    PhotoImageBox(
+                        photo = photo,
+                        context = context,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                            .padding(vertical = 8.dp),
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    PhotoPageInfo(
+                        photo = photo,
+                        page = page,
+                        total = photos.size,
+                        context = context,
+                        fullPath = fullPath,
+                        onSetLabel = onSetLabel,
+                        onDelete = onDelete,
+                        showCounter = false,
                     )
                 }
             }
-            if (photo.corrected) {
-                Text(
-                    "已记为人工校正；点模型原本的类别可撤销。",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.primary,
-                )
-            }
+        }
+    }
+}
 
-            Spacer(Modifier.height(14.dp))
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-            ) {
-                Column(
-                    modifier = Modifier.fillMaxWidth().padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(5.dp),
-                ) {
-                    Text("判断依据", style = MaterialTheme.typography.labelLarge)
-                    photo.reasonsList.forEach { line ->
-                        Text(line, style = MaterialTheme.typography.bodySmall)
-                    }
-                }
-            }
+@Composable
+private fun PhotoCounter(page: Int, total: Int) {
+    if (total <= 1) return
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp),
+        horizontalArrangement = Arrangement.End,
+    ) {
+        Text(
+            text = "${page + 1} / $total",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
 
-            Spacer(Modifier.height(10.dp))
-            Text(
-                "${photo.displayName} · ${photo.width}×${photo.height} · ${formatSize(photo.size)} · ${formatDate(photo.dateModified)}",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+@Composable
+private fun PhotoImageBox(photo: PhotoEntity, context: Context, modifier: Modifier) {
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(MaterialTheme.colorScheme.surfaceVariant),
+    ) {
+        AsyncImage(
+            model = ImageRequest.Builder(context).data(photo.uri).crossfade(true).build(),
+            contentDescription = photo.displayName,
+            contentScale = ContentScale.Fit,
+            modifier = Modifier.fillMaxSize(),
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun PhotoPageInfo(
+    photo: PhotoEntity,
+    page: Int,
+    total: Int,
+    context: Context,
+    fullPath: String?,
+    onSetLabel: (mediaId: Long, label: PhotoCategory?) -> Unit,
+    onDelete: (PhotoEntity) -> Unit,
+    showCounter: Boolean = true,
+) {
+    if (showCounter) PhotoCounter(page = page, total = total)
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        CategoryBadge(photo.effectiveCategory, large = true)
+        Text(
+            text = if (photo.corrected) {
+                "模型判为「${photo.machineCategory.label}」"
+            } else {
+                "模型判断：${photo.machineCategory.label}"
+            },
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.weight(1f),
+        )
+        Text(
+            text = "置信度 ${(photo.confidence * 100).roundToInt()}%" +
+                if (photo.error != null) " · 分析出错" else "",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+        )
+    }
+
+    Spacer(Modifier.height(12.dp))
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        PhotoCategory.entries.forEach { category ->
+            val selected = photo.effectiveCategory == category
+            CompactCategoryChip(
+                label = category.label,
+                selected = selected,
+                onClick = {
+                    // 点模型原本的类别 = 认同模型 / 撤销校正
+                    onSetLabel(photo.mediaId, if (category == photo.machineCategory) null else category)
+                },
             )
-            if (!photo.bucketName.isNullOrBlank()) {
-                Text(
-                    "相册：${photo.bucketName}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+        }
+    }
+    if (photo.corrected) {
+        Spacer(Modifier.height(6.dp))
+        Text(
+            "已记为人工校正；点模型原本的类别可撤销。",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.primary,
+        )
+    }
+
+    Spacer(Modifier.height(14.dp))
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            Text("判断依据", style = MaterialTheme.typography.labelLarge)
+            photo.reasonsList.forEach { line ->
+                Text(line, style = MaterialTheme.typography.bodySmall)
             }
         }
+    }
+
+    Spacer(Modifier.height(10.dp))
+    Text(
+        "${photo.width}×${photo.height} · ${formatSize(photo.size)} · ${formatDate(photo.dateModified)}",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    Text(
+        "位置：${fullPath ?: photo.bucketName ?: photo.displayName}",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+
+    Spacer(Modifier.height(10.dp))
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        val btnPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp)
+        FilledTonalButton(
+            onClick = { setAsWallpaper(context, photo.uri) },
+            contentPadding = btnPadding,
+            modifier = Modifier.height(36.dp),
+        ) {
+            Text("设为壁纸", style = MaterialTheme.typography.labelLarge)
+        }
+        Spacer(Modifier.width(8.dp))
+        OutlinedButton(
+            onClick = { sharePhoto(context, photo.uri) },
+            contentPadding = btnPadding,
+            modifier = Modifier.height(36.dp),
+        ) {
+            Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.width(4.dp))
+            Text("分享", style = MaterialTheme.typography.labelLarge)
+        }
+        Spacer(Modifier.weight(1f))
+        TextButton(
+            onClick = { onDelete(photo) },
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+            colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+            modifier = Modifier.height(36.dp),
+        ) {
+            Icon(Icons.Filled.Delete, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(4.dp))
+            Text("删除", style = MaterialTheme.typography.labelLarge)
+        }
+    }
+}
+
+/** 详情里的小号分类标签：内边距更紧凑，5 个分类尽量一行放完 */
+@Composable
+private fun CompactCategoryChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    val shape = RoundedCornerShape(50)
+    val bg = if (selected) MaterialTheme.colorScheme.primaryContainer else androidx.compose.ui.graphics.Color.Transparent
+    val fg = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
+    val border = if (selected) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+    Surface(
+        onClick = onClick,
+        shape = shape,
+        color = bg,
+        contentColor = fg,
+        border = border,
+        modifier = Modifier.height(30.dp),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (selected) {
+                Icon(
+                    Icons.Filled.Check,
+                    contentDescription = null,
+                    modifier = Modifier.size(13.dp),
+                )
+                Spacer(Modifier.width(3.dp))
+            }
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+    }
+}
+
+/** 调起系统分享面板 */
+private fun sharePhoto(context: Context, uriString: String) {
+    try {
+        val uri = Uri.parse(uriString)
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "image/*"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(Intent.createChooser(intent, "分享照片"))
+    } catch (e: Exception) {
+        Toast.makeText(context, "无法分享：${e.message ?: "未知错误"}", Toast.LENGTH_SHORT).show()
+    }
+}
+
+/** 调起系统设为壁纸界面 */
+private fun setAsWallpaper(context: Context, uriString: String) {
+    try {
+        val uri = Uri.parse(uriString)
+        val intent = Intent(Intent.ACTION_ATTACH_DATA).apply {
+            setDataAndType(uri, "image/*")
+            putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("image/*"))
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(Intent.createChooser(intent, "设为壁纸"))
+    } catch (e: Exception) {
+        Toast.makeText(context, "无法设为壁纸：${e.message ?: "未知错误"}", Toast.LENGTH_SHORT).show()
+    }
+}
+
+/** 查照片在设备上的完整路径（/storage/emulated/0/<相对目录><文件名>） */
+private fun mediaFullPath(context: Context, uri: Uri): String? {
+    return try {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            context.contentResolver.query(
+                uri,
+                arrayOf(MediaStore.MediaColumns.RELATIVE_PATH, MediaStore.MediaColumns.DISPLAY_NAME),
+                null, null, null,
+            )?.use { c ->
+                if (!c.moveToFirst()) return null
+                val rel = c.getString(0) ?: ""
+                val name = c.getString(1) ?: ""
+                if (name.isEmpty()) null else "/storage/emulated/0/$rel$name"
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            context.contentResolver.query(
+                uri,
+                arrayOf(MediaStore.MediaColumns.DATA),
+                null, null, null,
+            )?.use { c -> if (c.moveToFirst()) c.getString(0) else null }
+        }
+    } catch (_: Exception) {
+        null
     }
 }
 

@@ -79,6 +79,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -107,6 +108,7 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import kotlinx.coroutines.launch
 import com.cangtu.app.analysis.AnalysisProgress
 import com.cangtu.app.data.PhotoCategory
 import com.cangtu.app.data.PhotoEntity
@@ -177,7 +179,11 @@ fun AlbumScreen(vm: AlbumViewModel) {
     }
 
     var selectedTab by rememberSaveable { mutableStateOf(0) }
+    val gridState = rememberLazyGridState()
+    val scope = rememberCoroutineScope()
     var selectedId by rememberSaveable { mutableStateOf<Long?>(null) }
+    // 打开详情时冻结的浏览序列（当前筛选结果的 id 顺序），用于详情弹窗左右横滑切换上一张/下一张
+    var detailIds by remember { mutableStateOf<List<Long>>(emptyList()) }
     var showRescanDialog by remember { mutableStateOf(false) }
     var showMenu by remember { mutableStateOf(false) }
 
@@ -276,7 +282,21 @@ fun AlbumScreen(vm: AlbumViewModel) {
         if (selectedTab == 0) photos
         else photos.filter { it.effectiveCategory == PhotoCategory.entries[selectedTab - 1] }
     }
-    val selectedPhoto = photos.firstOrNull { it.mediaId == selectedId }
+    val photoById = remember(photos) { photos.associateBy { it.mediaId } }
+    val selectedPhoto = selectedId?.let { photoById[it] }
+    val detailPhotos = remember(detailIds, photoById) { detailIds.mapNotNull { photoById[it] } }
+    // 关闭详情时，如果最后浏览的照片已经滑出列表可见区域，把列表滚到它所在的位置
+    fun closeDetailAndSyncScroll() {
+        val closingId = selectedId
+        selectedId = null
+        if (closingId != null) {
+            val idx = filtered.indexOfFirst { it.mediaId == closingId }
+            if (idx >= 0) {
+                val visible = gridState.layoutInfo.visibleItemsInfo.any { it.index == idx }
+                if (!visible) scope.launch { gridState.scrollToItem(idx) }
+            }
+        }
+    }
     val granted = hasFull || hasPartial
 
     Scaffold(
@@ -460,6 +480,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
                     }
                     else -> PhotoGrid(
                         photos = filtered,
+                        gridState = gridState,
                         showBadges = selectedTab == 0,
                         selectionMode = inSelection,
                         selectedIds = selectedIds,
@@ -468,6 +489,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
                             if (inSelection) {
                                 selectedIds = if (photo.mediaId in selectedIds) selectedIds - photo.mediaId else selectedIds + photo.mediaId
                             } else {
+                                detailIds = filtered.map { it.mediaId }
                                 selectedId = photo.mediaId
                             }
                         },
@@ -515,9 +537,16 @@ fun AlbumScreen(vm: AlbumViewModel) {
 
     if (selectedPhoto != null && !inSelection) {
         PhotoDetailSheet(
-            photo = selectedPhoto,
-            onDismiss = { selectedId = null },
-            onSetLabel = { vm.setUserLabel(selectedPhoto.mediaId, it) },
+            photos = detailPhotos.ifEmpty { listOf(selectedPhoto) },
+            currentMediaId = selectedPhoto.mediaId,
+            onDismiss = { closeDetailAndSyncScroll() },
+            onSetLabel = { mediaId, label -> vm.setUserLabel(mediaId, label) },
+            onCurrentChange = { selectedId = it.mediaId },
+            onDelete = { photo ->
+                // 先收起详情弹窗，再走统一删除流程（系统回收站弹窗；Android 10 及以下直接删除）
+                selectedId = null
+                startDelete(listOf(photo.mediaId))
+            },
         )
     }
 }
@@ -860,6 +889,7 @@ private fun EmptyView(progress: AnalysisProgress) {
 @Composable
 private fun PhotoGrid(
     photos: List<PhotoEntity>,
+    gridState: LazyGridState,
     showBadges: Boolean,
     selectionMode: Boolean,
     selectedIds: Set<Long>,
@@ -867,14 +897,14 @@ private fun PhotoGrid(
     onPhotoClick: (PhotoEntity) -> Unit,
     onPhotoLongClick: (PhotoEntity) -> Unit,
 ) {
-    val gridState = rememberLazyGridState()
     // 拖拽过程中 Photos 可能变化，用 rememberUpdatedState 让 pointerInput 闭包始终读到最新列表
     val currentPhotos by rememberUpdatedState(photos)
     val horizontalActivate = with(LocalDensity.current) { 22.dp.toPx() }
     // 网格缩略图请求的像素尺寸（读取 MediaStore 缩略图缓存用）
     val thumbSizePx = with(LocalDensity.current) { 144.dp.roundToPx() }
     LazyVerticalGrid(
-        columns = GridCells.Fixed(3),
+        // 自适应列数：竖屏约 3 列，横屏自动多显示几列（格子更小）
+        columns = GridCells.Adaptive(minSize = 112.dp),
         state = gridState,
         modifier = Modifier
             .fillMaxSize()
