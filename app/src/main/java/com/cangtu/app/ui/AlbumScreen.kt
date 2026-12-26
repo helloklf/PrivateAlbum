@@ -236,41 +236,6 @@ fun AlbumScreen(vm: AlbumViewModel) {
         }
     }
 
-    val deleteLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
-        val ids = pendingDeleteIds
-        pendingDeleteIds = emptyList()
-        android.util.Log.i("CangTu", "deleteLauncher result=${result.resultCode} ids=$ids")
-        if (result.resultCode == Activity.RESULT_OK && ids.isNotEmpty()) {
-            vm.completeDelete(ids)
-            selectedIds = emptySet()
-            val msg = if (canTrash) "已将 ${ids.size} 张移入回收站" else "已删除 ${ids.size} 张"
-            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-        } else {
-            Toast.makeText(context, "已取消", Toast.LENGTH_SHORT).show()
-        }
-    }
-
-    fun startDelete(ids: List<Long>) {
-        if (ids.isEmpty()) return
-        android.util.Log.i("CangTu", "startDelete ids=$ids")
-        pendingDeleteIds = ids
-        vm.requestDelete(
-            ids = ids,
-            onSystemConfirm = { sender ->
-                deleteLauncher.launch(IntentSenderRequest.Builder(sender).build())
-            },
-            onResult = { deleted ->
-                pendingDeleteIds = emptyList()
-                if (deleted > 0) {
-                    selectedIds = emptySet()
-                    Toast.makeText(context, "已删除 $deleted 张", Toast.LENGTH_SHORT).show()
-                } else {
-                    Toast.makeText(context, "删除失败", Toast.LENGTH_SHORT).show()
-                }
-            },
-        )
-    }
-
     // 选择状态下按返回键 = 取消选择
     BackHandler(enabled = inSelection) { selectedIds = emptySet() }
 
@@ -297,6 +262,54 @@ fun AlbumScreen(vm: AlbumViewModel) {
             }
         }
     }
+    // 详情里确认删除后：自动切到浏览序列里的下一张；后面没有可切的了才关闭详情弹窗
+    fun advanceAfterDetailDelete(ids: List<Long>) {
+        val cur = selectedId ?: return
+        if (cur !in ids) return
+        val list = detailPhotos
+        val curIdx = list.indexOfFirst { it.mediaId == cur }
+        val next = if (curIdx >= 0) list.drop(curIdx + 1).firstOrNull { it.mediaId !in ids } else null
+        detailIds = detailIds.filter { it !in ids }
+        selectedId = next?.mediaId
+    }
+
+    val deleteLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
+        val ids = pendingDeleteIds
+        pendingDeleteIds = emptyList()
+        android.util.Log.i("CangTu", "deleteLauncher result=${result.resultCode} ids=$ids")
+        if (result.resultCode == Activity.RESULT_OK && ids.isNotEmpty()) {
+            vm.completeDelete(ids)
+            selectedIds = emptySet()
+            advanceAfterDetailDelete(ids)
+            val msg = if (canTrash) "已将 ${ids.size} 张移入回收站" else "已删除 ${ids.size} 张"
+            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+        } else {
+            Toast.makeText(context, "已取消", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun startDelete(ids: List<Long>) {
+        if (ids.isEmpty()) return
+        android.util.Log.i("CangTu", "startDelete ids=$ids")
+        pendingDeleteIds = ids
+        vm.requestDelete(
+            ids = ids,
+            onSystemConfirm = { sender ->
+                deleteLauncher.launch(IntentSenderRequest.Builder(sender).build())
+            },
+            onResult = { deleted ->
+                pendingDeleteIds = emptyList()
+                if (deleted > 0) {
+                    selectedIds = emptySet()
+                    advanceAfterDetailDelete(ids)
+                    Toast.makeText(context, "已删除 $deleted 张", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(context, "删除失败", Toast.LENGTH_SHORT).show()
+                }
+            },
+        )
+    }
+
     val granted = hasFull || hasPartial
 
     Scaffold(
@@ -543,8 +556,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
             onSetLabel = { mediaId, label -> vm.setUserLabel(mediaId, label) },
             onCurrentChange = { selectedId = it.mediaId },
             onDelete = { photo ->
-                // 先收起详情弹窗，再走统一删除流程（系统回收站弹窗；Android 10 及以下直接删除）
-                selectedId = null
+                // 不预先关闭详情弹窗：取消删除留在原处；确认删除后自动切下一张，没得切才收起
                 startDelete(listOf(photo.mediaId))
             },
         )
@@ -761,11 +773,9 @@ private fun PartialAccessBanner(onManage: () -> Unit) {
 @Composable
 private fun ProgressSection(progress: AnalysisProgress) {
     when (progress.phase) {
-        AnalysisProgress.Phase.SCANNING -> Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
-            LinearProgressIndicator(Modifier.fillMaxWidth())
-            Spacer(Modifier.height(4.dp))
-            Text("正在扫描相册…", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
+        // 增量扫描通常一瞬间就完成（从系统弹窗/分享页返回都会触发一次），
+        // 不显示"正在扫描"横幅，避免每次回来界面都闪一下；真有新照片会立刻进入 ANALYZING 显示进度
+        AnalysisProgress.Phase.SCANNING -> Unit
         AnalysisProgress.Phase.ANALYZING -> Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
             val fraction = if (progress.total > 0) progress.done / progress.total.toFloat() else 0f
             LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
