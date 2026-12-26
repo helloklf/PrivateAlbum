@@ -20,18 +20,22 @@ data class MediaItem(
 ) {
     val signature: String get() = "$dateModified:$size:${width}x$height"
 
-    /** 从文件名 / 相册名 / 本机屏幕分辨率看像手机截图 */
+    /** 从文件名 / 相册名 / 分辨率看像手机截图（含微信、微博、QQ 转存后重新压缩过的截图） */
     fun isScreenshotLike(screenWidth: Int, screenHeight: Int): Boolean {
         val bucket = bucketName?.lowercase().orEmpty()
         val name = displayName.lowercase()
         if (bucket.contains("screenshot") || bucket.contains("截屏") || bucket.contains("屏幕截图")) return true
         if (name.startsWith("screenshot") || name.contains("截屏") || name.contains("屏幕截图")) return true
-        if (screenWidth > 0 && screenHeight > 0) {
+        if (screenWidth > 0 && screenHeight > 0 && width > 0 && height > 0) {
             val sw = minOf(screenWidth, screenHeight)
             val sh = maxOf(screenWidth, screenHeight)
             val iw = minOf(width, height)
             val ih = maxOf(width, height)
             if (iw == sw && ih == sh) return true
+            // 竖长图且宽高比接近本机屏幕（±0.08）：转存/压缩过的手机截图
+            val imgRatio = ih.toFloat() / iw
+            val screenRatio = sh.toFloat() / sw
+            if (height > width && iw >= 900 && kotlin.math.abs(imgRatio - screenRatio) <= 0.08f) return true
         }
         return false
     }

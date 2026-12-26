@@ -120,7 +120,19 @@ private val SelectedIdsSaver = listSaver<Set<Long>, Long>(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AlbumScreen(vm: AlbumViewModel) {
-    // 回收站页面（Android 11+）
+    // 隐私相册 / 回收站页面
+    var showPrivateAlbum by rememberSaveable { mutableStateOf(false) }
+    if (showPrivateAlbum) {
+        PrivateAlbumScreen(
+            vm = vm,
+            onBack = {
+                showPrivateAlbum = false
+                // 回到主界面时增量扫描：恢复出来的照片重新入库
+                vm.startAnalysis()
+            },
+        )
+        return
+    }
     var showRecycleBin by rememberSaveable { mutableStateOf(false) }
     if (showRecycleBin && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
         RecycleBinScreen(
@@ -177,6 +189,22 @@ fun AlbumScreen(vm: AlbumViewModel) {
     var showDeleteConfirm by remember { mutableStateOf(false) }
     // 等待系统删除确认弹窗返回的 id
     var pendingDeleteIds by remember { mutableStateOf<List<Long>>(emptyList()) }
+    // 等待系统"修改照片"授权弹窗返回的隐藏 id
+    var pendingHideIds by remember { mutableStateOf<List<Long>>(emptyList()) }
+
+    val hideLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
+        val ids = pendingHideIds
+        pendingHideIds = emptyList()
+        android.util.Log.i("CangTu", "hideLauncher result=${result.resultCode} ids=$ids")
+        if (result.resultCode == Activity.RESULT_OK && ids.isNotEmpty()) {
+            vm.completeHide(ids) { moved, msg ->
+                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                if (moved > 0) selectedIds = emptySet()
+            }
+        } else {
+            Toast.makeText(context, "已取消隐藏", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     val deleteLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
         val ids = pendingDeleteIds
@@ -290,6 +318,21 @@ fun AlbumScreen(vm: AlbumViewModel) {
                                     shadowElevation = 10.dp,
                                     modifier = Modifier.width(232.dp),
                                 ) {
+                                    MenuAction(
+                                        title = "隐私相册",
+                                        subtitle = "已隐藏的照片 · 可查看/恢复",
+                                        icon = {
+                                            Icon(Icons.Filled.Lock, contentDescription = null, modifier = Modifier.size(20.dp))
+                                        },
+                                        onClick = {
+                                            showMenu = false
+                                            showPrivateAlbum = true
+                                        },
+                                    )
+                                    HorizontalDivider(
+                                        modifier = Modifier.padding(horizontal = 16.dp),
+                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                                    )
                                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                                         MenuAction(
                                             title = "回收站",
@@ -338,6 +381,22 @@ fun AlbumScreen(vm: AlbumViewModel) {
                         selectedIds = if (selectedIds.size >= all.size && all.isNotEmpty()) emptySet() else all
                     },
                     onInvert = { selectedIds = filtered.map { it.mediaId }.toSet() - selectedIds },
+                    onHide = {
+                        val ids = selectedIds.toList()
+                        vm.requestHide(
+                            ids = ids,
+                            onSystemConfirm = { sender ->
+                                pendingHideIds = ids
+                                try {
+                                    hideLauncher.launch(IntentSenderRequest.Builder(sender).build())
+                                } catch (e: Exception) {
+                                    pendingHideIds = emptyList()
+                                    Toast.makeText(context, "无法打开系统授权弹窗", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            onError = { msg -> Toast.makeText(context, "隐藏失败：$msg", Toast.LENGTH_SHORT).show() },
+                        )
+                    },
                     onDelete = {
                         // Android 11+：直接走系统"移入回收站"确认弹窗；旧系统才弹自家确认框
                         if (canTrash) startDelete(selectedIds.toList()) else showDeleteConfirm = true
@@ -483,6 +542,7 @@ private fun SelectionBar(
     totalInView: Int,
     onSelectAll: () -> Unit,
     onInvert: () -> Unit,
+    onHide: () -> Unit,
     onDelete: () -> Unit,
     onCancel: () -> Unit,
 ) {
@@ -528,6 +588,12 @@ private fun SelectionBar(
 
             Spacer(Modifier.weight(1f))
 
+            TextButton(
+                onClick = onHide,
+                contentPadding = compact,
+            ) {
+                Text("隐藏", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
+            }
             TextButton(
                 onClick = onDelete,
                 contentPadding = compact,

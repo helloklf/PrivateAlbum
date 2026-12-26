@@ -7,6 +7,7 @@ import coil.ImageLoaderFactory
 import com.cangtu.app.analysis.AnalysisManager
 import com.cangtu.app.analysis.PhotoAnalyzer
 import com.cangtu.app.data.AppDatabase
+import com.cangtu.app.data.ShizukuHelper
 import com.cangtu.app.ui.MediaThumbFetcher
 
 class CangTuApp : Application(), ImageLoaderFactory {
@@ -22,10 +23,12 @@ class CangTuApp : Application(), ImageLoaderFactory {
         super.onCreate()
         // 模型/字段变更时直接重建缓存表（分析结果可重新生成）
         database = Room.databaseBuilder(this, AppDatabase::class.java, "cangtu.db")
+            .addMigrations(AppDatabase.MIGRATION_10_11)
             .fallbackToDestructiveMigration()
             .build()
         analyzer = PhotoAnalyzer(this)
         analysisManager = AnalysisManager(this, database.photoDao(), analyzer)
+        ShizukuHelper.init(this)
     }
 
     /** 全局 Coil ImageLoader：注册 MediaStore 缩略图 Fetcher，网格滚动时不再解原图 */

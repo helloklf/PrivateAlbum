@@ -2,6 +2,7 @@ package com.cangtu.app.ui
 
 import android.content.ContentUris
 import android.content.IntentSender
+import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import android.util.Log
@@ -13,7 +14,11 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import com.cangtu.app.CangTuApp
 import com.cangtu.app.analysis.AnalysisProgress
 import com.cangtu.app.data.PhotoCategory
+import com.cangtu.app.data.HiddenPhotoEntity
 import com.cangtu.app.data.PhotoEntity
+import com.cangtu.app.data.PrivateAlbumManager
+import com.cangtu.app.data.RootHelper
+import com.cangtu.app.data.ShizukuHelper
 import com.cangtu.app.data.ReportExporter
 import com.cangtu.app.data.TrashScanner
 import com.cangtu.app.data.TrashedPhoto
@@ -105,6 +110,85 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
     fun completeDelete(ids: List<Long>) {
         viewModelScope.launch(Dispatchers.IO) {
             ids.chunked(500).forEach { dao.deleteByIds(it) }
+        }
+    }
+
+    // ---------------- 隐私相册（.nomedia 隐藏目录） ----------------
+
+    private val privateAlbum = PrivateAlbumManager(app, dao)
+
+    /** root 是否可用（libsu 探测结果，null 表示还没探测完） */
+    private val _rootAvailable = MutableStateFlow<Boolean?>(null)
+    val rootAvailable: StateFlow<Boolean?> = _rootAvailable.asStateFlow()
+
+    init {
+        // 首次探测会触发 su 授权请求，放后台线程
+        viewModelScope.launch(Dispatchers.IO) { _rootAvailable.value = RootHelper.isRootAvailable() }
+    }
+
+    /** 不弹 SAF 授权就能直接恢复吗（有 root / Shizuku 已授权，或之前已授权过 Pictures 目录） */
+    fun canRestoreDirectly(): Boolean =
+        RootHelper.peek() == true || ShizukuHelper.canUse() || privateAlbum.hasSafTree()
+
+    /** Shizuku 服务是否在运行（可请求授权） */
+    fun hasShizukuService(): Boolean = ShizukuHelper.isBinderAlive()
+
+    /** 请求 Shizuku 授权（主线程，Shizuku 会弹授权框） */
+    fun requestShizukuPermission() = ShizukuHelper.requestPermission()
+
+    val hiddenPhotos: StateFlow<List<HiddenPhotoEntity>> = dao.observeHidden()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    /** 发起隐藏：通过系统"修改这些照片"授权弹窗拿到写权限，界面用 StartIntentSenderForResult 启动 */
+    fun requestHide(ids: List<Long>, onSystemConfirm: (IntentSender) -> Unit, onError: (String) -> Unit) {
+        if (ids.isEmpty()) return
+        viewModelScope.launch {
+            try {
+                val uris = ids.map { ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, it) }
+                val pi = MediaStore.createWriteRequest(app.contentResolver, uris)
+                Log.i(TAG, "requestHide ids=$ids")
+                onSystemConfirm(pi.intentSender)
+            } catch (e: Exception) {
+                Log.w(TAG, "requestHide 失败", e)
+                onError(e.message ?: "无法发起隐藏请求")
+            }
+        }
+    }
+
+    /** 系统授权通过后执行隐藏（挪文件 + 记录原路径 + 删分析记录） */
+    fun completeHide(ids: List<Long>, onResult: (moved: Int, message: String) -> Unit) {
+        viewModelScope.launch {
+            val r = privateAlbum.hide(ids)
+            onResult(r.moved, r.message)
+        }
+    }
+
+    /** 是否已授权 Pictures 目录（SAF，用于恢复时读取隐藏文件） */
+    fun hasSafTree(): Boolean = privateAlbum.hasSafTree()
+
+    fun saveSafTree(uri: Uri) = privateAlbum.saveSafTree(uri)
+
+    /** 给还缺预览图的隐藏照片补生成预览（root 拷贝到缓存后解码缩小），完成后回调补生成数量 */
+    fun ensureHiddenPreviews(onDone: (generated: Int) -> Unit) {
+        viewModelScope.launch {
+            val items = dao.getHidden()
+            val generated = if (items.any { !privateAlbum.previewFile(it.mediaId).exists() }) {
+                privateAlbum.ensurePreviews(items)
+            } else {
+                0
+            }
+            onDone(generated)
+        }
+    }
+
+    /** 把隐藏的照片恢复到原位置，完成后回调移动张数与提示文案 */
+    fun restoreHidden(paths: List<String>, onResult: (moved: Int, message: String) -> Unit) {
+        viewModelScope.launch {
+            val set = paths.toSet()
+            val items = dao.getHidden().filter { it.hiddenPath in set }
+            val r = privateAlbum.restore(items)
+            if (r.moved > 0) startAnalysis()   // 恢复的照片重新扫描入库
+            onResult(r.moved, r.message)
         }
     }
 

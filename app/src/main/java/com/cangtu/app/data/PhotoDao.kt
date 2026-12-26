@@ -31,4 +31,18 @@ interface PhotoDao {
 
     @Query("UPDATE photos SET userLabel = :label, userLabelAt = :at WHERE mediaId = :mediaId")
     suspend fun setUserLabel(mediaId: Long, label: String?, at: Long?)
+
+    // ---- 隐私相册（已隐藏的照片） ----
+
+    @Query("SELECT * FROM hidden_photos ORDER BY hiddenAt DESC")
+    fun observeHidden(): Flow<List<HiddenPhotoEntity>>
+
+    @Query("SELECT * FROM hidden_photos")
+    suspend fun getHidden(): List<HiddenPhotoEntity>
+
+    @Upsert
+    suspend fun upsertHidden(items: List<HiddenPhotoEntity>)
+
+    @Query("DELETE FROM hidden_photos WHERE hiddenPath IN (:paths)")
+    suspend fun deleteHidden(paths: List<String>)
 }

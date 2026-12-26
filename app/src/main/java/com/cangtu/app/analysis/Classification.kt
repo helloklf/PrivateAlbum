@@ -10,6 +10,11 @@ data class ClassificationInput(
     val screenshotHint: Boolean,
     /** 仅当视觉模型给出证件/证书候选时才做了 OCR 关键词校验；其它情况为 null */
     val documentEvidence: DocumentEvidence? = null,
+    /**
+     * 检测到人脸且 CLIP 认为偏动漫时的冲突裁决（实拍/动漫二分类模型）：
+     * true = 动漫插画，false = 实拍照片（人物），null = 不在冲突区（CLIP 不认为像动漫）。
+     */
+    val faceAnimeVerdict: Boolean? = null,
 )
 
 data class Decision(
@@ -27,6 +32,7 @@ data class Decision(
  * 因为零样本模型会把新闻文字截图、二维码海报、包装盒等也判成"证书/文档"。
  *
  * 业务映射：
+ * 置信命中条件：最高匹配度 ≥ 0.9，或最高与次高之差 ≥ 0.5；都不满足则归"其它"。
  * - 证件卡片、证书文书（且 OCR 校验通过）→ 证件照（身份证、护照、银行卡、毕业证、奖状、合同、票据等）
  * - 动漫 → 动漫
  * - 实拍人物（或检测到人脸）→ 人物
@@ -35,14 +41,21 @@ data class Decision(
  */
 object ClassifierLogic {
 
-    /** 动漫概率达到该阈值且为最高类才判为动漫 */
-    const val ANIME_MIN = 0.50f
-    /** 实拍人物概率达到该阈值且为最高类才仅凭模型判为人物 */
-    const val REAL_PERSON_MIN = 0.45f
+    /**
+     * 置信命中条件（适用于所有基于模型概率的类别，未命中则落到"其它"）：
+     * 1) 最高匹配度 ≥ 0.9 直接通过；或
+     * 2) 最高匹配度 - 次高匹配度 ≥ 0.5 也通过（领先足够明显，如 0.8 vs 0.3）。
+     */
+    const val DIRECT_PASS = 0.90f
+    const val MARGIN_PASS = 0.50f
     /** 截图像素/文件名特征 + 界面概率达到该值：即使模型偏向动漫也归为截图 */
     const val SCREENSHOT_UI_MIN = 0.15f
     /** 证件卡片 + 证书文书的概率和达到该值才启动 OCR 校验 */
     const val OCR_TRIGGER_SUM = 0.25f
+
+    /** 最高匹配度 top 与次高匹配度 second 是否满足命中条件 */
+    fun isConfident(top: Float, second: Float): Boolean =
+        top >= DIRECT_PASS || top - second >= MARGIN_PASS - 1e-4f
 
     val CLIP_NAMES: List<String> get() = ClipClassifier.CLASS_NAMES
 
@@ -62,6 +75,10 @@ object ClassifierLogic {
         var topIdx = 0
         for (i in p.indices) if (p[i] > p[topIdx]) topIdx = i
         val topProb = p[topIdx]
+        var secondProb = 0f
+        for (i in p.indices) if (i != topIdx && p[i] > secondProb) secondProb = p[i]
+        // 最高类是否足够可信（≥0.9 或领先次高 ≥0.5）
+        val confident = isConfident(topProb, secondProb)
         val docTop = topIdx == ClipClassifier.IDX_ID_CARD || topIdx == ClipClassifier.IDX_CERTIFICATE
         val ev = input.documentEvidence
 
@@ -96,28 +113,11 @@ object ClassifierLogic {
             return Decision(category, conf, reasons)
         }
 
-        // 3. 动漫：动漫是最高类且过阈值
-        if (topIdx == ClipClassifier.IDX_ANIME && anime >= ANIME_MIN) {
-            // 截图（文件名/相册/分辨率）且界面概率不低：如微博帖、游戏画面截图，不按动漫算
-            if (input.screenshotHint && ui >= SCREENSHOT_UI_MIN) {
-                val reasons = buildList {
-                    add("• 分类线索：截图（界面概率 ${fmt2(ui)} 不低，不按动漫算）")
-                    add("• $clipLine")
-                }
-                return Decision(PhotoCategory.SCREENSHOT, (0.55f + 0.35f * ui).coerceIn(0.55f, 0.90f), reasons)
-            }
-            val reasons = buildList {
-                add("• 分类线索：动漫 / 二次元插画")
-                add("• $clipLine")
-            }
-            return Decision(PhotoCategory.ANIME, anime.coerceIn(0f, 0.99f), reasons)
-        }
-
-        // 4. 界面截图 / 海报图文 很明确时不再走人物/其它：界面类归"截图"，
+        // 3. 界面截图 / 海报图文：最高类且满足置信命中条件（≥0.9 或领先 ≥0.5）。界面类归"截图"，
         //    文图类如果带截图特征（文件名/相册/分辨率）也归"截图"，否则归"其它"。
         //    设计稿里的人像容易被人脸检测误报，但多人合影（faceCount >= 3）仍按人物处理。
         if ((topIdx == ClipClassifier.IDX_UI || topIdx == ClipClassifier.IDX_DOC) &&
-            topProb >= 0.50f && input.faceCount < 3
+            confident && input.faceCount < 3
         ) {
             val isScreenshot = topIdx == ClipClassifier.IDX_UI || input.screenshotHint
             val category = if (isScreenshot) PhotoCategory.SCREENSHOT else PhotoCategory.OTHER
@@ -134,26 +134,79 @@ object ClassifierLogic {
             return Decision(category, (0.60f + 0.35f * topProb).coerceIn(0.55f, 0.95f), reasons)
         }
 
-        // 5. 人物（实拍）：模型判为实拍人物，或检测到人脸
-        val topIsPerson = topIdx == ClipClassifier.IDX_REAL_PERSON && realPerson >= REAL_PERSON_MIN
-        if (topIsPerson || input.faceCount >= 1) {
+        // 4. 检测到人脸：真人照片优先（宝宝/儿童/化妆等真人照片常被零样本模型打成动漫高分，
+        //    实测动漫概率能到 0.9+）；但动漫插画也可能被人脸检测误报，冲突区由实拍/动漫二分类模型裁决：
+        //    faceAnimeVerdict = true → 动漫；false → 人物；null（CLIP 并不认为像动漫）→ 人物。
+        if (input.faceCount >= 1) {
+            if (input.faceAnimeVerdict == true) {
+                // 截图（文件名/相册/分辨率接近屏幕）且界面概率不低：如含表情/头像的聊天、微博截图，不按动漫算
+                if (input.screenshotHint && ui >= SCREENSHOT_UI_MIN) {
+                    val reasons = buildList {
+                        add("• 分类线索：截图（界面概率 ${fmt2(ui)} 不低，不按动漫算）")
+                        add("• $clipLine")
+                    }
+                    return Decision(PhotoCategory.SCREENSHOT, (0.55f + 0.35f * ui).coerceIn(0.55f, 0.90f), reasons)
+                }
+                // 二分类模型倾向动漫，但最终归入动漫仍要满足置信条件（最高 ≥0.9 或领先次高 ≥0.5）
+                if (confident && topIdx == ClipClassifier.IDX_ANIME) {
+                    val reasons = buildList {
+                        add("• 人脸：检测到 ${input.faceCount} 张，但二分类模型判定为动漫插画")
+                        add("• $clipLine")
+                    }
+                    return Decision(PhotoCategory.ANIME, anime.coerceIn(0f, 0.99f), reasons)
+                }
+                val reasons = buildList {
+                    add("• 人脸：检测到 ${input.faceCount} 张，二分类模型倾向动漫，但视觉模型置信不足（动漫 ${fmt2(anime)}，次高 ${fmt2(secondProb)}）")
+                    add("• $clipLine")
+                }
+                val conf = (0.40f + 0.35f * topProb).coerceIn(0.40f, 0.75f)
+                return Decision(PhotoCategory.OTHER, conf, reasons)
+            }
             val reasons = buildList {
-                if (input.faceCount >= 1) add("• 人脸：检测到 ${input.faceCount} 张")
-                else add("• 未检测到人脸，视觉模型判断为实拍人物")
+                add("• 人脸：检测到 ${input.faceCount} 张")
+                if (input.faceAnimeVerdict == false) add("• 二分类模型判定为实拍照片（非动漫）")
                 add("• $clipLine")
             }
-            val conf = maxOf(realPerson, 0.60f + 0.08f * minOf(input.faceCount, 4)).coerceAtMost(0.95f)
-            return Decision(PhotoCategory.PERSON, conf, reasons)
+            var conf = maxOf(realPerson, 0.60f + 0.08f * minOf(input.faceCount, 4))
+            if (input.faceAnimeVerdict == false) conf = maxOf(conf, 0.85f)
+            return Decision(PhotoCategory.PERSON, conf.coerceAtMost(0.95f), reasons)
         }
 
-        // 6. 其它：界面/图文把握不足，或实拍场景与物体；或概率不足阈值
+        // 5. 人物（未检测到人脸）：视觉模型"实拍人物"为最高类且满足置信命中条件
+        val topIsPerson = topIdx == ClipClassifier.IDX_REAL_PERSON && confident
+        if (topIsPerson) {
+            val reasons = buildList {
+                add("• 未检测到人脸，视觉模型判断为实拍人物")
+                add("• $clipLine")
+            }
+            return Decision(PhotoCategory.PERSON, realPerson.coerceIn(0f, 0.95f), reasons)
+        }
+
+        // 5. 动漫：最高类且满足置信命中条件（走到这里说明没有检测到真人脸）
+        if (topIdx == ClipClassifier.IDX_ANIME && confident) {
+            // 截图（文件名/相册/分辨率）且界面概率不低：如微博帖、游戏画面截图，不按动漫算
+            if (input.screenshotHint && ui >= SCREENSHOT_UI_MIN) {
+                val reasons = buildList {
+                    add("• 分类线索：截图（界面概率 ${fmt2(ui)} 不低，不按动漫算）")
+                    add("• $clipLine")
+                }
+                return Decision(PhotoCategory.SCREENSHOT, (0.55f + 0.35f * ui).coerceIn(0.55f, 0.90f), reasons)
+            }
+            val reasons = buildList {
+                add("• 分类线索：动漫 / 二次元插画")
+                add("• $clipLine")
+            }
+            return Decision(PhotoCategory.ANIME, anime.coerceIn(0f, 0.99f), reasons)
+        }
+
+        // 7. 其它：所有类别都没满足置信命中条件（或界面/图文把握不足）
         val clue = when (topIdx) {
             ClipClassifier.IDX_ID_CARD, ClipClassifier.IDX_CERTIFICATE ->
                 "疑似证件 / 证书，但把握不足（${fmt2(docProb)}）"
             ClipClassifier.IDX_UI -> "疑似手机截图 / 界面设计（把握不足）"
-            ClipClassifier.IDX_DOC -> "海报 / 图文 / 文档"
-            ClipClassifier.IDX_ANIME -> "疑似动漫，但概率 ${fmt2(anime)} 未达阈值 ${fmt2(ANIME_MIN)}"
-            ClipClassifier.IDX_REAL_PERSON -> "疑似实拍人物，但概率 ${fmt2(realPerson)} 未达阈值 ${fmt2(REAL_PERSON_MIN)}"
+            ClipClassifier.IDX_DOC -> "海报 / 图文 / 文档（把握不足）"
+            ClipClassifier.IDX_ANIME -> "疑似动漫（${fmt2(anime)}，次高 ${fmt2(secondProb)}），未满足置信条件（≥0.9 或领先≥0.5）"
+            ClipClassifier.IDX_REAL_PERSON -> "疑似实拍人物（${fmt2(realPerson)}，次高 ${fmt2(secondProb)}），未满足置信条件（≥0.9 或领先≥0.5）"
             else -> "实拍场景 / 物体"
         }
         val conf = when (topIdx) {

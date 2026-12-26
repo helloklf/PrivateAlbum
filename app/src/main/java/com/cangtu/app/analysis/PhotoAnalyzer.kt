@@ -27,6 +27,8 @@ class PhotoAnalyzer(context: Context) : AutoCloseable {
     private val appContext = context.applicationContext
     private val clipClassifierHolder = lazy { ClipClassifier(appContext) }
     private val clipClassifier: ClipClassifier by clipClassifierHolder
+    private val animeRealHolder = lazy { AnimeRealClassifier(appContext) }
+    private val animeRealClassifier: AnimeRealClassifier by animeRealHolder
 
     /** 用于判断截图的本机屏幕尺寸 */
     private val screenWidth: Int
@@ -39,10 +41,11 @@ class PhotoAnalyzer(context: Context) : AutoCloseable {
     }
 
     /** 创建一个可在独立线程上运行的分析 worker；用完需 close */
-    fun newWorker(): AnalyzerWorker = AnalyzerWorker(clipClassifier, screenWidth, screenHeight)
+    fun newWorker(): AnalyzerWorker = AnalyzerWorker(clipClassifier, animeRealClassifier, screenWidth, screenHeight)
 
     override fun close() {
         if (clipClassifierHolder.isInitialized()) clipClassifier.close()
+        if (animeRealHolder.isInitialized()) animeRealClassifier.close()
     }
 
     companion object {
@@ -56,6 +59,7 @@ class PhotoAnalyzer(context: Context) : AutoCloseable {
 /** 一个分析 worker：持有自己的 ML Kit 人脸检测器与中文文字识别器，可与其他 worker 并发运行 */
 class AnalyzerWorker internal constructor(
     private val clipClassifier: ClipClassifier,
+    private val animeRealClassifier: AnimeRealClassifier,
     private val screenWidth: Int,
     private val screenHeight: Int,
 ) : AutoCloseable {
@@ -98,12 +102,29 @@ class AnalyzerWorker internal constructor(
 
             val screenshotHint = item.isScreenshotLike(screenWidth, screenHeight)
 
+            // 冲突区：检测到人脸且 CLIP 认为像动漫（真人宝宝照常被打高分；动漫图也会被误检出人脸）。
+            // - CLIP 动漫概率 ≥0.97 且 人物概率 <0.03：极有把握（多为 AI 二次元图），直接判动漫；
+            // - 其余交给二分类模型（实拍 vs 动漫）裁决。
+            val animeP = clipProbs[ClipClassifier.IDX_ANIME]
+            val realPersonP = clipProbs[ClipClassifier.IDX_REAL_PERSON]
+            val faceAnimeVerdict: Boolean? = if (faces.isNotEmpty() && animeP >= 0.50f) {
+                if (animeP >= 0.97f && realPersonP < 0.03f) {
+                    true
+                } else {
+                    val p = withContext(Dispatchers.Default) { animeRealClassifier.animeProbability(bitmap) }
+                    p >= 0.5f
+                }
+            } else {
+                null
+            }
+
             val decision = ClassifierLogic.decide(
                 ClassificationInput(
                     clipProbs = clipProbs,
                     faceCount = faces.size,
                     screenshotHint = screenshotHint,
                     documentEvidence = documentEvidence,
+                    faceAnimeVerdict = faceAnimeVerdict,
                 ),
             )
 

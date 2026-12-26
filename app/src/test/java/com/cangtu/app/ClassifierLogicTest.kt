@@ -29,12 +29,14 @@ class ClassifierLogicTest {
         faceCount: Int = 0,
         screenshotHint: Boolean = false,
         docEvidence: DocumentEvidence? = null,
+        faceAnimeVerdict: Boolean? = null,
     ) = ClassifierLogic.decide(
         ClassificationInput(
             clipProbs = clipProbs,
             faceCount = faceCount,
             screenshotHint = screenshotHint,
             documentEvidence = docEvidence,
+            faceAnimeVerdict = faceAnimeVerdict,
         ),
     )
 
@@ -76,28 +78,115 @@ class ClassifierLogicTest {
 
     @Test
     fun `ocr evidence does not override when doc probability is negligible`() {
-        val d = decide(probs(anime = 0.70f, cert = 0.10f, idCard = 0.05f), docEvidence = evidence(idCardText))
+        val d = decide(probs(anime = 0.95f, cert = 0.03f, idCard = 0.02f), docEvidence = evidence(idCardText))
         assertEquals(PhotoCategory.ANIME, d.category)
     }
 
     @Test
-    fun `anime wins when top and above threshold`() {
+    fun `confidence rule boundary - direct pass at 09 and margin pass at exactly 05`() {
+        assertTrue(ClassifierLogic.isConfident(top = 0.90f, second = 0.60f))
+        // 0.8 vs 0.3：领先 0.5，刚好通过
+        assertTrue(ClassifierLogic.isConfident(top = 0.80f, second = 0.30f))
+        assertFalse(ClassifierLogic.isConfident(top = 0.79f, second = 0.30f))
+        assertFalse(ClassifierLogic.isConfident(top = 0.89f, second = 0.42f))
+    }
+
+    @Test
+    fun `anime wins when top at least 09`() {
         val d = decide(probs(anime = 0.97f, realOther = 0.03f))
         assertEquals(PhotoCategory.ANIME, d.category)
         assertEquals(0.97f, d.confidence, 0.001f)
     }
 
     @Test
-    fun `screenshot with anime tendency becomes screenshot`() {
-        val d = decide(probs(anime = 0.70f, ui = 0.28f, doc = 0.02f), screenshotHint = true)
+    fun `anime passes with clear margin below 09`() {
+        // 动漫 0.80，次高 0.12：领先 0.68 ≥ 0.5 → 通过
+        val d = decide(probs(anime = 0.80f, realPerson = 0.12f, realOther = 0.08f))
+        assertEquals(PhotoCategory.ANIME, d.category)
+    }
+
+    @Test
+    fun `anime without enough margin falls into other`() {
+        // 动漫 0.72，次高 0.26：领先 0.46 < 0.5 且未达 0.9 → 不命中
+        val d = decide(probs(anime = 0.72f, realPerson = 0.26f, realOther = 0.02f))
+        assertEquals(PhotoCategory.OTHER, d.category)
+        assertTrue(d.reasons.first().contains("置信条件"))
+    }
+
+    @Test
+    fun `real photo of a child with high anime score goes to person when tie-breaker says real`() {
+        // 宝宝/儿童照片常被零样本模型以 0.9+ 判成动漫；冲突区由实拍/动漫二分类模型裁决为实拍 → 人物
+        val d = decide(
+            probs(anime = 0.92f, realPerson = 0.06f, realOther = 0.02f),
+            faceCount = 1,
+            faceAnimeVerdict = false,
+        )
+        assertEquals(PhotoCategory.PERSON, d.category)
+    }
+
+    @Test
+    fun `anime illustration with detected face goes to anime when tie-breaker says anime`() {
+        val d = decide(
+            probs(anime = 0.80f, realPerson = 0.15f, realOther = 0.05f),
+            faceCount = 1,
+            faceAnimeVerdict = true,
+        )
+        assertEquals(PhotoCategory.ANIME, d.category)
+        assertTrue(d.reasons.any { it.contains("二分类模型判定为动漫") })
+    }
+
+    @Test
+    fun `tie-breaker anime but clip not confident falls into other`() {
+        // 微博截图：动漫 0.55、界面 0.29、人物 0.14，检测到 2 张脸（表情/头像），二分类模型倾向动漫；
+        // 不满足 0.9/0.5 置信条件且不是截图特征 → 其它
+        val d = decide(
+            probs(anime = 0.55f, ui = 0.29f, realPerson = 0.14f, idCard = 0.02f),
+            faceCount = 2,
+            faceAnimeVerdict = true,
+        )
+        assertEquals(PhotoCategory.OTHER, d.category)
+    }
+
+    @Test
+    fun `tie-breaker anime with screenshot hint and ui goes to screenshot`() {
+        val d = decide(
+            probs(anime = 0.55f, ui = 0.29f, realPerson = 0.14f, idCard = 0.02f),
+            faceCount = 2,
+            screenshotHint = true,
+            faceAnimeVerdict = true,
+        )
         assertEquals(PhotoCategory.SCREENSHOT, d.category)
     }
 
     @Test
-    fun `ui mockup is screenshot`() {
+    fun `face photo where clip does not think anime goes to person`() {
+        val d = decide(probs(anime = 0.20f, realPerson = 0.60f, realOther = 0.20f), faceCount = 1, faceAnimeVerdict = null)
+        assertEquals(PhotoCategory.PERSON, d.category)
+    }
+
+    @Test
+    fun `screenshot with anime tendency becomes screenshot when anime is confident`() {
+        val d = decide(probs(anime = 0.90f, ui = 0.28f, doc = 0.02f), screenshotHint = true)
+        assertEquals(PhotoCategory.SCREENSHOT, d.category)
+    }
+
+    @Test
+    fun `ui mockup at or above 085 is screenshot`() {
         val d = decide(probs(ui = 0.96f, doc = 0.02f, anime = 0.01f, realOther = 0.01f))
         assertEquals(PhotoCategory.SCREENSHOT, d.category)
         assertTrue(d.confidence > 0.9f)
+    }
+
+    @Test
+    fun `ui screenshot passes with clear margin below 09`() {
+        val d = decide(probs(ui = 0.80f, doc = 0.15f, realOther = 0.05f))
+        assertEquals(PhotoCategory.SCREENSHOT, d.category)
+    }
+
+    @Test
+    fun `ui screenshot without enough margin falls into other`() {
+        val d = decide(probs(ui = 0.70f, doc = 0.27f, realOther = 0.03f))
+        assertEquals(PhotoCategory.OTHER, d.category)
     }
 
     @Test
@@ -107,16 +196,10 @@ class ClassifierLogicTest {
     }
 
     @Test
-    fun `poster page is other and screenshot page is screenshot`() {
+    fun `poster page at 085 is other and screenshot page is screenshot`() {
         val docProbs = probs(doc = 0.90f, ui = 0.06f, anime = 0.01f, realOther = 0.03f)
         assertEquals(PhotoCategory.OTHER, decide(docProbs, screenshotHint = false).category)
         assertEquals(PhotoCategory.SCREENSHOT, decide(docProbs, screenshotHint = true).category)
-    }
-
-    @Test
-    fun `doc top below trigger falls into other with hint`() {
-        val d = decide(probs(anime = 0.30f, cert = 0.22f, idCard = 0.02f, realOther = 0.46f))
-        assertEquals(PhotoCategory.OTHER, d.category)
     }
 
     @Test
@@ -126,9 +209,9 @@ class ClassifierLogicTest {
     }
 
     @Test
-    fun `real person from clip even without detected face`() {
-        val d = decide(probs(realPerson = 0.82f, realOther = 0.17f, anime = 0.01f))
-        assertEquals(PhotoCategory.PERSON, d.category)
+    fun `real person from clip needs confidence rule when no face`() {
+        assertEquals(PhotoCategory.PERSON, decide(probs(realPerson = 0.90f, realOther = 0.09f, anime = 0.01f)).category)
+        assertEquals(PhotoCategory.OTHER, decide(probs(realPerson = 0.60f, realOther = 0.39f, anime = 0.01f)).category)
     }
 
     @Test
