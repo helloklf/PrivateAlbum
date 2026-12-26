@@ -56,6 +56,7 @@ object MediaStoreScanner {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             projection += MediaStore.Images.Media.WIDTH
             projection += MediaStore.Images.Media.HEIGHT
+            projection += MediaStore.Images.Media.RELATIVE_PATH
         }
 
         // 排除未完成写入的和已移入系统回收站的照片
@@ -84,11 +85,22 @@ object MediaStoreScanner {
             val bucketCol = c.getColumnIndex(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
             val widthCol = c.getColumnIndex("width")
             val heightCol = c.getColumnIndex("height")
+            val relPathCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                c.getColumnIndex(MediaStore.Images.Media.RELATIVE_PATH)
+            } else {
+                -1
+            }
 
             while (c.moveToNext()) {
                 val id = c.getLong(idCol)
                 val size = c.getLong(sizeCol)
                 if (size <= 0L) continue
+                // 兜底：隐私相册目录里的文件绝不能被重新扫回主相册。
+                // 部分系统（实测 vivo Android 16）会把 ".PrivateAlbum" 改写成 "_.PrivateAlbum" 且仍保留索引。
+                if (relPathCol >= 0) {
+                    val rel = c.getString(relPathCol) ?: ""
+                    if (rel.split('/').any { it == ".PrivateAlbum" || it == "_.PrivateAlbum" }) continue
+                }
                 result += MediaItem(
                     id = id,
                     uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id),

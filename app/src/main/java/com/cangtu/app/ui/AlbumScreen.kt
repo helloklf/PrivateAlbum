@@ -149,6 +149,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
     val context = LocalContext.current
     val photos by vm.photos.collectAsStateWithLifecycle()
     val progress by vm.progress.collectAsStateWithLifecycle()
+    val opProgress by vm.opProgress.collectAsStateWithLifecycle()
 
     var hasFull by remember { mutableStateOf(PermissionUtil.hasFullAccess(context)) }
     var hasPartial by remember { mutableStateOf(PermissionUtil.hasPartialAccess(context)) }
@@ -192,14 +193,37 @@ fun AlbumScreen(vm: AlbumViewModel) {
     // 等待系统"修改照片"授权弹窗返回的隐藏 id
     var pendingHideIds by remember { mutableStateOf<List<Long>>(emptyList()) }
 
+    // 部分系统会把隐藏目录名 .PrivateAlbum 改成 _.PrivateAlbum 且仍保留媒体库索引，
+    // 这时隐藏完成后需要用户授权一次 Pictures 目录，App 才能写入 .nomedia 让其他 App 看不到
+    val nomediaSafLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) {
+            vm.saveSafTree(uri)
+            Toast.makeText(context, "正在完成隐藏设置…", Toast.LENGTH_SHORT).show()
+            vm.ensureNomediaAfterSaf { ok ->
+                val msg = if (ok) "已完成隐藏设置，其他应用看不到这些照片了" else "授权后仍无法写入 .nomedia，隐藏照片可能仍会出现在系统相册"
+                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+            }
+        } else {
+            Toast.makeText(context, "未授权 Pictures 目录，隐藏照片可能仍会出现在系统相册", Toast.LENGTH_LONG).show()
+        }
+    }
+
     val hideLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
         val ids = pendingHideIds
         pendingHideIds = emptyList()
         android.util.Log.i("CangTu", "hideLauncher result=${result.resultCode} ids=$ids")
         if (result.resultCode == Activity.RESULT_OK && ids.isNotEmpty()) {
-            vm.completeHide(ids) { moved, msg ->
+            vm.completeHide(ids) { moved, msg, needsSaf ->
                 Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                 if (moved > 0) selectedIds = emptySet()
+                if (needsSaf) {
+                    val initial = Uri.parse("content://com.android.externalstorage.documents/document/primary%3APictures")
+                    try {
+                        nomediaSafLauncher.launch(initial)
+                    } catch (e: Exception) {
+                        android.util.Log.w("CangTu", "无法打开目录选择器", e)
+                    }
+                }
             }
         } else {
             Toast.makeText(context, "已取消隐藏", Toast.LENGTH_SHORT).show()
@@ -455,6 +479,8 @@ fun AlbumScreen(vm: AlbumViewModel) {
             }
         }
     }
+
+    OpProgressDialog(opProgress)
 
     if (showRescanDialog) {
         AlertDialog(

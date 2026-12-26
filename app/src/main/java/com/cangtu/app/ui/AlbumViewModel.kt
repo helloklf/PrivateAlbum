@@ -31,6 +31,14 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+/** 隐藏/恢复等批量操作的进度（驱动界面上的不可取消进度对话框） */
+data class OpProgress(
+    val active: Boolean = false,
+    val title: String = "",
+    val done: Int = 0,
+    val total: Int = 0,
+)
+
 class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
 
     private val dao = app.database.photoDao()
@@ -155,11 +163,40 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
         }
     }
 
-    /** 系统授权通过后执行隐藏（挪文件 + 记录原路径 + 删分析记录） */
-    fun completeHide(ids: List<Long>, onResult: (moved: Int, message: String) -> Unit) {
+    private val _opProgress = MutableStateFlow(OpProgress())
+    val opProgress: StateFlow<OpProgress> = _opProgress.asStateFlow()
+
+    /**
+     * 系统授权通过后执行隐藏（挪文件 + 记录原路径 + 删分析记录）。
+     * 期间通过 opProgress 上报进度，界面显示"正在隐藏 i / N"进度框直到完成。
+     */
+    fun completeHide(ids: List<Long>, onResult: (moved: Int, message: String, needsSafForNomedia: Boolean) -> Unit) {
         viewModelScope.launch {
-            val r = privateAlbum.hide(ids)
-            onResult(r.moved, r.message)
+            _opProgress.value = OpProgress(active = true, title = "正在隐藏照片", done = 0, total = ids.size)
+            val r = try {
+                privateAlbum.hide(ids) { done, total ->
+                    _opProgress.value = _opProgress.value.copy(done = done, total = total)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "completeHide 失败", e)
+                PrivateAlbumManager.OpResult(0, ids.size, "隐藏失败：${e.message ?: "未知错误"}")
+            } finally {
+                _opProgress.value = OpProgress()
+            }
+            onResult(r.moved, r.message, r.needsSafForNomedia)
+        }
+    }
+
+    /** 授权 Pictures 目录后的收尾：给已有隐藏照片补 .nomedia 并重扫媒体库（回调是否成功） */
+    fun ensureNomediaAfterSaf(onDone: (ok: Boolean) -> Unit) {
+        viewModelScope.launch {
+            val ok = try {
+                privateAlbum.ensureNomediaForHidden()
+            } catch (e: Exception) {
+                Log.w(TAG, "ensureNomediaAfterSaf 失败", e)
+                false
+            }
+            onDone(ok)
         }
     }
 
@@ -181,12 +218,22 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
         }
     }
 
-    /** 把隐藏的照片恢复到原位置，完成后回调移动张数与提示文案 */
+    /** 把隐藏的照片恢复到原位置，期间上报进度，完成后回调移动张数与提示文案 */
     fun restoreHidden(paths: List<String>, onResult: (moved: Int, message: String) -> Unit) {
         viewModelScope.launch {
-            val set = paths.toSet()
-            val items = dao.getHidden().filter { it.hiddenPath in set }
-            val r = privateAlbum.restore(items)
+            _opProgress.value = OpProgress(active = true, title = "正在恢复照片", done = 0, total = paths.size)
+            val r = try {
+                val set = paths.toSet()
+                val items = dao.getHidden().filter { it.hiddenPath in set }
+                privateAlbum.restore(items) { done, total ->
+                    _opProgress.value = _opProgress.value.copy(done = done, total = total)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "restoreHidden 失败", e)
+                PrivateAlbumManager.OpResult(0, paths.size, "恢复失败：${e.message ?: "未知错误"}")
+            } finally {
+                _opProgress.value = OpProgress()
+            }
             if (r.moved > 0) startAnalysis()   // 恢复的照片重新扫描入库
             onResult(r.moved, r.message)
         }

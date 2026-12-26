@@ -93,6 +93,7 @@ private val HiddenPathsSaver = listSaver<Set<String>, String>(
 fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
     val context = LocalContext.current
     val items by vm.hiddenPhotos.collectAsStateWithLifecycle()
+    val opProgress by vm.opProgress.collectAsStateWithLifecycle()
 
     var selectedPaths by rememberSaveable(stateSaver = HiddenPathsSaver) { mutableStateOf(emptySet<String>()) }
     val inSelection = selectedPaths.isNotEmpty()
@@ -298,6 +299,8 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
             }
         }
     }
+
+    OpProgressDialog(opProgress)
 
     if (showShizukuDialog) {
         AlertDialog(

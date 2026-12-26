@@ -9,6 +9,7 @@ import java.io.File
  * Shizuku UserService：运行在 Shizuku 的特权进程（root 或 shell uid）。
  * 用最简 Binder 协议（等价于 AIDL 生成代码，避免 AIDL 生成源在 Kotlin 编译里不可见的问题）：
  *   transaction MOVE_BACK：入参 (hiddenPath, originalPath) → 返回最终落盘路径或 null。
+ *   transaction TOUCH：入参 (path) → 父目录存在时创建空文件（用于写 .nomedia），返回是否成功。
  * 方法体是纯 Kotlin File API，不涉及 shell 命令。
  */
 class FileMoverService : Binder() {
@@ -21,6 +22,14 @@ class FileMoverService : Binder() {
             val result = moveBack(hiddenPath, originalPath)
             reply?.writeNoException()
             reply?.writeString(result)
+            return true
+        }
+        if (code == TRANSACTION_TOUCH) {
+            data.enforceInterface(DESCRIPTOR)
+            val path = data.readString()
+            val ok = touch(path)
+            reply?.writeNoException()
+            reply?.writeInt(if (ok) 1 else 0)
             return true
         }
         return super.onTransact(code, data, reply, flags)
@@ -56,14 +65,49 @@ class FileMoverService : Binder() {
         }
     }
 
+    /** 创建空文件（不创建父目录）；文件已存在或创建成功返回 true */
+    private fun touch(path: String?): Boolean {
+        if (path.isNullOrEmpty()) return false
+        return try {
+            val f = File(path)
+            if (f.exists()) {
+                true
+            } else {
+                val parent = f.parentFile
+                if (parent == null || !parent.isDirectory) false else f.createNewFile()
+            }
+        } catch (e: Throwable) {
+            false
+        }
+    }
+
     companion object {
         const val DESCRIPTOR = "com.cangtu.app.IFileMover"
         const val TRANSACTION_MOVE_BACK = IBinder.FIRST_CALL_TRANSACTION + 0
+        const val TRANSACTION_TOUCH = IBinder.FIRST_CALL_TRANSACTION + 1
     }
 }
 
 /** 客户端代理：通过 Binder.transact 调用 Shizuku 特权进程里的 [FileMoverService] */
 class FileMoverProxy(private val remote: IBinder) {
+
+    /** 在特权进程里创建空文件（父目录必须已存在）；成功返回 true */
+    fun touch(path: String): Boolean {
+        val data = Parcel.obtain()
+        val reply = Parcel.obtain()
+        return try {
+            data.writeInterfaceToken(FileMoverService.DESCRIPTOR)
+            data.writeString(path)
+            if (!remote.transact(FileMoverService.TRANSACTION_TOUCH, data, reply, 0)) return false
+            reply.readException()
+            reply.readInt() != 0
+        } catch (e: Throwable) {
+            false
+        } finally {
+            reply.recycle()
+            data.recycle()
+        }
+    }
 
     /** 返回最终落盘路径；失败返回 null */
     fun moveBack(hiddenPath: String, originalPath: String): String? {
