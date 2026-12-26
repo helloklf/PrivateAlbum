@@ -1,0 +1,147 @@
+package com.cangtu.app.analysis
+
+import android.content.ContentResolver
+import android.content.Context
+import android.util.Log
+import com.cangtu.app.data.MediaItem
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.face.FaceDetection
+import com.google.mlkit.vision.face.FaceDetectorOptions
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
+
+/**
+ * 单张照片分析流水线：
+ * 解码 -> 人脸检测（ML Kit，只需要数量）-> MobileCLIP 零样本分类
+ * -> 证件/证书候选时用中文 OCR 做关键词校验 -> 融合判定
+ *
+ * [PhotoAnalyzer] 本身只持有共享的 CLIP 模型（ONNX Runtime 的 Session.run 线程安全）；
+ * 多线程分析时每个线程通过 [newWorker] 拿到自己的 [AnalyzerWorker]（各自持有 ML Kit 检测器/识别器实例）。
+ */
+class PhotoAnalyzer(context: Context) : AutoCloseable {
+
+    private val appContext = context.applicationContext
+    private val clipClassifierHolder = lazy { ClipClassifier(appContext) }
+    private val clipClassifier: ClipClassifier by clipClassifierHolder
+
+    /** 用于判断截图的本机屏幕尺寸 */
+    private val screenWidth: Int
+    private val screenHeight: Int
+
+    init {
+        val dm = appContext.resources.displayMetrics
+        screenWidth = dm.widthPixels
+        screenHeight = dm.heightPixels
+    }
+
+    /** 创建一个可在独立线程上运行的分析 worker；用完需 close */
+    fun newWorker(): AnalyzerWorker = AnalyzerWorker(clipClassifier, screenWidth, screenHeight)
+
+    override fun close() {
+        if (clipClassifierHolder.isInitialized()) clipClassifier.close()
+    }
+
+    companion object {
+        /** 分析用位图长边上限：足够人脸检测与风格判断，又控制内存与耗时 */
+        const val MAX_SIDE = 1024
+        /** OCR 用的位图长边上限：证件上的小字需要更高的分辨率 */
+        const val OCR_MAX_SIDE = 2048
+    }
+}
+
+/** 一个分析 worker：持有自己的 ML Kit 人脸检测器与中文文字识别器，可与其他 worker 并发运行 */
+class AnalyzerWorker internal constructor(
+    private val clipClassifier: ClipClassifier,
+    private val screenWidth: Int,
+    private val screenHeight: Int,
+) : AutoCloseable {
+
+    private val faceDetector = FaceDetection.getClient(
+        FaceDetectorOptions.Builder()
+            // 用 ACCURATE 模式才能检出多人合影里的所有脸（只需要数量，关掉关键点和轮廓后开销不大）
+            .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_ACCURATE)
+            .setLandmarkMode(FaceDetectorOptions.LANDMARK_MODE_NONE)
+            .setContourMode(FaceDetectorOptions.CONTOUR_MODE_NONE)
+            .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_NONE)
+            .setMinFaceSize(0.08f)
+            .build(),
+    )
+
+    private val textRecognizer = TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
+
+    suspend fun analyze(resolver: ContentResolver, item: MediaItem): AnalysisResult {
+        val bitmap = withContext(Dispatchers.IO) { BitmapLoader.decode(resolver, item.uri, PhotoAnalyzer.MAX_SIDE) }
+            ?: return AnalysisResult.error("无法解码图片")
+        try {
+            val image = InputImage.fromBitmap(bitmap, 0)
+            val faces = faceDetector.process(image).await()
+
+            val w = bitmap.width
+            val h = bitmap.height
+            val imgW = if (item.width > 0) item.width else w
+            val imgH = if (item.height > 0) item.height else h
+
+            val clipProbs = withContext(Dispatchers.Default) { clipClassifier.classify(bitmap) }
+
+            // 证件/证书候选才跑 OCR 关键词校验（OCR 较慢，且用更高分辨率重解码以看清证件上的小字）
+            val docSum = clipProbs[ClipClassifier.IDX_ID_CARD] + clipProbs[ClipClassifier.IDX_CERTIFICATE]
+            val documentEvidence: DocumentEvidence? = if (docSum >= ClassifierLogic.OCR_TRIGGER_SUM) {
+                val text = recognizeText(resolver, item)
+                DocumentKeywords.evaluate(text)
+            } else {
+                null
+            }
+
+            val screenshotHint = item.isScreenshotLike(screenWidth, screenHeight)
+
+            val decision = ClassifierLogic.decide(
+                ClassificationInput(
+                    clipProbs = clipProbs,
+                    faceCount = faces.size,
+                    screenshotHint = screenshotHint,
+                    documentEvidence = documentEvidence,
+                ),
+            )
+
+            return AnalysisResult(
+                category = decision.category,
+                confidence = decision.confidence,
+                reasons = decision.reasons,
+                faceCount = faces.size,
+                animeScore = clipProbs[ClipClassifier.IDX_ANIME],
+                realScore = 1f - clipProbs[ClipClassifier.IDX_ANIME],
+                clipProbs = clipProbs.toList(),
+                aspectRatio = if (imgH > 0) imgW.toFloat() / imgH else 0f,
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    /** OCR：失败不影响主流程（当作没识别到文字，校验不通过） */
+    private suspend fun recognizeText(resolver: ContentResolver, item: MediaItem): String {
+        val ocrBitmap = withContext(Dispatchers.IO) { BitmapLoader.decode(resolver, item.uri, PhotoAnalyzer.OCR_MAX_SIDE) }
+            ?: return ""
+        return try {
+            textRecognizer.process(InputImage.fromBitmap(ocrBitmap, 0)).await().text
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w("CangTu", "OCR 失败：${item.displayName}", e)
+            ""
+        } finally {
+            ocrBitmap.recycle()
+        }
+    }
+
+    override fun close() {
+        faceDetector.close()
+        textRecognizer.close()
+    }
+}

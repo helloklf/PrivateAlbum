@@ -1,0 +1,73 @@
+{
+  "order": [
+    "动漫",
+    "截图UI",
+    "图文海报",
+    "实拍人物",
+    "实拍其它",
+    "证件卡片",
+    "证书文书"
+  ],
+  "prompts": {
+    "动漫": [
+      "an anime illustration",
+      "an anime girl illustration",
+      "an anime key visual",
+      "a manga page with black and white drawing",
+      "a drawing of a cartoon character",
+      "a chibi anime character illustration",
+      "a digital painting of an anime character",
+      "a 2d anime style artwork"
+    ],
+    "截图UI": [
+      "a screenshot of a smartphone app user interface",
+      "a mobile app screen capture",
+      "a user interface design mockup",
+      "a screenshot of a web page",
+      "a screenshot of a chat conversation or social media post",
+      "a phone screenshot showing an app menu or settings"
+    ],
+    "图文海报": [
+      "a poster with text and graphics",
+      "an infographic chart with text",
+      "a product label or sticker",
+      "a magazine or book cover",
+      "a printed advertisement or flyer"
+    ],
+    "实拍人物": [
+      "a photograph of a real person",
+      "a selfie photograph of a real person",
+      "a real life portrait photo of a human",
+      "a candid photo of people taken by a camera",
+      "a photo of a baby"
+    ],
+    "实拍其它": [
+      "a photograph of a landscape",
+      "a photograph of food",
+      "a photograph of an everyday object",
+      "a photograph of a building or street",
+      "a photo of a screen or electronics device taken by camera",
+      "a photograph of plants or animals"
+    ],
+    "证件卡片": [
+      "a photo of an ID card",
+      "a photo of a chinese resident identity card",
+      "a photo of a passport",
+      "a photo of a driver's license",
+      "a photo of a bank card or credit card",
+      "a photo of a social security card or health insurance card",
+      "a photo of a work badge or student ID card",
+      "a photo of a membership card or access card"
+    ],
+    "证书文书": [
+      "a photo of a paper certificate with a red stamp",
+      "a photo of a graduation certificate or diploma",
+      "a photo of an award certificate or honor certificate",
+      "a photo of a contract on paper",
+      "a photo of a business license",
+      "a photo of a paper receipt or invoice",
+      "a photo of a property certificate or title deed",
+      "a photo of a stamped official document on paper"
+    ]
+  }
+}

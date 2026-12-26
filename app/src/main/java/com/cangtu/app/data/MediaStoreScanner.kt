@@ -1,0 +1,103 @@
+package com.cangtu.app.data
+
+import android.content.ContentUris
+import android.content.Context
+import android.net.Uri
+import android.os.Build
+import android.provider.MediaStore
+
+/** 相册中的一张图片（来自 MediaStore） */
+data class MediaItem(
+    val id: Long,
+    val uri: Uri,
+    val displayName: String,
+    val bucketName: String?,
+    val dateModified: Long,
+    val dateTaken: Long,
+    val size: Long,
+    val width: Int,
+    val height: Int,
+) {
+    val signature: String get() = "$dateModified:$size:${width}x$height"
+
+    /** 从文件名 / 相册名 / 本机屏幕分辨率看像手机截图 */
+    fun isScreenshotLike(screenWidth: Int, screenHeight: Int): Boolean {
+        val bucket = bucketName?.lowercase().orEmpty()
+        val name = displayName.lowercase()
+        if (bucket.contains("screenshot") || bucket.contains("截屏") || bucket.contains("屏幕截图")) return true
+        if (name.startsWith("screenshot") || name.contains("截屏") || name.contains("屏幕截图")) return true
+        if (screenWidth > 0 && screenHeight > 0) {
+            val sw = minOf(screenWidth, screenHeight)
+            val sh = maxOf(screenWidth, screenHeight)
+            val iw = minOf(width, height)
+            val ih = maxOf(width, height)
+            if (iw == sw && ih == sh) return true
+        }
+        return false
+    }
+}
+
+object MediaStoreScanner {
+
+    /** 查询设备相册中的全部图片，按修改时间倒序。需要已获得相册读取权限。 */
+    fun queryImages(context: Context): List<MediaItem> {
+        val projection = mutableListOf(
+            MediaStore.Images.Media._ID,
+            MediaStore.Images.Media.DISPLAY_NAME,
+            MediaStore.Images.Media.DATE_MODIFIED,
+            MediaStore.Images.Media.DATE_TAKEN,
+            MediaStore.Images.Media.SIZE,
+            MediaStore.Images.Media.BUCKET_DISPLAY_NAME,
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            projection += MediaStore.Images.Media.WIDTH
+            projection += MediaStore.Images.Media.HEIGHT
+        }
+
+        // 排除未完成写入的和已移入系统回收站的照片
+        val selectionParts = ArrayList<String>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            selectionParts += "${MediaStore.MediaColumns.IS_PENDING} = 0"
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            selectionParts += "${MediaStore.MediaColumns.IS_TRASHED} = 0"
+        }
+        val selection = selectionParts.joinToString(" AND ").ifEmpty { null }
+
+        val result = ArrayList<MediaItem>()
+        context.contentResolver.query(
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+            projection.toTypedArray(),
+            selection,
+            null,
+            "${MediaStore.Images.Media.DATE_MODIFIED} DESC",
+        )?.use { c ->
+            val idCol = c.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
+            val nameCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.DISPLAY_NAME)
+            val modifiedCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.DATE_MODIFIED)
+            val takenCol = c.getColumnIndex(MediaStore.Images.Media.DATE_TAKEN)
+            val sizeCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.SIZE)
+            val bucketCol = c.getColumnIndex(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
+            val widthCol = c.getColumnIndex("width")
+            val heightCol = c.getColumnIndex("height")
+
+            while (c.moveToNext()) {
+                val id = c.getLong(idCol)
+                val size = c.getLong(sizeCol)
+                if (size <= 0L) continue
+                result += MediaItem(
+                    id = id,
+                    uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id),
+                    displayName = c.getString(nameCol) ?: "IMG_$id",
+                    bucketName = if (bucketCol >= 0) c.getString(bucketCol) else null,
+                    dateModified = c.getLong(modifiedCol) * 1000L,
+                    dateTaken = if (takenCol >= 0) c.getLong(takenCol) else 0L,
+                    size = size,
+                    width = if (widthCol >= 0) c.getInt(widthCol) else 0,
+                    height = if (heightCol >= 0) c.getInt(heightCol) else 0,
+                )
+            }
+        }
+        return result
+    }
+}

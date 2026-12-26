@@ -1,0 +1,972 @@
+package com.cangtu.app.ui
+
+import android.app.Activity
+import android.net.Uri
+import android.os.Build
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.border
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyGridItemInfo
+import androidx.compose.foundation.lazy.grid.LazyGridState
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import com.cangtu.app.analysis.AnalysisProgress
+import com.cangtu.app.data.PhotoCategory
+import com.cangtu.app.data.PhotoEntity
+
+/** Set<Long> 的 rememberSaveable 保存器 */
+private val SelectedIdsSaver = listSaver<Set<Long>, Long>(
+    save = { it.toList() },
+    restore = { it.toSet() },
+)
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun AlbumScreen(vm: AlbumViewModel) {
+    // 回收站页面（Android 11+）
+    var showRecycleBin by rememberSaveable { mutableStateOf(false) }
+    if (showRecycleBin && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        RecycleBinScreen(
+            vm = vm,
+            onBack = {
+                showRecycleBin = false
+                // 回到主界面时做一次增量扫描：从回收站恢复的照片会重新分析入库
+                vm.startAnalysis()
+            },
+        )
+        return
+    }
+
+    val context = LocalContext.current
+    val photos by vm.photos.collectAsStateWithLifecycle()
+    val progress by vm.progress.collectAsStateWithLifecycle()
+
+    var hasFull by remember { mutableStateOf(PermissionUtil.hasFullAccess(context)) }
+    var hasPartial by remember { mutableStateOf(PermissionUtil.hasPartialAccess(context)) }
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
+        hasFull = PermissionUtil.hasFullAccess(context)
+        hasPartial = PermissionUtil.hasPartialAccess(context)
+    }
+    val permissions = remember { PermissionUtil.requiredPermissions() }
+
+    // 首次进入自动申请权限
+    LaunchedEffect(Unit) {
+        if (!PermissionUtil.hasFullAccess(context) && !PermissionUtil.hasPartialAccess(context)) {
+            launcher.launch(permissions)
+        }
+    }
+    // 拿到权限后自动开始（增量）分析
+    LaunchedEffect(hasFull, hasPartial) {
+        if (hasFull || hasPartial) vm.startAnalysis()
+    }
+    // 从系统设置/其他页面回来时刷新权限并检查新照片
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        hasFull = PermissionUtil.hasFullAccess(context)
+        hasPartial = PermissionUtil.hasPartialAccess(context)
+        if (hasFull || hasPartial) vm.startAnalysis()
+    }
+
+    var selectedTab by rememberSaveable { mutableStateOf(0) }
+    var selectedId by rememberSaveable { mutableStateOf<Long?>(null) }
+    var showRescanDialog by remember { mutableStateOf(false) }
+    var showMenu by remember { mutableStateOf(false) }
+
+    // ---- 多选状态 ----
+    val selectedIdsState = rememberSaveable(stateSaver = SelectedIdsSaver) { mutableStateOf(emptySet<Long>()) }
+    var selectedIds by selectedIdsState
+    val inSelection = selectedIds.isNotEmpty()
+    val canTrash = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+    // 仅 Android 10 及以下（不支持系统回收站）才用自家确认框
+    var showDeleteConfirm by remember { mutableStateOf(false) }
+    // 等待系统删除确认弹窗返回的 id
+    var pendingDeleteIds by remember { mutableStateOf<List<Long>>(emptyList()) }
+
+    val deleteLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
+        val ids = pendingDeleteIds
+        pendingDeleteIds = emptyList()
+        android.util.Log.i("CangTu", "deleteLauncher result=${result.resultCode} ids=$ids")
+        if (result.resultCode == Activity.RESULT_OK && ids.isNotEmpty()) {
+            vm.completeDelete(ids)
+            selectedIds = emptySet()
+            val msg = if (canTrash) "已将 ${ids.size} 张移入回收站" else "已删除 ${ids.size} 张"
+            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+        } else {
+            Toast.makeText(context, "已取消", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun startDelete(ids: List<Long>) {
+        if (ids.isEmpty()) return
+        android.util.Log.i("CangTu", "startDelete ids=$ids")
+        pendingDeleteIds = ids
+        vm.requestDelete(
+            ids = ids,
+            onSystemConfirm = { sender ->
+                deleteLauncher.launch(IntentSenderRequest.Builder(sender).build())
+            },
+            onResult = { deleted ->
+                pendingDeleteIds = emptyList()
+                if (deleted > 0) {
+                    selectedIds = emptySet()
+                    Toast.makeText(context, "已删除 $deleted 张", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(context, "删除失败", Toast.LENGTH_SHORT).show()
+                }
+            },
+        )
+    }
+
+    // 选择状态下按返回键 = 取消选择
+    BackHandler(enabled = inSelection) { selectedIds = emptySet() }
+
+    val counts = remember(photos) {
+        PhotoCategory.entries.associateWith { c -> photos.count { it.effectiveCategory == c } }
+    }
+    val correctedCount = remember(photos) { photos.count { it.corrected } }
+    val filtered = remember(photos, selectedTab) {
+        if (selectedTab == 0) photos
+        else photos.filter { it.effectiveCategory == PhotoCategory.entries[selectedTab - 1] }
+    }
+    val selectedPhoto = photos.firstOrNull { it.mediaId == selectedId }
+    val granted = hasFull || hasPartial
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = {
+                    Column {
+                        if (inSelection) {
+                            Text("已选 ${selectedIds.size} 张", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                            Text(
+                                text = "点按照片，或横向滑动框选 / 取消",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        } else {
+                            Text("藏图", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                            val subtitle = when {
+                                !granted -> "需要相册权限才能分析照片"
+                                progress.isBusy && photos.isEmpty() -> "正在离线分析…"
+                                progress.isBusy -> "正在离线分析 ${progress.done}/${progress.total}"
+                                photos.isNotEmpty() -> buildString {
+                                    append("离线分析 · ${photos.size} 张")
+                                    if (correctedCount > 0) append(" · 已校正 $correctedCount 张")
+                                }
+                                else -> "本地离线分析，不联网"
+                            }
+                            Text(
+                                text = subtitle,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                },
+                actions = {
+                    if (inSelection) {
+                        IconButton(onClick = { selectedIds = emptySet() }) {
+                            Icon(Icons.Filled.Close, contentDescription = "取消选择")
+                        }
+                    } else {
+                        if (granted && photos.isNotEmpty()) {
+                            Box {
+                                FilledTonalIconButton(
+                                    onClick = { showMenu = true },
+                                    modifier = Modifier.padding(end = 4.dp).size(40.dp),
+                                    colors = IconButtonDefaults.filledTonalIconButtonColors(
+                                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    ),
+                                ) {
+                                    Icon(Icons.Filled.Settings, contentDescription = "设置", modifier = Modifier.size(20.dp))
+                                }
+                                DropdownMenu(
+                                    expanded = showMenu,
+                                    onDismissRequest = { showMenu = false },
+                                    shape = RoundedCornerShape(18.dp),
+                                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    tonalElevation = 0.dp,
+                                    shadowElevation = 10.dp,
+                                    modifier = Modifier.width(232.dp),
+                                ) {
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                        MenuAction(
+                                            title = "回收站",
+                                            subtitle = "恢复或彻底删除照片",
+                                            icon = {
+                                                Icon(Icons.Filled.Delete, contentDescription = null, modifier = Modifier.size(20.dp))
+                                            },
+                                            onClick = {
+                                                showMenu = false
+                                                showRecycleBin = true
+                                            },
+                                        )
+                                        HorizontalDivider(
+                                            modifier = Modifier.padding(horizontal = 16.dp),
+                                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                                        )
+                                    }
+                                    MenuAction(
+                                        title = if (progress.isBusy) "正在分析…" else "重新分析",
+                                        subtitle = if (progress.isBusy) "识别进行中，请稍候" else "重新识别全部照片",
+                                        icon = {
+                                            Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(20.dp))
+                                        },
+                                        enabled = !progress.isBusy,
+                                        onClick = {
+                                            showMenu = false
+                                            showRescanDialog = true
+                                        },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surface),
+            )
+        },
+        bottomBar = {
+            if (inSelection) {
+                SelectionBar(
+                    count = selectedIds.size,
+                    totalInView = filtered.size,
+                    // 全选：未全选时全选当前分组，已全选时清空（退出选择）
+                    onSelectAll = {
+                        val all = filtered.map { it.mediaId }.toSet()
+                        selectedIds = if (selectedIds.size >= all.size && all.isNotEmpty()) emptySet() else all
+                    },
+                    onInvert = { selectedIds = filtered.map { it.mediaId }.toSet() - selectedIds },
+                    onDelete = {
+                        // Android 11+：直接走系统"移入回收站"确认弹窗；旧系统才弹自家确认框
+                        if (canTrash) startDelete(selectedIds.toList()) else showDeleteConfirm = true
+                    },
+                    onCancel = { selectedIds = emptySet() },
+                )
+            }
+        },
+    ) { padding ->
+        Column(Modifier.fillMaxSize().padding(padding)) {
+            if (!granted) {
+                PermissionView(
+                    onRequest = { launcher.launch(permissions) },
+                    onOpenSettings = { PermissionUtil.openAppSettings(context) },
+                )
+            } else {
+                if (hasPartial) {
+                    PartialAccessBanner(onManage = { launcher.launch(permissions) })
+                }
+                ProgressSection(progress)
+                if (photos.isNotEmpty()) {
+                    CategoryTabs(
+                        total = photos.size,
+                        counts = counts,
+                        selected = selectedTab,
+                        onSelect = {
+                            // 切换分组时清空选择，避免误删不在当前视野里的照片
+                            selectedIds = emptySet()
+                            selectedTab = it
+                        },
+                    )
+                }
+                when {
+                    photos.isEmpty() -> EmptyView(progress)
+                    filtered.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text("这个分组里还没有照片", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    else -> PhotoGrid(
+                        photos = filtered,
+                        showBadges = selectedTab == 0,
+                        selectionMode = inSelection,
+                        selectedIds = selectedIds,
+                        selectedIdsState = selectedIdsState,
+                        onPhotoClick = { photo ->
+                            if (inSelection) {
+                                selectedIds = if (photo.mediaId in selectedIds) selectedIds - photo.mediaId else selectedIds + photo.mediaId
+                            } else {
+                                selectedId = photo.mediaId
+                            }
+                        },
+                        onPhotoLongClick = { photo ->
+                            selectedIds = selectedIds + photo.mediaId
+                        },
+                    )
+                }
+            }
+        }
+    }
+
+    if (showRescanDialog) {
+        AlertDialog(
+            onDismissRequest = { showRescanDialog = false },
+            title = { Text("重新分析全部照片？") },
+            text = { Text("将对相册中 ${photos.size} 张照片重新运行识别，已有的人工校正会保留。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    showRescanDialog = false
+                    vm.startAnalysis(force = true)
+                }) { Text("重新分析") }
+            },
+            dismissButton = { TextButton(onClick = { showRescanDialog = false }) { Text("取消") } },
+        )
+    }
+
+    if (showDeleteConfirm && selectedIds.isNotEmpty() && !canTrash) {
+        val n = selectedIds.size
+        AlertDialog(
+            onDismissRequest = { showDeleteConfirm = false },
+            title = { Text("删除 $n 张照片？") },
+            text = { Text("当前系统不支持回收站，照片将从设备中永久删除，无法恢复。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    showDeleteConfirm = false
+                    startDelete(selectedIds.toList())
+                }) { Text("删除", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { showDeleteConfirm = false }) { Text("取消") } },
+        )
+    }
+
+    if (selectedPhoto != null && !inSelection) {
+        PhotoDetailSheet(
+            photo = selectedPhoto,
+            onDismiss = { selectedId = null },
+            onSetLabel = { vm.setUserLabel(selectedPhoto.mediaId, it) },
+        )
+    }
+}
+
+/** 设置菜单里的一项：图标 + 标题 + 说明 */
+@Composable
+private fun MenuAction(
+    title: String,
+    subtitle: String,
+    icon: @Composable () -> Unit,
+    onClick: () -> Unit,
+    enabled: Boolean = true,
+) {
+    val contentColor = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+    DropdownMenuItem(
+        text = {
+            Column {
+                Text(title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium, color = contentColor)
+                Text(
+                    subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (enabled) MaterialTheme.colorScheme.onSurfaceVariant else contentColor,
+                )
+            }
+        },
+        leadingIcon = {
+            CompositionLocalProvider(LocalContentColor provides if (enabled) MaterialTheme.colorScheme.primary else contentColor) {
+                icon()
+            }
+        },
+        enabled = enabled,
+        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 4.dp),
+        onClick = onClick,
+    )
+}
+
+private enum class CheckState { NONE, PARTIAL, ALL }
+
+/**
+ * 多选状态下的底部操作栏（紧凑样式）：
+ * 左侧「☑ 全选」（当前分组已全选时打勾，部分选中显示横杠，点击切换）与「反选」；
+ * 右侧「删除」「取消」，取消放在最右边。
+ * 删除在 Android 11+ 上走系统"移入回收站"弹窗。
+ */
+@Composable
+private fun SelectionBar(
+    count: Int,
+    totalInView: Int,
+    onSelectAll: () -> Unit,
+    onInvert: () -> Unit,
+    onDelete: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    val checkState = when {
+        count <= 0 -> CheckState.NONE
+        count >= totalInView -> CheckState.ALL
+        else -> CheckState.PARTIAL
+    }
+    Surface(tonalElevation = 3.dp, shadowElevation = 10.dp) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 6.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            val compact = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+
+            // 全选：复选框样式，点击在"全选 / 清空"之间切换
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .clickable(onClick = onSelectAll)
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                CheckBoxGlyph(state = checkState)
+                Text("全选", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurface)
+            }
+            // 反选：半填充方块图标 + 文字
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .clickable(onClick = onInvert)
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                InvertGlyph(color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("反选", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+
+            Spacer(Modifier.weight(1f))
+
+            TextButton(
+                onClick = onDelete,
+                contentPadding = compact,
+            ) {
+                Text("删除", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.SemiBold)
+            }
+            TextButton(
+                onClick = onCancel,
+                contentPadding = compact,
+            ) {
+                Text("取消", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+    }
+}
+
+/** 18dp 复选框图形：未选=空心圆角方框，部分选中=实心+横杠，全选=实心+对勾 */
+@Composable
+private fun CheckBoxGlyph(state: CheckState) {
+    val primary = MaterialTheme.colorScheme.primary
+    val onPrimary = MaterialTheme.colorScheme.onPrimary
+    when (state) {
+        CheckState.NONE -> Canvas(Modifier.size(18.dp)) {
+            val stroke = 1.7.dp.toPx()
+            drawRoundRect(
+                color = primary.copy(alpha = 0.7f),
+                topLeft = Offset(stroke / 2, stroke / 2),
+                size = Size(size.width - stroke, size.height - stroke),
+                cornerRadius = CornerRadius(4.dp.toPx()),
+                style = Stroke(stroke),
+            )
+        }
+        CheckState.PARTIAL, CheckState.ALL -> Box(
+            modifier = Modifier.size(18.dp).clip(RoundedCornerShape(4.dp)).background(primary),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (state == CheckState.ALL) {
+                Icon(Icons.Filled.Check, contentDescription = null, tint = onPrimary, modifier = Modifier.size(13.dp))
+            } else {
+                Box(Modifier.size(width = 8.dp, height = 2.dp).clip(RoundedCornerShape(1.dp)).background(onPrimary))
+            }
+        }
+    }
+}
+
+/** 18dp 反选图形：左边实心、右边空心的圆角方块 */
+@Composable
+private fun InvertGlyph(color: Color) {
+    Canvas(Modifier.size(18.dp)) {
+        val stroke = 1.6.dp.toPx()
+        val radius = CornerRadius(4.dp.toPx())
+        clipRect(right = size.width / 2f) {
+            drawRoundRect(color = color, cornerRadius = radius)
+        }
+        drawRoundRect(
+            color = color,
+            topLeft = Offset(stroke / 2, stroke / 2),
+            size = Size(size.width - stroke, size.height - stroke),
+            cornerRadius = radius,
+            style = Stroke(stroke),
+        )
+    }
+}
+
+@Composable
+private fun PermissionView(onRequest: () -> Unit, onOpenSettings: () -> Unit) {
+    Column(
+        modifier = Modifier.fillMaxSize().padding(horizontal = 32.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center,
+    ) {
+        Icon(
+            Icons.Filled.Lock,
+            contentDescription = null,
+            modifier = Modifier.size(56.dp),
+            tint = MaterialTheme.colorScheme.primary,
+        )
+        Spacer(Modifier.height(16.dp))
+        Text("藏图需要读取你的相册", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+        Spacer(Modifier.height(8.dp))
+        Text(
+            "照片只在手机本地分析，应用不申请网络权限，照片不会离开设备。",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+        )
+        Spacer(Modifier.height(24.dp))
+        Button(onClick = onRequest) { Text("授权访问相册") }
+        TextButton(onClick = onOpenSettings) { Text("去系统设置开启") }
+    }
+}
+
+@Composable
+private fun PartialAccessBanner(onManage: () -> Unit) {
+    Surface(color = MaterialTheme.colorScheme.tertiaryContainer, contentColor = MaterialTheme.colorScheme.onTertiaryContainer) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                "当前只能看到你选中的照片",
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.weight(1f),
+            )
+            TextButton(onClick = onManage) { Text("管理") }
+        }
+    }
+}
+
+@Composable
+private fun ProgressSection(progress: AnalysisProgress) {
+    when (progress.phase) {
+        AnalysisProgress.Phase.SCANNING -> Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
+            LinearProgressIndicator(Modifier.fillMaxWidth())
+            Spacer(Modifier.height(4.dp))
+            Text("正在扫描相册…", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        AnalysisProgress.Phase.ANALYZING -> Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
+            val fraction = if (progress.total > 0) progress.done / progress.total.toFloat() else 0f
+            LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
+            Spacer(Modifier.height(4.dp))
+            Text(
+                "正在分析 ${progress.done} / ${progress.total} · ${progress.currentName}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        AnalysisProgress.Phase.DONE -> if (progress.failed > 0) {
+            Text(
+                "分析完成，其中 ${progress.failed} 张无法读取",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+            )
+        }
+        AnalysisProgress.Phase.ERROR -> Row(
+            Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(Icons.Filled.Warning, null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(16.dp))
+            Spacer(Modifier.size(6.dp))
+            Text(progress.message, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+        }
+        AnalysisProgress.Phase.IDLE -> Unit
+    }
+}
+
+@Composable
+private fun CategoryTabs(
+    total: Int,
+    counts: Map<PhotoCategory, Int>,
+    selected: Int,
+    onSelect: (Int) -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp, vertical = 2.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        CategoryPill(
+            label = "全部",
+            count = total,
+            selected = selected == 0,
+            accent = MaterialTheme.colorScheme.primary,
+            onClick = { onSelect(0) },
+        )
+        PhotoCategory.entries.forEachIndexed { index, category ->
+            CategoryPill(
+                label = category.label,
+                count = counts[category] ?: 0,
+                selected = selected == index + 1,
+                accent = category.badgeColor,
+                onClick = { onSelect(index + 1) },
+            )
+        }
+    }
+}
+
+/** 分组标签：选中时为带分类色圆点的浅色胶囊，未选中时只有文字 */
+@Composable
+private fun CategoryPill(label: String, count: Int, selected: Boolean, accent: Color, onClick: () -> Unit) {
+    val background by animateColorAsState(
+        targetValue = if (selected) accent.copy(alpha = 0.16f) else Color.Transparent,
+        label = "categoryPillBg",
+    )
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(50))
+            .background(background)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 11.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        if (selected) {
+            Box(Modifier.size(6.dp).clip(CircleShape).background(accent))
+        }
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            color = if (selected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Text(
+            text = count.toString(),
+            style = MaterialTheme.typography.labelSmall,
+            color = if (selected) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+        )
+    }
+}
+
+@Composable
+private fun EmptyView(progress: AnalysisProgress) {
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        if (progress.isBusy) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                CircularProgressIndicator()
+                Spacer(Modifier.height(12.dp))
+                Text("正在分析第一张照片…", color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        } else {
+            Column(Modifier.padding(horizontal = 32.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                Text("没有找到照片", style = MaterialTheme.typography.titleMedium)
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "如果刚才只授权了部分照片，可以点上方「管理」允许访问全部照片。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun PhotoGrid(
+    photos: List<PhotoEntity>,
+    showBadges: Boolean,
+    selectionMode: Boolean,
+    selectedIds: Set<Long>,
+    selectedIdsState: MutableState<Set<Long>>,
+    onPhotoClick: (PhotoEntity) -> Unit,
+    onPhotoLongClick: (PhotoEntity) -> Unit,
+) {
+    val gridState = rememberLazyGridState()
+    // 拖拽过程中 Photos 可能变化，用 rememberUpdatedState 让 pointerInput 闭包始终读到最新列表
+    val currentPhotos by rememberUpdatedState(photos)
+    val horizontalActivate = with(LocalDensity.current) { 22.dp.toPx() }
+    // 网格缩略图请求的像素尺寸（读取 MediaStore 缩略图缓存用）
+    val thumbSizePx = with(LocalDensity.current) { 144.dp.roundToPx() }
+    LazyVerticalGrid(
+        columns = GridCells.Fixed(3),
+        state = gridState,
+        modifier = Modifier
+            .fillMaxSize()
+            .pointerInput(gridState) {
+                val touchSlop = viewConfiguration.touchSlop
+                awaitPointerEventScope {
+                    while (true) {
+                        // 等待手指按下
+                        val first = awaitPointerEvent(PointerEventPass.Initial)
+                        if (first.type != PointerEventType.Press) continue
+                        val down = first.changes.firstOrNull() ?: continue
+                        val downPos = down.position
+                        val anchor = gridItemAt(gridState, downPos) ?: continue
+                        val anchorId = anchor.key as? Long ?: continue
+                        val anchorIndex = anchor.index
+                        // 按下时该格子的选中状态决定本次框选是"加选"还是"取消"：
+                        // 长按未选中的格子进入选择态后框选 = 加选；从已选中的格子框选 = 取消
+                        val paintAdd = anchorId !in selectedIdsState.value
+                        var painting = false
+                        var baseSet: Set<Long> = emptySet()
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                            val change = event.changes.firstOrNull() ?: break
+                            if (!change.pressed) break
+                            val pos = change.position
+                            val dx = kotlin.math.abs(pos.x - downPos.x)
+                            val dy = kotlin.math.abs(pos.y - downPos.y)
+                            if (!painting) {
+                                // 横向滑动超过一定距离才激活框选；与滚动互斥，二选一
+                                if (dx >= horizontalActivate && dx > dy) {
+                                    // 非选择态（没有进入多选）时，横向滑动不做事
+                                    if (selectedIdsState.value.isEmpty()) break
+                                    painting = true
+                                    baseSet = selectedIdsState.value
+                                } else if (dy > touchSlop && dy > dx) {
+                                    // 正常的垂直滑动：交给列表滚动，不拦截、不消费事件
+                                    break
+                                } else {
+                                    continue
+                                }
+                            }
+                            // 框选已激活：消费移动事件，避免列表跟着滚动
+                            change.consume()
+                            val item = gridItemAt(gridState, pos) ?: continue
+                            val ids = rectIds(currentPhotos, anchorIndex, item.index)
+                            if (ids.isNotEmpty()) {
+                                selectedIdsState.value = if (paintAdd) baseSet + ids else baseSet - ids
+                            }
+                        }
+                    }
+                }
+            },
+        contentPadding = PaddingValues(4.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        items(photos, key = { it.mediaId }) { photo ->
+            PhotoCell(
+                photo = photo,
+                thumbSizePx = thumbSizePx,
+                showBadge = showBadges,
+                selectionMode = selectionMode,
+                selected = photo.mediaId in selectedIds,
+                onClick = { onPhotoClick(photo) },
+                onLongClick = { onPhotoLongClick(photo) },
+            )
+        }
+    }
+}
+
+/** 根据手指位置找到网格里对应的格子 */
+private fun gridItemAt(state: LazyGridState, pos: Offset): LazyGridItemInfo? =
+    state.layoutInfo.visibleItemsInfo.firstOrNull { item ->
+        pos.x >= item.offset.x && pos.x < item.offset.x + item.size.width &&
+            pos.y >= item.offset.y && pos.y < item.offset.y + item.size.height
+    }
+
+/** 3 列网格中，两个格子索引围成的矩形区域内的所有照片 id */
+private fun rectIds(photos: List<PhotoEntity>, indexA: Int, indexB: Int, columns: Int = 3): Set<Long> {
+    val rowA = indexA / columns
+    val colA = indexA % columns
+    val rowB = indexB / columns
+    val colB = indexB % columns
+    val rowMin = minOf(rowA, rowB)
+    val rowMax = maxOf(rowA, rowB)
+    val colMin = minOf(colA, colB)
+    val colMax = maxOf(colA, colB)
+    val ids = HashSet<Long>()
+    for (r in rowMin..rowMax) {
+        for (c in colMin..colMax) {
+            val index = r * columns + c
+            if (index in photos.indices) ids += photos[index].mediaId
+        }
+    }
+    return ids
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun PhotoCell(
+    photo: PhotoEntity,
+    thumbSizePx: Int,
+    showBadge: Boolean,
+    selectionMode: Boolean,
+    selected: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+) {
+    val context = LocalContext.current
+    val interaction = remember { MutableInteractionSource() }
+    val scale by animateFloatAsState(
+        targetValue = if (selected && selectionMode) 0.90f else 1f,
+        label = "photoCellScale",
+    )
+    Box(
+        modifier = Modifier
+            .aspectRatio(1f)
+            .clip(RoundedCornerShape(10.dp))
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            // 不出水波纹：起手滚动时不会有涟漪闪烁，也少了按压态切换的开销
+            .combinedClickable(
+                interactionSource = interaction,
+                indication = null,
+                onClick = onClick,
+                onLongClick = onLongClick,
+            ),
+    ) {
+        AsyncImage(
+            // 直接读系统相册的缩略图缓存（MediaThumbFetcher），不解原图；不做淡入动画
+            model = ImageRequest.Builder(context)
+                .data(MediaThumb(Uri.parse(photo.uri), thumbSizePx))
+                .crossfade(false)
+                .build(),
+            contentDescription = photo.displayName,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize().scale(scale),
+        )
+        if (showBadge) {
+            CategoryBadge(
+                category = photo.effectiveCategory,
+                modifier = Modifier.align(Alignment.TopStart).padding(4.dp),
+            )
+        }
+        if (photo.corrected) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(4.dp)
+                    .size(18.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xFF2E7D32)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(Icons.Filled.Check, contentDescription = "已人工校正", tint = Color.White, modifier = Modifier.size(12.dp))
+            }
+        }
+        if (selectionMode) {
+            if (selected) {
+                Box(Modifier.matchParentSize().background(Color.Black.copy(alpha = 0.22f)))
+                Box(
+                    Modifier
+                        .matchParentSize()
+                        .border(3.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(10.dp)),
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(6.dp)
+                    .size(24.dp)
+                    .clip(CircleShape)
+                    .background(if (selected) MaterialTheme.colorScheme.primary else Color.Black.copy(alpha = 0.30f))
+                    .border(1.5.dp, Color.White, CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (selected) {
+                    Icon(
+                        Icons.Filled.Check,
+                        contentDescription = "已选中",
+                        tint = MaterialTheme.colorScheme.onPrimary,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+            }
+        }
+    }
+}

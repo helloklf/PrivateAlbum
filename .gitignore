@@ -1,0 +1,27 @@
+# Android / Gradle
+.gradle/
+.kotlin/
+build/
+local.properties
+*.iml
+.idea/
+captures/
+.cxx/
+.externalNativeBuild/
+
+# 构建产物
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# 工具脚本的临时产物 / 个人数据
+tools/backup/
+tools/shots/
+tools/calib/
+tools/idcheck/
+tools/aar/
+tools/dbg.db*
+tools/__pycache__/
+tools/proto/__pycache__/
+tools/report_latest.csv
