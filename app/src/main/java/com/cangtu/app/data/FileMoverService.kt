@@ -11,7 +11,9 @@ import java.io.File
  *   transaction MOVE_BACK：入参 (hiddenPath, originalPath) → 返回最终落盘路径或 null。
  *   transaction TOUCH：入参 (path) → 父目录存在时创建空文件（用于写 .nomedia），返回是否成功。
  *   transaction MKDIRS：入参 (path) → 逐级创建目录，返回是否成功。
+ *   transaction DELETE：入参 (path) → 删除单个文件，返回是否成功。
  *   transaction COPY：入参 (srcPath, dstPath) → 复制文件（自动建父目录，目标已存在则失败），返回是否成功。
+ *   transaction EXISTS：入参 (path) → 判断文件是否存在，返回是否存在。
  * 方法体是纯 Kotlin File API，不涉及 shell 命令。
  */
 class FileMoverService : Binder() {
@@ -55,6 +57,14 @@ class FileMoverService : Binder() {
             val srcPath = data.readString()
             val dstPath = data.readString()
             val ok = copyFile(srcPath, dstPath)
+            reply?.writeNoException()
+            reply?.writeInt(if (ok) 1 else 0)
+            return true
+        }
+        if (code == TRANSACTION_EXISTS) {
+            data.enforceInterface(DESCRIPTOR)
+            val path = data.readString()
+            val ok = exists(path)
             reply?.writeNoException()
             reply?.writeInt(if (ok) 1 else 0)
             return true
@@ -119,6 +129,16 @@ class FileMoverService : Binder() {
         }
     }
 
+    /** 文件是否存在（用于区分"已不存在"和"没有删除权限"） */
+    private fun exists(path: String?): Boolean {
+        if (path.isNullOrEmpty()) return false
+        return try {
+            File(path).exists()
+        } catch (e: Throwable) {
+            false
+        }
+    }
+
     private fun mkdirs(path: String?): Boolean {
         if (path.isNullOrEmpty()) return false
         return try {
@@ -156,6 +176,7 @@ class FileMoverService : Binder() {
         const val TRANSACTION_MKDIRS = IBinder.FIRST_CALL_TRANSACTION + 2
         const val TRANSACTION_DELETE = IBinder.FIRST_CALL_TRANSACTION + 3
         const val TRANSACTION_COPY = IBinder.FIRST_CALL_TRANSACTION + 4
+        const val TRANSACTION_EXISTS = IBinder.FIRST_CALL_TRANSACTION + 5
     }
 }
 
@@ -188,6 +209,24 @@ class FileMoverProxy(private val remote: IBinder) {
             data.writeInterfaceToken(FileMoverService.DESCRIPTOR)
             data.writeString(path)
             if (!remote.transact(FileMoverService.TRANSACTION_DELETE, data, reply, 0)) return false
+            reply.readException()
+            reply.readInt() != 0
+        } catch (e: Throwable) {
+            false
+        } finally {
+            reply.recycle()
+            data.recycle()
+        }
+    }
+
+    /** 在特权进程里判断文件是否存在 */
+    fun exists(path: String): Boolean {
+        val data = Parcel.obtain()
+        val reply = Parcel.obtain()
+        return try {
+            data.writeInterfaceToken(FileMoverService.DESCRIPTOR)
+            data.writeString(path)
+            if (!remote.transact(FileMoverService.TRANSACTION_EXISTS, data, reply, 0)) return false
             reply.readException()
             reply.readInt() != 0
         } catch (e: Throwable) {

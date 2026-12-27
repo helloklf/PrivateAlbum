@@ -1742,6 +1742,7 @@ class PrivateAlbumManager(
         if (items.isEmpty()) return@withContext OpResult(0, 0, "没有选中照片")
         val useRoot = RootHelper.isRootAvailable()
         val succeeded = ArrayList<HiddenPhotoEntity>()
+        // 文件已不在（如旧记录、被外部清理掉）时也直接清理掉记录，避免一直留在隐私相册里删不掉
         var done = 0
         onProgress(0, items.size)
         var handled = false
@@ -1756,6 +1757,10 @@ class PrivateAlbumManager(
                         succeeded += item
                         previewFile(item.mediaId).delete()
                     }
+                } else {
+                    android.util.Log.i("CangTu", "deleteHidden 文件已不存在，清理记录：${item.hiddenPath}")
+                    succeeded += item
+                    previewFile(item.mediaId).delete()
                 }
                 done++
                 onProgress(done, items.size)
@@ -1763,14 +1768,19 @@ class PrivateAlbumManager(
         } else if (ShizukuHelper.canUse()) {
             val bound = ShizukuHelper.runWithMover { mover ->
                 for (item in items) {
+                    val candidates = hiddenPathCandidates(item)
                     var ok = false
-                    for (src in hiddenPathCandidates(item)) {
+                    for (src in candidates) {
                         if (mover.delete(src)) {
                             ok = true
                             break
                         }
                     }
                     if (ok) {
+                        succeeded += item
+                        previewFile(item.mediaId).delete()
+                    } else if (candidates.none { mover.exists(it) }) {
+                        android.util.Log.i("CangTu", "deleteHidden 文件已不存在，清理记录：${item.hiddenPath}")
                         succeeded += item
                         previewFile(item.mediaId).delete()
                     }
@@ -1788,9 +1798,14 @@ class PrivateAlbumManager(
             done = 0
             onProgress(0, items.size)
             for (item in items) {
+                val candidates = hiddenPathCandidates(item)
                 var ok = false
-                for (p in hiddenPathCandidates(item)) {
+                var anyExists = false
+                for (p in candidates) {
                     val doc = hiddenDocUriForPath(p) ?: continue
+                    val exists = safDocumentExists(doc)
+                    if (exists == false) continue
+                    anyExists = true
                     ok = try {
                         DocumentsContract.deleteDocument(context.contentResolver, doc)
                     } catch (_: Exception) {
@@ -1799,6 +1814,10 @@ class PrivateAlbumManager(
                     if (ok) break
                 }
                 if (ok) {
+                    succeeded += item
+                    previewFile(item.mediaId).delete()
+                } else if (!anyExists) {
+                    android.util.Log.i("CangTu", "deleteHidden 文件已不存在，清理记录：${item.hiddenPath}")
                     succeeded += item
                     previewFile(item.mediaId).delete()
                 }
@@ -1812,11 +1831,24 @@ class PrivateAlbumManager(
         val deleted = succeeded.size
         val failed = items.size - deleted
         val message = when {
-            deleted == 0 -> "删除失败：照片文件不存在或没有删除权限（$failed 张）"
+            deleted == 0 -> "删除失败：没有删除权限或文件无法访问（$failed 张）"
             failed > 0 -> "已删除 $deleted 张，$failed 张失败"
             else -> "已删除 $deleted 张"
         }
         OpResult(deleted, failed, message, succeededItems = succeeded)
+    }
+
+    /** SAF 文档是否存在：true 存在，false 不存在，null 查询失败（按存在处理，避免误删记录） */
+    private fun safDocumentExists(doc: Uri): Boolean? {
+        return try {
+            context.contentResolver.query(
+                doc, arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID), null, null, null,
+            )?.use { c -> c.moveToFirst() } ?: false
+        } catch (e: java.io.FileNotFoundException) {
+            false
+        } catch (_: Exception) {
+            null
+        }
     }
 
     /** 分批删除隐藏记录，避免 SQLite 单条语句变量数上限（一次恢复上千张时） */
