@@ -53,6 +53,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -118,12 +119,12 @@ private val HiddenPathsSaver = listSaver<Set<String>, String>(
 
 private enum class HiddenConfirmAction { RESTORE, DELETE }
 
-/** 隐私相册右上角过滤条件：全部 / 已备份 / 未备份 / 云端已删除 */
-private enum class HiddenFilter(val label: String) {
-    ALL("全部"),
-    BACKED_UP("已备份"),
-    NOT_BACKED_UP("未备份"),
-    CLOUD_DELETED("云端已删除"),
+/** 隐私相册右上角过滤条件：全部 / 已备份 / 未备份 / 已从云端删除 */
+private enum class HiddenFilter(val label: String, val description: String) {
+    ALL("全部", "所有隐私照片"),
+    BACKED_UP("已备份", "已上传云端的"),
+    NOT_BACKED_UP("未备份", "从未上传云端的"),
+    CLOUD_DELETED("已从云端删除", "上传过，但云端已删的"),
 }
 
 // 「同时删除云端备份」上次选择（删除、恢复各存一份）
@@ -284,16 +285,8 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
         }
     }
     val counts = remember(statusItems) { PhotoCategory.entries.associateWith { c -> statusItems.count { it.photoCategory == c } } }
-    // 选中的分组变空后回到「全部」
-    LaunchedEffect(statusItems, selectedTab) {
-        if (selectedTab > 0) {
-            val cat = PhotoCategory.entries.getOrNull(selectedTab - 1)
-            if (cat == null || (counts[cat] ?: 0) == 0) selectedTab = 0
-        }
-    }
-    val visibleCategories = remember(counts) {
-        PhotoCategory.entries.filter { (counts[it] ?: 0) > 0 }
-    }
+    // 分类胶囊始终展示全部分组（包括 0 张的分组）
+    val visibleCategories = PhotoCategory.entries
     val filtered = remember(statusItems, selectedTab) {
         if (selectedTab == 0) statusItems else statusItems.filter { it.photoCategory == PhotoCategory.entries[selectedTab - 1] }
     }
@@ -502,34 +495,41 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                                 containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                                 tonalElevation = 0.dp,
                                 shadowElevation = 10.dp,
-                                modifier = Modifier.width(220.dp),
+                                modifier = Modifier.width(256.dp),
                             ) {
-                                HiddenFilter.entries.forEach { option ->
+                                HiddenFilter.entries.forEachIndexed { index, option ->
                                     val selected = option == hiddenFilter
                                     DropdownMenuItem(
                                         leadingIcon = {
-                                            Box(Modifier.size(18.dp), contentAlignment = Alignment.Center) {
+                                            Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) {
                                                 if (selected) {
                                                     Icon(
                                                         Icons.Filled.Check,
                                                         contentDescription = null,
                                                         tint = MaterialTheme.colorScheme.primary,
-                                                        modifier = Modifier.size(18.dp),
+                                                        modifier = Modifier.size(20.dp),
                                                     )
                                                 }
                                             }
                                         },
                                         text = {
-                                            Text(
-                                                option.label,
-                                                style = MaterialTheme.typography.bodyMedium,
-                                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                                color = if (selected) {
-                                                    MaterialTheme.colorScheme.primary
-                                                } else {
-                                                    MaterialTheme.colorScheme.onSurface
-                                                },
-                                            )
+                                            Column {
+                                                Text(
+                                                    option.label,
+                                                    style = MaterialTheme.typography.bodyLarge,
+                                                    fontWeight = FontWeight.Medium,
+                                                    color = if (selected) {
+                                                        MaterialTheme.colorScheme.primary
+                                                    } else {
+                                                        MaterialTheme.colorScheme.onSurface
+                                                    },
+                                                )
+                                                Text(
+                                                    option.description,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                )
+                                            }
                                         },
                                         trailingIcon = {
                                             Surface(
@@ -552,13 +552,19 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                                                 )
                                             }
                                         },
-                                        contentPadding = PaddingValues(horizontal = 14.dp),
+                                        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 4.dp),
                                         onClick = {
                                             hiddenFilterName = option.name
                                             showFilterMenu = false
                                             selectedPaths = emptySet()
                                         },
                                     )
+                                    if (index < HiddenFilter.entries.lastIndex) {
+                                        HorizontalDivider(
+                                            modifier = Modifier.padding(horizontal = 16.dp),
+                                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -632,15 +638,13 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                     }
                 }
             } else {
-                if (statusItems.isNotEmpty()) {
-                    CategoryTabs(
-                        total = statusItems.size,
-                        counts = counts,
-                        selected = selectedTab,
-                        categories = visibleCategories,
-                        onSelect = { selectedPaths = emptySet(); selectedTab = it },
-                    )
-                }
+                CategoryTabs(
+                    total = statusItems.size,
+                    counts = counts,
+                    selected = selectedTab,
+                    categories = visibleCategories,
+                    onSelect = { selectedPaths = emptySet(); selectedTab = it },
+                )
                 if (statusItems.isEmpty()) {
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         Text("当前筛选下没有照片", color = MaterialTheme.colorScheme.onSurfaceVariant)
