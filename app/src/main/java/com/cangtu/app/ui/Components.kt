@@ -450,7 +450,7 @@ private data class ScrollbarMetrics(
 @Composable
 fun FloatingScrollbar(gridState: LazyGridState, modifier: Modifier = Modifier) {
     val density = LocalDensity.current
-    val minThumbPx = with(density) { 44.dp.toPx() }
+    val minThumbPx = with(density) { 52.dp.toPx() }
     var containerHeight by remember { mutableStateOf(0) }
     var dragging by remember { mutableStateOf(false) }
     val metrics by remember(gridState) {
@@ -548,12 +548,25 @@ fun FloatingScrollbar(gridState: LazyGridState, modifier: Modifier = Modifier) {
             ) {
                 Box(
                     modifier = Modifier
-                        .padding(end = 10.dp)
                         .fillMaxHeight()
-                        .width(8.dp)
+                        .width(16.dp)
                         .clip(RoundedCornerShape(50))
                         .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = alpha)),
-                )
+                ) {
+                    // 滑块内上下小箭头：提示可拖动
+                    val arrowColor = MaterialTheme.colorScheme.surface.copy(alpha = alpha * 0.65f)
+                    Canvas(Modifier.fillMaxSize()) {
+                        val cx = size.width / 2f
+                        val half = 3.5.dp.toPx()
+                        val topY = 8.dp.toPx()
+                        val bottomY = size.height - 8.dp.toPx()
+                        val stroke = 1.8.dp.toPx()
+                        drawLine(arrowColor, Offset(cx - half, topY + half), Offset(cx, topY), stroke, StrokeCap.Round)
+                        drawLine(arrowColor, Offset(cx, topY), Offset(cx + half, topY + half), stroke, StrokeCap.Round)
+                        drawLine(arrowColor, Offset(cx - half, bottomY - half), Offset(cx, bottomY), stroke, StrokeCap.Round)
+                        drawLine(arrowColor, Offset(cx, bottomY), Offset(cx + half, bottomY - half), stroke, StrokeCap.Round)
+                    }
+                }
             }
         }
     }
