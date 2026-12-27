@@ -475,6 +475,7 @@ class CloudBackupManager(
             }
         }
 
+        if (downloaded.get() > 0) runCatching { privateAlbum.writeHiddenManifest() }
         val wasCancelled = (cancelled.get() || isCancelled()) && !authExpired.get()
         val message = when {
             authExpired.get() ->

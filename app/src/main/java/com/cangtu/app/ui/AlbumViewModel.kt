@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import android.util.Log
+import android.widget.Toast
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -407,6 +408,7 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
         val now = System.currentTimeMillis()
         gone.map { it.hiddenPath }.chunked(500).forEach { dao.markHiddenTrashed(it, now) }
         gone.map { it.mediaId }.chunked(500).forEach { dao.deleteCloudBackups(it) }
+        runCatching { privateAlbum.writeHiddenManifest() }
         Log.i(TAG, "云端已删除 ${gone.size} 张来源云端的照片，已静默移入回收站")
     }
 
@@ -430,6 +432,7 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
                     val now = System.currentTimeMillis()
                     gone.map { it.hiddenPath }.chunked(500).forEach { dao.markHiddenTrashed(it, now) }
                     gone.map { it.mediaId }.chunked(500).forEach { dao.deleteCloudBackups(it) }
+                    runCatching { privateAlbum.writeHiddenManifest() }
                     gone.size
                 } catch (e: Exception) {
                     Log.w(TAG, "删除不在云端的照片失败", e)
@@ -753,6 +756,9 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
             val existing = withContext(Dispatchers.IO) { queryExistingMediaIds(ids) }
             var valid = ids.filter { it in existing }
             var skipped = ids.size - valid.size
+            if (skipped > 0) {
+                withContext(Dispatchers.IO) { removeStalePhotos(ids.filter { it !in existing }) }
+            }
             if (valid.isEmpty()) {
                 onError("$skipped 张照片已不存在或无法访问")
                 return@launch
@@ -788,10 +794,11 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
         }
     }
 
-    /** 查询这些 mediaId 中哪些仍存在于媒体库（已删除/失效的不会出现在结果里） */
+    /** 查询这些 mediaId 中哪些仍存在于媒体库且原文件可读（已删除/已进系统回收站/失效的不会出现在结果里） */
     private fun queryExistingMediaIds(ids: List<Long>): Set<Long> {
         val out = HashSet<Long>()
         for (chunk in ids.chunked(400)) {
+            val idsInChunk = HashSet<Long>()
             val placeholders = chunk.joinToString(",") { "?" }
             try {
                 app.contentResolver.query(
@@ -801,15 +808,43 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
                     chunk.map { it.toString() }.toTypedArray(),
                     null,
                 )?.use { c ->
-                    while (c.moveToNext()) out += c.getLong(0)
+                    while (c.moveToNext()) idsInChunk += c.getLong(0)
                 }
             } catch (e: Exception) {
                 // 查询失败时不预先剔除，交给后面的 createWriteRequest / 隐藏流程逐张处理
                 Log.w(TAG, "查询照片是否仍存在失败: $e")
-                out += chunk
+                idsInChunk += chunk
+            }
+            for (id in idsInChunk) {
+                if (isReadableMedia(id)) out += id
             }
         }
         return out
+    }
+
+    /**
+     * 原文件是否还能读取。部分设备的 MediaStore 会残留指向已移入系统回收站文件（`.trashed-*`）的记录，
+     * 此时查得到 id 但打开原路径会报 FileNotFoundException，需要当作已不存在跳过。
+     */
+    private fun isReadableMedia(id: Long): Boolean {
+        val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+        return try {
+            app.contentResolver.openFileDescriptor(uri, "r")?.use { true } ?: false
+        } catch (e: java.io.FileNotFoundException) {
+            Log.w(TAG, "原文件已不存在或不可读 id=$id")
+            false
+        } catch (e: Exception) {
+            // 其他异常保守视为仍存在，避免误删有效照片
+            Log.w(TAG, "检查原文件是否可读失败 id=$id", e)
+            true
+        }
+    }
+
+    /** 发起隐藏前已被判定为不存在/不可读的照片：从首页照片表清掉，界面立即刷新 */
+    private suspend fun removeStalePhotos(ids: List<Long>) {
+        if (ids.isEmpty()) return
+        runCatching { dao.deleteByIds(ids) }
+            .onFailure { Log.w(TAG, "清理已失效照片记录失败 ids=$ids", it) }
     }
 
     /** 本地操作（隐藏/恢复/删除）进度；云端上传/下载用单独的 cloudProgress，互不覆盖 */
@@ -823,7 +858,7 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
     fun completeHide(
         ids: List<Long>,
         skippedInvalid: Int = 0,
-        onResult: (moved: Int, message: String, needsSafForNomedia: Boolean) -> Unit,
+        onResult: (moved: Int, message: String) -> Unit,
     ) {
         viewModelScope.launch {
             _opProgress.value = OpProgress(active = true, title = "正在隐藏照片", done = 0, total = ids.size)
@@ -839,7 +874,7 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
             }
             // 隐藏成功后：中移云盘可用则自动后台上传（不弹进度框，点右上角云备份图标可查看进度）
             if (r.moved > 0) autoUploadAfterHide()
-            onResult(r.moved, r.message, r.needsSafForNomedia)
+            onResult(r.moved, r.message)
         }
     }
 
@@ -866,6 +901,9 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
             val existing = withContext(Dispatchers.IO) { queryExistingMediaIds(ids) }
             val valid = ids.filter { it in existing }
             val skipped = ids.size - valid.size
+            if (skipped > 0) {
+                withContext(Dispatchers.IO) { removeStalePhotos(ids.filter { it !in existing }) }
+            }
             if (valid.isEmpty()) {
                 onError("$skipped 张照片已不存在或无法访问")
                 return@launch
@@ -961,19 +999,24 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
     }
 
     /**
-     * 隐藏前准备隐藏目录：已就绪直接继续；否则尝试用 root/Shizuku 自动创建；
-     * vivo/iQOO 这类会改写隐藏目录名的系统在没有 root/Shizuku/SAF 时需要用户先手动初始化（adb 或 root）。
+     * 隐藏前预检（在任何文件被移动之前执行）：
+     * - 没有 root / Shizuku / SAF 时，先用兼容性探测确认本机 MediaStore 能否可靠隐藏到 "." 目录；
+     *   若系统会改写目录名（实测 vivo、Motorola Android 16 等），先提示授权，避免移走后才失败或照片仍可见；
+     * - 具备复制流程能力时顺便尝试准备好隐藏目录和 .nomedia，失败也不阻塞（复制流程会自行创建目录）。
      */
     fun prepareHideDirs(recheck: Boolean = false, onReady: () -> Unit, onNeedSetup: () -> Unit) {
         viewModelScope.launch {
-            if (privateAlbum.ensureHiddenDirsReady(recheck)) {
-                onReady()
-            } else if (privateAlbum.isVivoLike()) {
-                // vivo 强制绕过媒体服务隐藏，必须具备 root 或 Shizuku 权限
-                onNeedSetup()
-            } else {
-                onReady()
+            val canCopy = withContext(Dispatchers.IO) {
+                if (recheck) RootHelper.probeFresh()
+                privateAlbum.canCopyThenTrash()
             }
+            if (!canCopy && !privateAlbum.isMediaStoreHiddenCompatible()) {
+                // 本机 MediaStore 会把隐藏目录改写/继续索引，必须用 root / Shizuku / SAF，预检不通过就不移动任何文件
+                onNeedSetup()
+                return@launch
+            }
+            if (canCopy) withContext(Dispatchers.IO) { privateAlbum.ensureHiddenDirsReady() }
+            onReady()
         }
     }
 
@@ -1007,6 +1050,40 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
     fun hasSafTree(): Boolean = privateAlbum.hasSafTree()
 
     fun saveSafTree(uri: Uri) = privateAlbum.saveSafTree(uri)
+
+    /** 隐藏照片元数据清单同步（只有本次进程首次启动恢复时触发一次） */
+    private var hiddenRecoveryStarted = false
+
+    /**
+     * App 启动完成权限向导后调用：扫描 Pictures/.PrivateAlbum（及历史 _.PrivateAlbum）里
+     * 数据库缺失的隐藏文件并登记回隐私相册，用于卸载重装后找回之前隐藏的照片。
+     */
+    fun recoverHiddenPhotosFromStorage() {
+        if (hiddenRecoveryStarted) return
+        hiddenRecoveryStarted = true
+        viewModelScope.launch {
+            val recovered = try {
+                withContext(Dispatchers.IO) { privateAlbum.recoverMissingHiddenPhotos() }
+            } catch (e: Exception) {
+                Log.w(TAG, "恢复隐藏照片记录失败", e)
+                0
+            }
+            if (recovered > 0) {
+                Log.i(TAG, "已从隐藏目录恢复 $recovered 张照片记录")
+                withContext(Dispatchers.Main) {
+                    Toast.makeText(app, "已找回 $recovered 张之前隐藏的照片", Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+    }
+
+    /** 后台把当前隐藏照片记录同步到隐藏目录下的元数据清单 */
+    private fun syncHiddenManifest() {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { privateAlbum.writeHiddenManifest() }
+                .onFailure { Log.w(TAG, "同步隐藏照片元数据清单失败", it) }
+        }
+    }
 
     private val hiddenOriginalCache = java.util.concurrent.ConcurrentHashMap<String, PrivateAlbumManager.HiddenOriginal>()
     private val hiddenOriginalMutex = Mutex()
@@ -1137,6 +1214,7 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
                             backedUpAt = System.currentTimeMillis(),
                         ),
                     )
+                    runCatching { privateAlbum.writeHiddenManifest() }
                     true to "已下载到隐私相册"
                 } catch (e: Cloud139Client.AuthExpiredException) {
                     _cloudExpired.value = true
@@ -1333,6 +1411,7 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
                     val items = dao.getHiddenTrash().filter { it.hiddenPath in set }
                     if (items.isEmpty()) return@withContext 0
                     items.map { it.hiddenPath }.chunked(500).forEach { dao.restoreHiddenFromTrash(it) }
+                    runCatching { privateAlbum.writeHiddenManifest() }
                     items.size
                 } catch (e: Exception) {
                     Log.w(TAG, "恢复隐私相册回收站失败", e)

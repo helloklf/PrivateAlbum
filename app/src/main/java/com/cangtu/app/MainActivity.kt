@@ -12,6 +12,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.cangtu.app.ui.AlbumScreen
 import com.cangtu.app.ui.AlbumViewModel
+import com.cangtu.app.ui.PermissionGate
 import com.cangtu.app.ui.theme.CangTuTheme
 
 class MainActivity : ComponentActivity() {
@@ -35,7 +36,9 @@ class MainActivity : ComponentActivity() {
                     onDispose { }
                 }
                 val vm: AlbumViewModel = viewModel(factory = AlbumViewModel.Factory)
-                AlbumScreen(vm)
+                PermissionGate(vm) {
+                    AlbumScreen(vm)
+                }
             }
         }
     }

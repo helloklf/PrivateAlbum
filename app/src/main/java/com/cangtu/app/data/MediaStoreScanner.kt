@@ -96,7 +96,8 @@ object MediaStoreScanner {
                 val size = c.getLong(sizeCol)
                 if (size <= 0L) continue
                 // 兜底：隐私相册目录里的文件绝不能被重新扫回主相册。
-                // 部分系统（实测 vivo Android 16）会把 ".PrivateAlbum" 改写成 "_.PrivateAlbum" 且仍保留索引。
+                // MediaProvider 可能把 ".PrivateAlbum" 改写成 "_.PrivateAlbum" 且仍保留索引
+                // （实测 vivo 与 Motorola Android 16 均如此），这里统一兜底跳过。
                 if (relPathCol >= 0) {
                     val rel = c.getString(relPathCol) ?: ""
                     if (rel.split('/').any { it == ".PrivateAlbum" || it == "_.PrivateAlbum" }) continue

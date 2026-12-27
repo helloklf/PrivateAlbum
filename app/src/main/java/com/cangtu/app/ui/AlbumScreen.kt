@@ -265,7 +265,6 @@ fun AlbumScreen(vm: AlbumViewModel) {
     // 隐藏目录初始化弹窗：vivo/iQOO 会把 .PrivateAlbum 改名成 _.PrivateAlbum 且仍保留媒体库索引，
     // 首次隐藏前需要用 adb（或 root/Shizuku）创建隐藏目录并写入 .nomedia
     var showHideSetupDialog by remember { mutableStateOf(false) }
-    var setupAfterMove by remember { mutableStateOf(false) }
     var setupPendingIds by remember { mutableStateOf<List<Long>>(emptyList()) }
 
     val hideLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
@@ -275,14 +274,9 @@ fun AlbumScreen(vm: AlbumViewModel) {
         pendingHideSkipped = 0
         android.util.Log.i("CangTu", "hideLauncher result=${result.resultCode} ids=$ids skipped=$skipped")
         if (result.resultCode == Activity.RESULT_OK && ids.isNotEmpty()) {
-            vm.completeHide(ids, skipped) { moved, msg, needsSetup ->
+            vm.completeHide(ids, skipped) { moved, msg ->
                 Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                 if (moved > 0) selectedIds = emptySet()
-                if (needsSetup) {
-                    // 媒体库里还有残留记录：要求先完成隐藏目录初始化（adb 或 root/Shizuku）
-                    setupAfterMove = true
-                    showHideSetupDialog = true
-                }
             }
         } else {
             Toast.makeText(context, "已取消隐藏", Toast.LENGTH_SHORT).show()
@@ -349,7 +343,6 @@ fun AlbumScreen(vm: AlbumViewModel) {
             recheck = recheck,
             onReady = { launchHide(ids) },
             onNeedSetup = {
-                setupAfterMove = false
                 setupPendingIds = ids
                 showHideSetupDialog = true
             },
@@ -710,32 +703,15 @@ fun AlbumScreen(vm: AlbumViewModel) {
 
     if (showHideSetupDialog) {
         HideDirSetupDialog(
-            afterMove = setupAfterMove,
             onConfirm = {
                 showHideSetupDialog = false
-                if (setupAfterMove) {
-                    Toast.makeText(context, "正在检测隐藏状态…", Toast.LENGTH_SHORT).show()
-                    vm.verifyHiddenSetup { ok ->
-                        if (ok) {
-                            setupAfterMove = false
-                            Toast.makeText(context, "隐藏已完成，其他应用看不到隐藏照片了", Toast.LENGTH_LONG).show()
-                        } else {
-                            setupAfterMove = true
-                            showHideSetupDialog = true
-                            Toast.makeText(context, "还没检测到 root / Shizuku 权限，请授权后再试", Toast.LENGTH_LONG).show()
-                        }
-                    }
-                } else {
-                    val ids = setupPendingIds
-                    setupPendingIds = emptyList()
-                    if (ids.isNotEmpty()) beginHide(ids, recheck = true)
-                }
+                val ids = setupPendingIds
+                setupPendingIds = emptyList()
+                if (ids.isNotEmpty()) beginHide(ids, recheck = true)
             },
             onDismiss = {
-                if (!setupAfterMove) {
-                    showHideSetupDialog = false
-                    setupPendingIds = emptyList()
-                }
+                showHideSetupDialog = false
+                setupPendingIds = emptyList()
             },
         )
     }
@@ -810,24 +786,19 @@ fun AlbumScreen(vm: AlbumViewModel) {
     }
 }
 
-/** vivo 上强制绕过媒体服务隐藏，需要 root 或 Shizuku 权限的引导弹窗 */
+/** 部分系统的 MediaProvider 会改写隐藏目录/保留媒体库索引，隐藏前需要 root 或 Shizuku 权限的引导弹窗 */
 @Composable
 private fun HideDirSetupDialog(
-    afterMove: Boolean,
     onConfirm: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(if (afterMove) "隐藏还没完成" else "vivo 隐藏需要 root 或 Shizuku 权限") },
+        title = { Text("隐藏需要 root 或 Shizuku 权限") },
         text = {
             Column {
                 Text(
-                    if (afterMove) {
-                        "照片已移走，但媒体库里还留着记录。请先给藏图 root 或 Shizuku 权限，再点下方按钮完成收尾。"
-                    } else {
-                        "vivo 的媒体服务会改写隐藏目录并造成重名冲突，藏图在 vivo 上会绕过媒体服务，直接用 root 或 Shizuku 移动文件。请先完成下面任一项："
-                    },
+                    "检测到当前系统的媒体服务会把隐藏目录改写（如 .PrivateAlbum → _.PrivateAlbum）并保留媒体库索引，直接移动照片仍会被其他应用看到。藏图会改用 root 或 Shizuku 复制进隐私相册，请先完成下面任一项：",
                     style = MaterialTheme.typography.bodySmall,
                 )
                 Spacer(Modifier.height(10.dp))
@@ -843,12 +814,10 @@ private fun HideDirSetupDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = onConfirm) { Text(if (afterMove) "已完成，重新检测" else "已完成，继续隐藏") }
+            TextButton(onClick = onConfirm) { Text("已完成，继续隐藏") }
         },
-        dismissButton = if (afterMove) {
-            null
-        } else {
-            { TextButton(onClick = onDismiss) { Text("取消") } }
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
         },
     )
 }

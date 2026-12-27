@@ -218,6 +218,8 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
     val backupProgressHidden by vm.backupProgressHidden.collectAsStateWithLifecycle()
     val cloudBackups by vm.cloudBackups.collectAsStateWithLifecycle()
     val cloudMessage by vm.cloudMessage.collectAsStateWithLifecycle()
+    // 已连接且授权未过期：只有这种情况下才显示「同时删除云端备份」选项并允许删除云端副本
+    val cloudConnected = cloudAuth != null && !cloudExpired
 
     var showCloudSheet by remember { mutableStateOf(false) }
     var showCloudLogin by remember { mutableStateOf(false) }
@@ -555,7 +557,9 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
     fun confirmPendingAction() {
         val action = confirmAction ?: return
         val paths = confirmPaths
-        val deleteCloud = if (action == HiddenConfirmAction.RESTORE) deleteCloudOnRestore else deleteCloudOnDelete
+        // 未连接云盘时忽略上次勾选的「同时删除云端备份」，只做本地操作
+        val deleteCloud = cloudConnected &&
+            if (action == HiddenConfirmAction.RESTORE) deleteCloudOnRestore else deleteCloudOnDelete
         confirmAction = null
         if (paths.isEmpty()) return
         if (action == HiddenConfirmAction.RESTORE) {
@@ -1141,18 +1145,21 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                         },
                         style = MaterialTheme.typography.bodyMedium,
                     )
-                    Spacer(Modifier.height(8.dp))
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable(enabled = !restoring) { setDeleteCloudChoice(isRestore, !deleteCloudChecked) }
-                            .padding(vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        CheckBoxGlyph(state = if (deleteCloudChecked) CheckState.ALL else CheckState.NONE)
-                        Text("同时删除云端备份", style = MaterialTheme.typography.bodyMedium)
+                    // 未连接云盘时隐藏「同时删除云端备份」选项
+                    if (cloudConnected) {
+                        Spacer(Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable(enabled = !restoring) { setDeleteCloudChoice(isRestore, !deleteCloudChecked) }
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            CheckBoxGlyph(state = if (deleteCloudChecked) CheckState.ALL else CheckState.NONE)
+                            Text("同时删除云端备份", style = MaterialTheme.typography.bodyMedium)
+                        }
                     }
                 }
             },

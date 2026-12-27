@@ -4,6 +4,7 @@ import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.database.sqlite.SQLiteConstraintException
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaScannerConnection
@@ -11,6 +12,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.DocumentsContract
 import android.provider.MediaStore
+import android.util.Base64
 import com.cangtu.app.analysis.BitmapLoader
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
@@ -22,6 +24,8 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
+import org.json.JSONObject
 import kotlin.coroutines.resume
 import java.util.Collections
 import java.util.concurrent.atomic.AtomicInteger
@@ -70,13 +74,13 @@ class PrivateAlbumManager(
 ) {
     /** SAF 创建隐藏文件时串行化目录创建/重名检查 */
     private val safWriteLock = Any()
+    /** 隐藏照片元数据清单读写串行化 */
+    private val manifestLock = Mutex()
 
     data class OpResult(
         val moved: Int,
         val failed: Int,
         val message: String,
-        /** 隐藏目录被系统改名（.PrivateAlbum → _.PrivateAlbum）且当前没有能力写 .nomedia，需要用户授权 Pictures 目录收尾 */
-        val needsSafForNomedia: Boolean = false,
         /** 本次操作成功处理的条目（恢复成功/删除成功的原记录），用于同步删除云端备份 */
         val succeededItems: List<HiddenPhotoEntity> = emptyList(),
     )
@@ -187,7 +191,18 @@ class PrivateAlbumManager(
 
     // ---------------- SAF 目录授权（恢复/补预览用） ----------------
 
-    fun hasSafTree(): Boolean = savedTreeUri() != null
+    /** 是否已经持久授权了 Pictures 目录本身（且授权仍有效） */
+    fun hasSafTree(): Boolean {
+        val uri = savedTreeUri() ?: return false
+        if (!isPicturesTree(uri)) return false
+        return try {
+            context.contentResolver.persistedUriPermissions.any {
+                it.uri == uri && it.isReadPermission && it.isWritePermission
+            }
+        } catch (_: Exception) {
+            true
+        }
+    }
 
     fun savedTreeUri(): Uri? = prefs().getString(KEY_TREE_URI, null)?.let { Uri.parse(it) }
 
@@ -288,20 +303,19 @@ class PrivateAlbumManager(
         onProgress: (done: Int, total: Int) -> Unit = { _, _ -> },
     ): OpResult {
         if (ids.isEmpty()) return OpResult(0, 0, "没有选中照片")
-        val isVivo = isVivoLike()
         val hasRoot = RootHelper.peek() == true
         val hasShizuku = !hasRoot && ShizukuHelper.canUse()
-        // vivo 的媒体服务会改写隐藏目录、遇到同名旧记录还会先挪文件再抛 UNIQUE 异常导致记录丢失，
-        // 所以 vivo 上强制绕过 MediaStore，直接用 root/Shizuku 移动文件；没有权限就拒绝隐藏。
-        if (isVivo && !hasRoot && !hasShizuku) {
-            return OpResult(0, ids.size, "vivo 系统需要给藏图 root 或 Shizuku 权限才能安全隐藏照片")
+        // 部分系统（实测 vivo、Motorola Android 16）的 MediaProvider 会把 "." 开头目录改写成 "_.PrivateAlbum"，
+        // 移动后照片仍留在媒体库。先用兼容性探测确认，不能安全走 MediaStore 兜底时要求 root/Shizuku。
+        if (!hasRoot && !hasShizuku && !isMediaStoreHiddenCompatible()) {
+            return OpResult(0, ids.size, "当前系统需要给藏图 root 或 Shizuku 权限才能安全隐藏照片")
         }
         val moveMode = when {
             hasRoot -> HideMoveMode.ROOT
             hasShizuku -> HideMoveMode.SHIZUKU
             else -> HideMoveMode.MEDIASTORE
         }
-        android.util.Log.i("CangTu", "hide 开始：${ids.size} 张，方式=$moveMode，vivo=$isVivo")
+        android.util.Log.i("CangTu", "hide 开始：${ids.size} 张，方式=$moveMode")
 
         val photoMap = dao.getAll().associateBy { it.mediaId }
         // 隐私相册里已占用的文件名（数据库记录 + 目录里实际残留的文件）：哈希命名后按文件名全局去重
@@ -319,7 +333,6 @@ class PrivateAlbumManager(
         val now = System.currentTimeMillis()
         // 发起隐藏前已被系统判定不存在/无法访问而跳过的照片，也计入失败数
         var failed = skippedInvalid
-        var nomediaFailed = 0
         val rows = Collections.synchronizedList(ArrayList<HiddenPhotoEntity>())
         val mergedCount = AtomicInteger(0)
 
@@ -620,22 +633,39 @@ class PrivateAlbumManager(
                                                 }
                                             } else {
                                                 var updateOk = false
-                                                try {
-                                                    val cv = ContentValues().apply {
-                                                        put(MediaStore.MediaColumns.RELATIVE_PATH, "${plan.targetRelNoSlash}/")
-                                                        put(MediaStore.MediaColumns.DISPLAY_NAME, hashName)
+                                                // 目标路径可能已有同名哈希文件（例如数据库中已无记录的历史隐藏文件，
+                                                // 或系统把 .PrivateAlbum 改写成 _.PrivateAlbum 后的旧副本）。
+                                                // MediaProvider 会报 files._data UNIQUE 冲突，此时换一个带序号的文件名重试。
+                                                var targetName = hashName
+                                                var suffix = 1
+                                                while (true) {
+                                                    try {
+                                                        val cv = ContentValues().apply {
+                                                            put(MediaStore.MediaColumns.RELATIVE_PATH, "${plan.targetRelNoSlash}/")
+                                                            put(MediaStore.MediaColumns.DISPLAY_NAME, targetName)
+                                                        }
+                                                        updateOk = context.contentResolver.update(plan.uri, cv, null, null) > 0
+                                                        break
+                                                    } catch (e: SQLiteConstraintException) {
+                                                        if (suffix > 50) {
+                                                            android.util.Log.w("CangTu", "hide 目标重名过多 id=${plan.id} name=$targetName", e)
+                                                            break
+                                                        }
+                                                        targetName = suffixedName(hashName, suffix)
+                                                        suffix++
+                                                        android.util.Log.i("CangTu", "hide 目标已存在，改用 $targetName")
+                                                    } catch (e: Exception) {
+                                                        android.util.Log.w("CangTu", "hide update 失败 id=${plan.id} -> ${plan.targetRelNoSlash}/$targetName", e)
+                                                        val rowStillExists = try {
+                                                            context.contentResolver.query(
+                                                                plan.uri, arrayOf(MediaStore.MediaColumns._ID), null, null, null,
+                                                            )?.use { it.moveToFirst() } ?: false
+                                                        } catch (_: Exception) {
+                                                            true
+                                                        }
+                                                        if (!rowStillExists) updateOk = true
+                                                        break
                                                     }
-                                                    updateOk = context.contentResolver.update(plan.uri, cv, null, null) > 0
-                                                } catch (e: Exception) {
-                                                    android.util.Log.w("CangTu", "hide update 失败 id=${plan.id} -> ${plan.targetRelNoSlash}/$hashName", e)
-                                                    val rowStillExists = try {
-                                                        context.contentResolver.query(
-                                                            plan.uri, arrayOf(MediaStore.MediaColumns._ID), null, null, null,
-                                                        )?.use { it.moveToFirst() } ?: false
-                                                    } catch (_: Exception) {
-                                                        true
-                                                    }
-                                                    if (!rowStillExists) updateOk = true
                                                 }
                                                 if (updateOk) {
                                                     var actualRel = plan.targetRelNoSlash
@@ -693,12 +723,11 @@ class PrivateAlbumManager(
                         val actualRootDirs = survivors.values
                             .map { (rel, _) -> ROOT_PREFIX + rel.split('/').filter { it.isNotEmpty() }.take(2).joinToString("/") }
                             .toSet()
-                        val nmOk = ensureNomediaInAny(actualRootDirs)
-                        if (nmOk) {
+                        // 仅当还能写 .nomedia 时顺手补上；没有 root/Shizuku/SAF 时文件已在 .PrivateAlbum 隐藏目录下，
+                        // 不再在移动完成后再弹窗要求用户授权（这只会让用户以为隐藏没成功）
+                        if (ensureNomediaInAny(actualRootDirs)) {
                             survivors.values.map { (rel, name) -> "$ROOT_PREFIX$rel$name" }
                                 .chunked(400).forEach { scanFilesAndWait(it, 15_000) }
-                        } else {
-                            nomediaFailed = rowList.size
                         }
                         finalRows.filter { r -> survivors[r.mediaId] != null }
                             .chunked(500).forEach { dao.upsertHidden(it) }
@@ -728,24 +757,24 @@ class PrivateAlbumManager(
         val fileRows = rows.size
         val merged = mergedCount.get()
         val moved = fileRows + merged
-        if (fileRows > 0 && nomediaFailed == 0) markDirsReady()
+        if (fileRows > 0) markDirsReady()
         val mergedNote = if (merged > 0) "（其中 $merged 张与已有照片相同，已合并）" else ""
         val message = when {
             moved == 0 -> "隐藏失败：$failed 张照片无法移动"
-            nomediaFailed > 0 -> "已隐藏 $moved 张，但当前系统需要再授权一次 Pictures 目录才能真正隐藏"
             failed > 0 -> "已隐藏 $moved 张$mergedNote，$failed 张失败"
             fileRows == 0 -> "已合并 $merged 张与隐私相册中相同的照片"
             merged > 0 -> "已隐藏 $moved 张$mergedNote"
             else -> "已隐藏 $moved 张到隐私相册"
         }
-        return OpResult(moved, failed, message, needsSafForNomedia = nomediaFailed > 0)
+        if (rows.isNotEmpty()) try { writeHiddenManifest() } catch (_: Exception) { }
+        return OpResult(moved, failed, message)
     }
 
     // ---------------- 隐藏（先复制到隐私相册，再由系统移入回收站） ----------------
 
     /** 是否具备「先复制再走系统回收站」的隐藏能力：有 root / Shizuku / 已授权 Pictures 目录 */
     fun canCopyThenTrash(): Boolean =
-        RootHelper.peek() == true || ShizukuHelper.canUse() || savedTreeUri() != null
+        RootHelper.peek() == true || ShizukuHelper.canUse() || hasSafTree()
 
     /**
      * 隐藏第一步：只把选中的照片**复制**进隐私相册（不删除原图），完成后由调用方请求系统
@@ -758,20 +787,15 @@ class PrivateAlbumManager(
         onProgress: (done: Int, total: Int) -> Unit = { _, _ -> },
     ): HidePrepareResult {
         if (ids.isEmpty()) return HidePrepareResult(null, "没有选中照片")
-        val isVivo = isVivoLike()
         val hasRoot = RootHelper.peek() == true
         val hasShizuku = !hasRoot && ShizukuHelper.canUse()
-        // vivo 的媒体服务会改写隐藏目录、遇到同名旧记录还会丢失记录，vivo 上强制用 root/Shizuku
-        if (isVivo && !hasRoot && !hasShizuku) {
-            return HidePrepareResult(null, "vivo 系统需要给藏图 root 或 Shizuku 权限才能安全隐藏照片")
-        }
         val mode = when {
             hasRoot -> HideMoveMode.ROOT
             hasShizuku -> HideMoveMode.SHIZUKU
-            savedTreeUri() != null -> HideMoveMode.SAF
+            hasSafTree() -> HideMoveMode.SAF
             else -> return HidePrepareResult(null, "隐藏需要 root、Shizuku 或先授权 Pictures 目录")
         }
-        android.util.Log.i("CangTu", "prepareHideCopy 开始：${ids.size} 张，方式=$mode，vivo=$isVivo")
+        android.util.Log.i("CangTu", "prepareHideCopy 开始：${ids.size} 张，方式=$mode")
         return withContext(Dispatchers.IO) {
             val photoMap = dao.getAll().associateBy { it.mediaId }
             // 隐私相册里已占用的文件名（数据库记录 + 目录里实际残留的文件）：哈希命名后按文件名全局去重
@@ -1072,7 +1096,10 @@ class PrivateAlbumManager(
             android.util.Log.w("CangTu", "approveHideCopy 落库失败: $e", e)
             return@withContext OpResult(0, pending.trashIds.size, "隐藏失败：写入隐私相册记录失败（原图已移入系统回收站）")
         }
-        if (pending.rows.isNotEmpty()) markDirsReady()
+        if (pending.rows.isNotEmpty()) {
+            markDirsReady()
+            try { writeHiddenManifest() } catch (_: Exception) { }
+        }
         val moved = pending.rows.size + pending.merged
         val failed = pending.failed
         val mergedNote = if (pending.merged > 0) "（其中 ${pending.merged} 张与已有照片相同，已合并）" else ""
@@ -1276,10 +1303,335 @@ class PrivateAlbumManager(
         return false
     }
 
-    /** 会改写 "." 开头目录名的系统（vivo / iQOO） */
-    fun isVivoLike(): Boolean {
-        val tag = "${Build.MANUFACTURER}/${Build.BRAND}".lowercase()
-        return tag.contains("vivo") || tag.contains("iqoo")
+    // ---------------- 卸载重装后的隐藏照片恢复 + 元数据清单 ----------------
+
+    /**
+     * 扫描隐藏目录（Pictures/.PrivateAlbum 与历史 Pictures/_.PrivateAlbum），把数据库里没有记录的
+     * 隐藏文件重新登记回隐私相册。用于 App 被卸载重装（数据库/预览图丢失，但隐藏原文件还在）的场景。
+     * 若目录里有 .cangtu_manifest.json，则按清单还原原文件名、原路径、分类、隐藏时间等信息；
+     * 没有清单时按哈希文件名和所在分类目录恢复，恢复位置回退到 Pictures/。
+     *
+     * @return 本次找回并写入数据库的隐藏照片数量
+     */
+    suspend fun recoverMissingHiddenPhotos(): Int = withContext(Dispatchers.IO) {
+        manifestLock.withLock {
+            val tree = savedTreeUri() ?: return@withLock 0
+            val existing = dao.getHidden() + dao.getHiddenTrash()
+            val existingKeys = existing.mapTo(HashSet()) { canonicalHiddenKey(it.hiddenPath) }
+            val manifest = readHiddenManifests(tree)
+            val scanned = scanHiddenFilesViaSaf(tree)
+            val recovered = ArrayList<HiddenPhotoEntity>()
+            var minId = existing.minOfOrNull { it.mediaId } ?: 0L
+            var nextId = if (minId < 0) minId - 1 else -1L
+            val now = System.currentTimeMillis()
+            for (f in scanned) {
+                val key = canonicalHiddenKey(f.hiddenPath)
+                if (key in existingKeys) continue
+                val meta = manifest[key]
+                val displayName = meta?.optString("displayName")?.takeIf { it.isNotBlank() } ?: f.name
+                val originalPath = meta?.optString("originalPath")?.takeIf { it.startsWith(ROOT_PREFIX) }
+                    ?: "$ROOT_PREFIX" + "Pictures/$displayName"
+                val metaCategory = meta?.optString("category").orEmpty()
+                val category = PhotoCategory.entries.firstOrNull { it.key == metaCategory || it.label == metaCategory }?.key
+                    ?: f.categoryKey
+                val size = meta?.optLong("size", 0L)?.takeIf { it > 0L } ?: f.size
+                val dateModified = meta?.optLong("dateModified", 0L)?.takeIf { it > 0L }
+                    ?: f.lastModified.takeIf { it > 0L } ?: now
+                val hiddenAt = meta?.optLong("hiddenAt", 0L)?.takeIf { it > 0L }
+                    ?: f.lastModified.takeIf { it > 0L } ?: now
+                val source = meta?.optInt("source", HiddenPhotoEntity.SOURCE_LOCAL)
+                    ?.takeIf { it == HiddenPhotoEntity.SOURCE_CLOUD } ?: HiddenPhotoEntity.SOURCE_LOCAL
+                val trashedAt = meta?.optLong("trashedAt", 0L)?.coerceAtLeast(0L) ?: 0L
+                recovered += HiddenPhotoEntity(
+                    hiddenPath = f.hiddenPath,
+                    originalPath = originalPath,
+                    displayName = displayName,
+                    category = category,
+                    mediaId = nextId--,
+                    size = size,
+                    dateModified = dateModified,
+                    hiddenAt = hiddenAt,
+                    source = source,
+                    trashedAt = trashedAt,
+                )
+            }
+            if (recovered.isNotEmpty()) {
+                recovered.chunked(500).forEach { dao.upsertHidden(it) }
+                android.util.Log.i("CangTu", "从隐藏目录找回 ${recovered.size} 张数据库缺失的隐藏照片")
+            }
+            writeHiddenManifestLocked(tree)
+            recovered.size
+        }
+    }
+
+    /** 把当前隐私相册数据库记录（含 App 内回收站）写入隐藏目录下的元数据清单，供卸载重装后还原信息 */
+    suspend fun writeHiddenManifest() = withContext(Dispatchers.IO) {
+        manifestLock.withLock {
+            val tree = savedTreeUri() ?: return@withLock
+            writeHiddenManifestLocked(tree)
+        }
+    }
+
+    private suspend fun writeHiddenManifestLocked(tree: Uri) {
+        val all = dao.getHidden() + dao.getHiddenTrash()
+        val arr = JSONArray()
+        for (e in all) {
+            arr.put(
+                JSONObject().apply {
+                    put("hiddenPath", e.hiddenPath)
+                    put("originalPath", e.originalPath)
+                    put("displayName", e.displayName)
+                    put("category", e.category)
+                    put("size", e.size)
+                    put("dateModified", e.dateModified)
+                    put("hiddenAt", e.hiddenAt)
+                    put("source", e.source)
+                    put("trashedAt", e.trashedAt)
+                },
+            )
+        }
+        val text = JSONObject().apply {
+            put("version", 1)
+            put("entries", arr)
+        }.toString()
+        val current = readManifestText(tree, HIDDEN_ROOT_REL)
+        if (current == text) return
+        var ok = writeManifestText(tree, HIDDEN_ROOT_REL, text)
+        if (!ok) {
+            // 某些历史设备只有 _.PrivateAlbum 目录，兜底写进旧目录
+            ok = writeManifestText(tree, LEGACY_HIDDEN_ROOT_REL, text)
+        }
+        if (!ok) android.util.Log.w("CangTu", "写入隐藏照片元数据清单失败")
+    }
+
+    private fun readHiddenManifests(tree: Uri): Map<String, JSONObject> {
+        val map = HashMap<String, JSONObject>()
+        for (rootRel in listOf(HIDDEN_ROOT_REL, LEGACY_HIDDEN_ROOT_REL)) {
+            val text = readManifestText(tree, rootRel) ?: continue
+            try {
+                val entries = JSONObject(text).optJSONArray("entries") ?: continue
+                for (i in 0 until entries.length()) {
+                    val o = entries.optJSONObject(i) ?: continue
+                    val hp = o.optString("hiddenPath")
+                    if (hp.isNotEmpty()) map.putIfAbsent(canonicalHiddenKey(hp), o)
+                }
+            } catch (e: Exception) {
+                android.util.Log.w("CangTu", "解析隐藏照片元数据清单失败: $rootRel", e)
+            }
+        }
+        return map
+    }
+
+    private fun readManifestText(tree: Uri, rootRel: String): String? {
+        val uri = try {
+            DocumentsContract.buildDocumentUriUsingTree(tree, "primary:$rootRel/$MANIFEST_NAME")
+        } catch (_: Exception) {
+            return null
+        }
+        return try {
+            context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun writeManifestText(tree: Uri, rootRel: String, text: String): Boolean {
+        val resolver = context.contentResolver
+        return try {
+            val dirUri = safEnsureDir(tree, rootRel) ?: return false
+            val uri = try {
+                DocumentsContract.buildDocumentUriUsingTree(tree, "primary:$rootRel/$MANIFEST_NAME")
+            } catch (_: Exception) {
+                null
+            }
+            val target = if (uri != null && safDocExists(uri)) {
+                uri
+            } else {
+                DocumentsContract.createDocument(resolver, dirUri, "application/json", MANIFEST_NAME)
+            } ?: return false
+            resolver.openOutputStream(target, "wt")?.use { out ->
+                out.write(text.toByteArray(Charsets.UTF_8))
+            } ?: return false
+            true
+        } catch (e: Exception) {
+            android.util.Log.w("CangTu", "写入元数据清单到 $rootRel 失败", e)
+            false
+        }
+    }
+
+    private data class ScannedHiddenFile(
+        val hiddenPath: String,
+        val name: String,
+        val size: Long,
+        val lastModified: Long,
+        val categoryKey: String,
+    )
+
+    /** 通过已授权的 Pictures 目录 SAF 列出两个隐藏根目录各分类下的图片文件 */
+    private fun scanHiddenFilesViaSaf(tree: Uri): List<ScannedHiddenFile> {
+        val resolver = context.contentResolver
+        val out = ArrayList<ScannedHiddenFile>()
+        val seen = HashSet<String>()
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+            DocumentsContract.Document.COLUMN_SIZE,
+            DocumentsContract.Document.COLUMN_LAST_MODIFIED,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+        )
+        for (rootRel in listOf(HIDDEN_ROOT_REL, LEGACY_HIDDEN_ROOT_REL)) {
+            for (cat in PhotoCategory.entries) {
+                val dirRel = "$rootRel/${cat.label}"
+                val childrenUri = try {
+                    DocumentsContract.buildChildDocumentsUriUsingTree(tree, "primary:$dirRel")
+                } catch (_: Exception) {
+                    continue
+                }
+                try {
+                    resolver.query(childrenUri, projection, null, null, null)?.use { c ->
+                        val nameIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                        val sizeIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+                        val modIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+                        val mimeIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                        while (c.moveToNext()) {
+                            val name = if (nameIdx >= 0) c.getString(nameIdx) else null
+                            if (name.isNullOrEmpty() || name.startsWith(".")) continue
+                            val mime = if (mimeIdx >= 0) c.getString(mimeIdx).orEmpty() else ""
+                            if (mime == DocumentsContract.Document.MIME_TYPE_DIR) continue
+                            if (!mime.startsWith("image/") && HashName.extFromName(name) == null) continue
+                            val hiddenPath = "$ROOT_PREFIX$dirRel/$name"
+                            if (!seen.add(canonicalHiddenKey(hiddenPath))) continue
+                            out += ScannedHiddenFile(
+                                hiddenPath = hiddenPath,
+                                name = name,
+                                size = if (sizeIdx >= 0) c.getLong(sizeIdx) else 0L,
+                                lastModified = if (modIdx >= 0) c.getLong(modIdx) else 0L,
+                                categoryKey = cat.key,
+                            )
+                        }
+                    }
+                } catch (e: Exception) {
+                    android.util.Log.w("CangTu", "扫描隐藏目录失败: $dirRel", e)
+                }
+            }
+        }
+        return out
+    }
+
+    /** 把 .PrivateAlbum 与历史 _.PrivateAlbum 视为同一份目录，避免重复恢复同一文件 */
+    private fun canonicalHiddenKey(path: String): String =
+        path.removePrefix(ROOT_PREFIX).replace(LEGACY_HIDDEN_ROOT_REL, HIDDEN_ROOT_REL)
+
+    /** 兼容性探测结果缓存（带系统指纹，系统更新后自动失效） */
+    private fun cachedMediaStoreHiddenCompat(): Boolean? {
+        val raw = prefs().getString(KEY_MEDIASTORE_HIDDEN_COMPAT, null) ?: return null
+        val sep = raw.indexOf('|')
+        if (sep < 0 || raw.substring(0, sep) != Build.FINGERPRINT) return null
+        return when (raw.substring(sep + 1)) {
+            "1" -> true
+            "0" -> false
+            else -> null
+        }
+    }
+
+    private fun saveMediaStoreHiddenCompat(ok: Boolean) {
+        prefs().edit()
+            .putString(KEY_MEDIASTORE_HIDDEN_COMPAT, "${Build.FINGERPRINT}|${if (ok) "1" else "0"}")
+            .apply()
+    }
+
+    /**
+     * 探测本机 MediaProvider 通过 MediaStore 移动到 "." 开头隐藏目录时的实际行为：
+     * 插入一张临时小图 → 移动到 Pictures/.PrivateAlbum/其它/ → 再查它是否仍在 Images 媒体库里。
+     * - 查不到（系统按隐藏目录处理，自动移出媒体库）→ true：无 root/Shizuku/SAF 时可走 MediaStore 兜底隐藏；
+     * - 仍查得到（路径原样保留或被改写成 _.PrivateAlbum）→ false：必须用 root / Shizuku / SAF 走复制流程。
+     * 结果按系统指纹缓存，避免每次隐藏都探测。
+     */
+    suspend fun isMediaStoreHiddenCompatible(): Boolean = withContext(Dispatchers.IO) {
+        cachedMediaStoreHiddenCompat()?.let { return@withContext it }
+        val result = probeMediaStoreHiddenDir()
+        if (result != null) saveMediaStoreHiddenCompat(result)
+        // 探测本身失败（例如临时无法插入）时不贸然拦截，交给实际隐藏流程报错
+        result ?: true
+    }
+
+    private fun probeMediaStoreHiddenDir(): Boolean? {
+        val resolver = context.contentResolver
+        val probeName = "cangtu_compat_${System.currentTimeMillis()}.png"
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, probeName)
+            put(MediaStore.MediaColumns.MIME_TYPE, "image/png")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/")
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val uri = try {
+            resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+        } catch (e: Exception) {
+            android.util.Log.w("CangTu", "兼容性探测：插入测试图片失败", e)
+            null
+        } ?: return null
+        try {
+            try {
+                val bytes = Base64.decode(PROBE_PNG_BASE64, Base64.DEFAULT)
+                resolver.openOutputStream(uri)?.use { it.write(bytes) }
+            } catch (e: Exception) {
+                android.util.Log.w("CangTu", "兼容性探测：写入测试图片失败", e)
+            }
+            runCatching {
+                resolver.update(uri, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
+            }
+            val targetRel = "$HIDDEN_ROOT_REL/${PhotoCategory.OTHER.label}/"
+            val move = ContentValues().apply {
+                put(MediaStore.MediaColumns.RELATIVE_PATH, targetRel)
+                put(MediaStore.MediaColumns.DISPLAY_NAME, probeName)
+            }
+            val moved = try {
+                resolver.update(uri, move, null, null) > 0
+            } catch (e: Exception) {
+                android.util.Log.w("CangTu", "兼容性探测：移动到隐藏目录失败", e)
+                false
+            }
+            if (!moved) {
+                android.util.Log.i("CangTu", "兼容性探测：MediaStore 无法移动到隐藏目录，兜底隐藏不可用")
+                return false
+            }
+            val actualRel: String? = try {
+                val id = ContentUris.parseId(uri)
+                var rel: String? = null
+                resolver.query(
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    arrayOf(MediaStore.MediaColumns.RELATIVE_PATH),
+                    "${MediaStore.MediaColumns._ID} = ?",
+                    arrayOf(id.toString()),
+                    null,
+                )?.use { c ->
+                    if (c.moveToFirst()) rel = c.getString(0) ?: ""
+                }
+                rel
+            } catch (e: Exception) {
+                android.util.Log.w("CangTu", "兼容性探测：查询测试图片失败", e)
+                return null
+            }
+            // 移动后仍能从 Images 媒体库查到（无论路径原样还是被改写），说明其他应用也还能看到
+            val compatible = actualRel == null
+            android.util.Log.i(
+                "CangTu",
+                "兼容性探测：移动后媒体库路径=$actualRel，MediaStore 兜底=${if (compatible) "可用" else "不可用"}",
+            )
+            return compatible
+        } finally {
+            val deleted = runCatching { resolver.delete(uri, null, null) }.getOrDefault(0)
+            if (deleted == 0) {
+                runCatching {
+                    val id = ContentUris.parseId(uri)
+                    resolver.delete(
+                        MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL),
+                        "${MediaStore.MediaColumns._ID} = ?",
+                        arrayOf(id.toString()),
+                    )
+                }
+            }
+        }
     }
 
     /**
@@ -1722,13 +2074,20 @@ class PrivateAlbumManager(
     ): OpResult {
         if (items.isEmpty()) return OpResult(0, 0, "没有选中照片")
         val useRoot = withContext(Dispatchers.IO) { RootHelper.isRootAvailable() }
-        if (useRoot) return restoreWithRoot(items, onProgress)
-        if (ShizukuHelper.canUse()) {
-            val r = restoreWithShizuku(items, onProgress)
-            if (r != null && (r.moved > 0 || savedTreeUri() == null)) return r
+        val result = if (useRoot) {
+            restoreWithRoot(items, onProgress)
+        } else {
+            val shizukuResult = if (ShizukuHelper.canUse()) restoreWithShizuku(items, onProgress) else null
+            if (shizukuResult != null && (shizukuResult.moved > 0 || savedTreeUri() == null)) {
+                shizukuResult
+            } else if (savedTreeUri() == null) {
+                OpResult(0, items.size, "恢复需要 root、Shizuku 或先授权 Pictures 目录")
+            } else {
+                restoreWithSaf(items, onProgress)
+            }
         }
-        if (savedTreeUri() == null) return OpResult(0, items.size, "恢复需要 root、Shizuku 或先授权 Pictures 目录")
-        return restoreWithSaf(items, onProgress)
+        if (result.moved > 0) try { writeHiddenManifest() } catch (_: Exception) { }
+        return result
     }
 
     /**
@@ -1827,6 +2186,7 @@ class PrivateAlbumManager(
         }
         if (succeeded.isNotEmpty()) {
             deleteHiddenChunked(succeeded.map { it.hiddenPath })
+            try { writeHiddenManifest() } catch (_: Exception) { }
         }
         val deleted = succeeded.size
         val failed = items.size - deleted
@@ -2072,6 +2432,12 @@ class PrivateAlbumManager(
 
     private fun shQuote(s: String): String = "'" + s.replace("'", "'\\''") + "'"
 
+    /** 给文件名加序号：foo.jpg → foo_1.jpg、foo_2.jpg…（用于目标文件已存在时避让） */
+    private fun suffixedName(name: String, index: Int): String {
+        val dot = name.lastIndexOf('.')
+        return if (dot > 0) "${name.substring(0, dot)}_$index${name.substring(dot)}" else "${name}_$index"
+    }
+
     /** 没有 root：经 SAF 读取隐藏文件 → MediaStore 插入到原目录（重名自动加序号）→ 删除隐藏文件 */
     private suspend fun restoreWithSaf(
         items: List<HiddenPhotoEntity>,
@@ -2217,5 +2583,11 @@ class PrivateAlbumManager(
         private const val PREFS = "private_album"
         private const val KEY_TREE_URI = "saf_tree_uri"
         private const val KEY_DIRS_READY = "hidden_dirs_ready"
+        private const val KEY_MEDIASTORE_HIDDEN_COMPAT = "media_store_hidden_compat"
+        private const val MANIFEST_NAME = ".cangtu_manifest.json"
+        private const val LEGACY_HIDDEN_ROOT_REL = "Pictures/_.PrivateAlbum"
+        /** 1x1 透明 PNG，用于兼容性探测 */
+        private const val PROBE_PNG_BASE64 =
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
     }
 }
