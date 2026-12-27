@@ -67,6 +67,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -149,6 +150,47 @@ private val CLOUD_FILTERS = listOf(
     HiddenFilter.CLOUD_NOT_DOWNLOADED,
 )
 
+/** 本地隐私照片排序方式；切到新方式时采用它更自然的默认方向。
+ *  隐私目录里的文件名都是哈希，按文件名没有意义，所以不提供文件名排序（首页才有） */
+private enum class HiddenSort(val label: String, val defaultDescending: Boolean) {
+    HIDDEN_TIME("隐藏时间", true),
+    TAKEN_TIME("拍摄时间", true),
+    FILE_SIZE("文件大小", true),
+}
+
+/** 云端照片排序方式；默认保持服务端返回顺序（各分类内按云端更新时间倒序）；
+ *  云端文件名同样是哈希，不提供文件名排序 */
+private enum class CloudSort(val label: String, val defaultDescending: Boolean) {
+    DEFAULT("云端时间", true),
+    FILE_SIZE("文件大小", true),
+}
+
+private fun sortHiddenItems(items: List<HiddenPhotoEntity>, sort: HiddenSort, descending: Boolean): List<HiddenPhotoEntity> {
+    if (sort == HiddenSort.HIDDEN_TIME && descending) return items // 与数据库默认查询顺序一致，无需重排
+    val primary = when (sort) {
+        HiddenSort.HIDDEN_TIME -> compareBy<HiddenPhotoEntity> { it.hiddenAt }
+        HiddenSort.TAKEN_TIME -> compareBy<HiddenPhotoEntity> { it.dateModified }
+        HiddenSort.FILE_SIZE -> compareBy<HiddenPhotoEntity> { it.size }
+    }
+    val directed = if (descending) primary.reversed() else primary
+    // 同一批隐藏的照片 hiddenAt 相同，用路径兜底保证顺序稳定
+    return items.sortedWith(directed.thenBy { it.hiddenPath })
+}
+
+private fun sortCloudItems(
+    items: List<Pair<CloudBackupManager.CloudFile, PhotoCategory>>,
+    sort: CloudSort,
+    descending: Boolean,
+): List<Pair<CloudBackupManager.CloudFile, PhotoCategory>> {
+    if (sort == CloudSort.DEFAULT) return items
+    val primary = when (sort) {
+        CloudSort.DEFAULT -> return items
+        CloudSort.FILE_SIZE -> compareBy<Pair<CloudBackupManager.CloudFile, PhotoCategory>> { it.first.size }
+    }
+    val directed = if (descending) primary.reversed() else primary
+    return items.sortedWith(directed.thenBy { it.first.fileId })
+}
+
 // 「同时删除云端备份」上次选择（删除、恢复各存一份）
 private const val KEY_DELETE_CLOUD_ON_DELETE = "privacy_delete_cloud_on_delete"
 private const val KEY_DELETE_CLOUD_ON_RESTORE = "privacy_delete_cloud_on_restore"
@@ -176,6 +218,13 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
     var showFilterMenu by remember { mutableStateOf(false) }
     var hiddenFilterName by rememberSaveable { mutableStateOf(HiddenFilter.ALL.name) }
     val hiddenFilter = HiddenFilter.entries.firstOrNull { it.name == hiddenFilterName } ?: HiddenFilter.ALL
+    // 本地 / 云端各自的排序方式和方向（只影响展示顺序，不改数据库和云端数据）
+    var hiddenSortName by rememberSaveable { mutableStateOf(HiddenSort.HIDDEN_TIME.name) }
+    val hiddenSort = HiddenSort.entries.firstOrNull { it.name == hiddenSortName } ?: HiddenSort.HIDDEN_TIME
+    var hiddenSortDescending by rememberSaveable { mutableStateOf(HiddenSort.HIDDEN_TIME.defaultDescending) }
+    var cloudSortName by rememberSaveable { mutableStateOf(CloudSort.DEFAULT.name) }
+    val cloudSort = CloudSort.entries.firstOrNull { it.name == cloudSortName } ?: CloudSort.DEFAULT
+    var cloudSortDescending by rememberSaveable { mutableStateOf(CloudSort.DEFAULT.defaultDescending) }
     var cloudSelectedTab by rememberSaveable { mutableStateOf(0) }
     var cloudDetailKey by rememberSaveable { mutableStateOf<String?>(null) }
     var cloudDeleteTarget by remember { mutableStateOf<CloudBackupManager.CloudFile?>(null) }
@@ -361,8 +410,9 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
     val counts = remember(statusItems) { PhotoCategory.entries.associateWith { c -> statusItems.count { it.photoCategory == c } } }
     // 分类胶囊始终展示全部分组（包括 0 张的分组）
     val visibleCategories = PhotoCategory.entries
-    val filtered = remember(statusItems, selectedTab) {
-        if (selectedTab == 0) statusItems else statusItems.filter { it.photoCategory == PhotoCategory.entries[selectedTab - 1] }
+    val filtered = remember(statusItems, selectedTab, hiddenSort, hiddenSortDescending) {
+        val base = if (selectedTab == 0) statusItems else statusItems.filter { it.photoCategory == PhotoCategory.entries[selectedTab - 1] }
+        sortHiddenItems(base, hiddenSort, hiddenSortDescending)
     }
     // 是否已具备读取隐藏原图的权限（root 或已授权 Pictures 目录）；云备份面板里的文案/按钮随授权结果刷新
     val canAccessHidden = remember(cloudReadTick) { vm.canAccessHiddenForCloud() }
@@ -572,12 +622,13 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
     val cloudCounts = remember(cloudFilterItems) {
         PhotoCategory.entries.associateWith { c -> cloudFilterItems.count { it.second == c } }
     }
-    val cloudFiltered = remember(cloudFilterItems, cloudSelectedTab) {
-        if (cloudSelectedTab == 0) {
+    val cloudFiltered = remember(cloudFilterItems, cloudSelectedTab, cloudSort, cloudSortDescending) {
+        val base = if (cloudSelectedTab == 0) {
             cloudFilterItems
         } else {
             cloudFilterItems.filter { it.second == PhotoCategory.entries.getOrNull(cloudSelectedTab - 1) }
         }
+        sortCloudItems(base, cloudSort, cloudSortDescending)
     }
     val pendingUpload = (items.size - backedUpCount).coerceAtLeast(0)
     val pendingDownload = (cloudCount - downloadedCount).coerceAtLeast(0)
@@ -856,12 +907,36 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                     }
                     cloudInventory.files.isEmpty() -> CloudMessage("云端「藏图备份」里还没有照片")
                     else -> {
-                        CategoryTabs(
-                            total = cloudFilterItems.size,
-                            counts = cloudCounts,
-                            selected = cloudSelectedTab,
-                            onSelect = { cloudSelectedTab = it },
-                        )
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Box(Modifier.weight(1f)) {
+                                CategoryTabs(
+                                    total = cloudFilterItems.size,
+                                    counts = cloudCounts,
+                                    selected = cloudSelectedTab,
+                                    onSelect = { cloudSelectedTab = it },
+                                )
+                            }
+                            VerticalDivider(
+                                modifier = Modifier.height(18.dp),
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
+                            )
+                            SortMenuButton(
+                                label = cloudSort.label,
+                                descending = cloudSortDescending,
+                                active = cloudSort != CloudSort.DEFAULT,
+                                options = CloudSort.entries.map {
+                                    SortOption(it.name, it.label, it == cloudSort)
+                                },
+                                onSelectOption = { key ->
+                                    val picked = CloudSort.entries.firstOrNull { it.name == key }
+                                    if (picked != null && picked != cloudSort) {
+                                        cloudSortName = picked.name
+                                        cloudSortDescending = picked.defaultDescending
+                                    }
+                                },
+                                onDescendingChange = { cloudSortDescending = it },
+                            )
+                        }
                         if (cloudFiltered.isEmpty()) {
                             CloudMessage("这个分组里没有云盘照片")
                         } else {
@@ -909,13 +984,37 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                     }
                 }
             } else {
-                CategoryTabs(
-                    total = statusItems.size,
-                    counts = counts,
-                    selected = selectedTab,
-                    categories = visibleCategories,
-                    onSelect = { selectedPaths = emptySet(); selectedTab = it },
-                )
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.weight(1f)) {
+                        CategoryTabs(
+                            total = statusItems.size,
+                            counts = counts,
+                            selected = selectedTab,
+                            categories = visibleCategories,
+                            onSelect = { selectedPaths = emptySet(); selectedTab = it },
+                        )
+                    }
+                    VerticalDivider(
+                        modifier = Modifier.height(18.dp),
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
+                    )
+                    SortMenuButton(
+                        label = hiddenSort.label,
+                        descending = hiddenSortDescending,
+                        active = hiddenSort != HiddenSort.HIDDEN_TIME || hiddenSortDescending != HiddenSort.HIDDEN_TIME.defaultDescending,
+                        options = HiddenSort.entries.map {
+                            SortOption(it.name, it.label, it == hiddenSort)
+                        },
+                        onSelectOption = { key ->
+                            val picked = HiddenSort.entries.firstOrNull { it.name == key }
+                            if (picked != null && picked != hiddenSort) {
+                                hiddenSortName = picked.name
+                                hiddenSortDescending = picked.defaultDescending
+                            }
+                        },
+                        onDescendingChange = { hiddenSortDescending = it },
+                    )
+                }
                 if (statusItems.isEmpty()) {
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         Text("当前筛选下没有照片", color = MaterialTheme.colorScheme.onSurfaceVariant)

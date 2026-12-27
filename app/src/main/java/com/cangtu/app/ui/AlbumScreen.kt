@@ -72,6 +72,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -113,6 +114,28 @@ import kotlinx.coroutines.launch
 import com.cangtu.app.analysis.AnalysisProgress
 import com.cangtu.app.data.PhotoCategory
 import com.cangtu.app.data.PhotoEntity
+import java.util.Locale
+
+/** 首页照片排序方式；默认按修改时间倒序，与数据库查询顺序一致。
+ *  声明顺序即菜单里的排列顺序：一长一短交替（修改时间/文件名、拍摄时间/大小），每行宽度更均衡 */
+private enum class AlbumSort(val label: String, val defaultDescending: Boolean) {
+    MODIFIED("修改时间", true),
+    FILE_NAME("文件名", false),
+    TAKEN("拍摄时间", true),
+    FILE_SIZE("文件大小", true),
+}
+
+private fun sortAlbumPhotos(items: List<PhotoEntity>, sort: AlbumSort, descending: Boolean): List<PhotoEntity> {
+    if (sort == AlbumSort.MODIFIED && descending) return items // 与数据库默认查询顺序一致，无需重排
+    val primary = when (sort) {
+        AlbumSort.MODIFIED -> compareBy<PhotoEntity> { it.dateModified }
+        AlbumSort.TAKEN -> compareBy<PhotoEntity> { it.dateTaken }
+        AlbumSort.FILE_NAME -> compareBy<PhotoEntity> { it.displayName.lowercase(Locale.getDefault()) }
+        AlbumSort.FILE_SIZE -> compareBy<PhotoEntity> { it.size }
+    }
+    val directed = if (descending) primary.reversed() else primary
+    return items.sortedWith(directed.thenBy { it.mediaId })
+}
 
 /** Set<Long> 的 rememberSaveable 保存器 */
 private val SelectedIdsSaver = listSaver<Set<Long>, Long>(
@@ -180,6 +203,9 @@ fun AlbumScreen(vm: AlbumViewModel) {
     }
 
     var selectedTab by rememberSaveable { mutableStateOf(0) }
+    var albumSortName by rememberSaveable { mutableStateOf(AlbumSort.MODIFIED.name) }
+    val albumSort = AlbumSort.entries.firstOrNull { it.name == albumSortName } ?: AlbumSort.MODIFIED
+    var albumSortDescending by rememberSaveable { mutableStateOf(AlbumSort.MODIFIED.defaultDescending) }
     val gridState = rememberLazyGridState()
     val scope = rememberCoroutineScope()
     var selectedId by rememberSaveable { mutableStateOf<Long?>(null) }
@@ -277,10 +303,11 @@ fun AlbumScreen(vm: AlbumViewModel) {
         PhotoCategory.entries.associateWith { c -> photos.count { categoryOf(it) == c } }
     }
     val correctedCount = remember(photos) { photos.count { it.corrected } }
-    val filtered = remember(photos, selectedTab, strictGrouping) {
+    val filtered = remember(photos, selectedTab, strictGrouping, albumSort, albumSortDescending) {
         val categoryOf: (PhotoEntity) -> PhotoCategory = { if (strictGrouping) it.strictCategory else it.effectiveCategory }
-        if (selectedTab == 0) photos
+        val base = if (selectedTab == 0) photos
         else photos.filter { categoryOf(it) == PhotoCategory.entries[selectedTab - 1] }
+        sortAlbumPhotos(base, albumSort, albumSortDescending)
     }
     val photoById = remember(photos) { photos.associateBy { it.mediaId } }
     val selectedPhoto = selectedId?.let { photoById[it] }
@@ -514,16 +541,40 @@ fun AlbumScreen(vm: AlbumViewModel) {
                 }
                 ProgressSection(progress)
                 if (photos.isNotEmpty()) {
-                    CategoryTabs(
-                        total = photos.size,
-                        counts = counts,
-                        selected = selectedTab,
-                        onSelect = {
-                            // 切换分组时清空选择，避免误删不在当前视野里的照片
-                            selectedIds = emptySet()
-                            selectedTab = it
-                        },
-                    )
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.weight(1f)) {
+                            CategoryTabs(
+                                total = photos.size,
+                                counts = counts,
+                                selected = selectedTab,
+                                onSelect = {
+                                    // 切换分组时清空选择，避免误删不在当前视野里的照片
+                                    selectedIds = emptySet()
+                                    selectedTab = it
+                                },
+                            )
+                        }
+                        VerticalDivider(
+                            modifier = Modifier.height(18.dp),
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
+                        )
+                        SortMenuButton(
+                            label = albumSort.label,
+                            descending = albumSortDescending,
+                            active = albumSort != AlbumSort.MODIFIED || albumSortDescending != AlbumSort.MODIFIED.defaultDescending,
+                            options = AlbumSort.entries.map {
+                                SortOption(it.name, it.label, it == albumSort)
+                            },
+                            onSelectOption = { key ->
+                                val picked = AlbumSort.entries.firstOrNull { it.name == key }
+                                if (picked != null && picked != albumSort) {
+                                    albumSortName = picked.name
+                                    albumSortDescending = picked.defaultDescending
+                                }
+                            },
+                            onDescendingChange = { albumSortDescending = it },
+                        )
+                    }
                 }
                 when {
                     photos.isEmpty() -> EmptyView(progress)
