@@ -220,7 +220,11 @@ class PrivateAlbumManager(
      * 1. 顺序查元数据并预分配不冲突的目标文件名（很快）；
      * 2. 多协程并发生成预览图并 update 移动（每张完成回调一次 onProgress）。
      */
-    suspend fun hide(ids: List<Long>, onProgress: (done: Int, total: Int) -> Unit = { _, _ -> }): OpResult {
+    suspend fun hide(
+        ids: List<Long>,
+        skippedInvalid: Int = 0,
+        onProgress: (done: Int, total: Int) -> Unit = { _, _ -> },
+    ): OpResult {
         if (ids.isEmpty()) return OpResult(0, 0, "没有选中照片")
         val isVivo = isVivoLike()
         val hasRoot = RootHelper.peek() == true
@@ -251,7 +255,8 @@ class PrivateAlbumManager(
         takenNames.values.forEach { existingNames.addAll(it) }
 
         val now = System.currentTimeMillis()
-        var failed = 0
+        // 发起隐藏前已被系统判定不存在/无法访问而跳过的照片，也计入失败数
+        var failed = skippedInvalid
         var nomediaFailed = 0
         val rows = Collections.synchronizedList(ArrayList<HiddenPhotoEntity>())
         val mergedCount = AtomicInteger(0)

@@ -85,6 +85,8 @@ class CloudBackupManager(
     suspend fun backup(
         onProgress: (done: Int, total: Int) -> Unit,
         isCancelled: () -> Boolean,
+        preloadedCloudFiles: List<CloudFile>? = null,
+        skipCloudDeleted: Boolean = false,
     ): Result = withContext(Dispatchers.IO) {
         val auth = store.load()
             ?: return@withContext Result(0, 0, 0, false, false, "请先连接 139 云盘")
@@ -106,15 +108,14 @@ class CloudBackupManager(
             return@withContext Result(0, 0, 0, false, false, "连接 139 云盘失败：${e.message ?: "网络错误"}")
         }
 
-        // 以实时云端列表判断哪些本地照片还没备份
-        val cloudFiles = try {
+        // 以实时云端列表判断哪些本地照片还没备份；从云备份面板发起时直接沿用面板刚拉到的列表，不再重复请求
+        val cloudFiles = preloadedCloudFiles ?: try {
             listCloudFiles(client)
         } catch (e: Cloud139Client.AuthExpiredException) {
             return@withContext Result(0, 0, 0, false, true, "139 云盘授权已过期，请重新连接后再上传")
         } catch (e: Exception) {
             return@withContext Result(0, 0, 0, false, false, "读取云端文件列表失败：${e.message ?: "网络错误"}")
         }
-        val cloudIds = buildCloudIdentifiers(cloudFiles)
         val records = dao.getCloudBackups().associateBy { it.mediaId }
         // 从没上传过，但云端已经有相同哈希的文件（其他设备传过）：来源直接标为「云端下载」，之后跟随云端删除
         val matchedFromCloud = localItemsMatchedCloudByHash(items, records, cloudFiles)
@@ -124,12 +125,11 @@ class CloudBackupManager(
             }
             Log.i(TAG, "139 上传：${matchedFromCloud.size} 张本地照片云端已有相同哈希，来源标为云端下载")
         }
-        val pending = items.filter { item ->
-            localKeysOf(item, records[item.mediaId]).none { it in cloudIds }
-        }
+        val pending = pendingUploadItems(items, records, cloudFiles, skipCloudDeleted)
         val skipped = items.size - pending.size
         if (pending.isEmpty()) {
-            return@withContext Result(0, skipped, 0, false, false, "本地照片已全部在云端")
+            val msg = if (skipCloudDeleted) "没有需要自动上传的新照片" else "本地照片已全部在云端"
+            return@withContext Result(0, skipped, 0, false, false, msg)
         }
 
         // 顺序解析根目录与各分类目录（云端目录可能已被删光，需要重建）
@@ -156,7 +156,7 @@ class CloudBackupManager(
         val authExpired = AtomicBoolean(false)
         val firstError = AtomicReference<String?>(null)
         val tmpDir = File(context.cacheDir, "cloud139_tmp").apply { mkdirs() }
-        val semaphore = Semaphore(CONCURRENCY)
+        val semaphore = Semaphore(UPLOAD_CONCURRENCY)
         onProgress(0, pending.size)
 
         coroutineScope {
@@ -253,6 +253,7 @@ class CloudBackupManager(
     suspend fun download(
         onProgress: (done: Int, total: Int) -> Unit,
         isCancelled: () -> Boolean,
+        preloadedCloudFiles: List<CloudFile>? = null,
     ): Result = withContext(Dispatchers.IO) {
         val auth = store.load()
             ?: return@withContext Result(0, 0, 0, false, false, "请先连接 139 云盘")
@@ -271,7 +272,8 @@ class CloudBackupManager(
             return@withContext Result(0, 0, 0, false, false, "连接 139 云盘失败：${e.message ?: "网络错误"}")
         }
 
-        val cloudFiles = try {
+        // 从云备份面板发起时直接沿用面板刚拉到的列表，不再重复请求
+        val cloudFiles = preloadedCloudFiles ?: try {
             listCloudFiles(client)
         } catch (e: Cloud139Client.AuthExpiredException) {
             return@withContext Result(0, 0, 0, false, true, "139 云盘授权已过期，请重新连接后再下载")
@@ -304,7 +306,7 @@ class CloudBackupManager(
         val authExpired = AtomicBoolean(false)
         val firstError = AtomicReference<String?>(null)
         val tmpDir = File(context.cacheDir, "cloud139_tmp").apply { mkdirs() }
-        val semaphore = Semaphore(CONCURRENCY)
+        val semaphore = Semaphore(DOWNLOAD_CONCURRENCY)
         onProgress(0, pending.size)
 
         coroutineScope {
@@ -496,7 +498,9 @@ class CloudBackupManager(
     companion object {
         private const val TAG = "CangTu"
         const val ROOT_FOLDER = "藏图备份"
-        private const val CONCURRENCY = 4
+        // 139 云盘上传并发过高可能触发服务端节流，上传用 2 并发；下载仍用 4 并发
+        private const val UPLOAD_CONCURRENCY = 2
+        private const val DOWNLOAD_CONCURRENCY = 4
 
         // ---- 本地照片与云端文件的对应关系（供 UI 计数与上传/下载判断共用） ----
 
@@ -598,6 +602,25 @@ class CloudBackupManager(
             return items.filter { item ->
                 if (item.source != HiddenPhotoEntity.SOURCE_LOCAL) return@filter false
                 val rec = records[item.mediaId] ?: return@filter false
+                localKeysOf(item, rec).none { it in cloudIds }
+            }
+        }
+
+        /**
+         * 本次要上传的本地照片：云端还没有对应文件的。
+         * skipCloudDeleted=true（隐藏后的自动上传）时只上传从没有过上传记录的照片，
+         * 「上传过但云端已删除」的照片不自动重传，由用户手动点「上传到云端」处理。
+         */
+        fun pendingUploadItems(
+            items: List<HiddenPhotoEntity>,
+            records: Map<Long, CloudBackupEntity>,
+            cloudFiles: List<CloudFile>,
+            skipCloudDeleted: Boolean = false,
+        ): List<HiddenPhotoEntity> {
+            val cloudIds = buildCloudIdentifiers(cloudFiles)
+            return items.filter { item ->
+                val rec = records[item.mediaId]
+                if (skipCloudDeleted && rec != null) return@filter false
                 localKeysOf(item, rec).none { it in cloudIds }
             }
         }

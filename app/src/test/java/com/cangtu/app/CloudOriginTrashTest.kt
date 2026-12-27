@@ -189,4 +189,28 @@ class CloudOriginTrashTest {
         assertEquals(setOf("fid-1"), CloudBackupManager.referencedRemoteFileIds(listOf(b), records))
         assertTrue(CloudBackupManager.referencedRemoteFileIds(listOf(a), emptyMap()).isEmpty())
     }
+
+    @Test
+    fun autoUploadSkipsUploadedButCloudDeletedPhotos() {
+        val cloudDeleted = item(1, hashName, HiddenPhotoEntity.SOURCE_LOCAL)
+        val neverUploaded = item(2, "new.jpg", HiddenPhotoEntity.SOURCE_LOCAL)
+        val records = mapOf(1L to record(1))
+        val cloudFiles = listOf(cloud("other.jpg", fileId = "fid-2"))
+
+        // 手动上传：两张都缺，都要上传
+        assertEquals(
+            listOf(cloudDeleted, neverUploaded),
+            CloudBackupManager.pendingUploadItems(listOf(cloudDeleted, neverUploaded), records, cloudFiles, skipCloudDeleted = false),
+        )
+        // 自动上传：只传从未上传过的新照片，不重传上传过但云端已删除的那张
+        assertEquals(
+            listOf(neverUploaded),
+            CloudBackupManager.pendingUploadItems(listOf(cloudDeleted, neverUploaded), records, cloudFiles, skipCloudDeleted = true),
+        )
+        // 已经在云端的照片两种模式都不上传
+        val backedUp = item(3, hashName, HiddenPhotoEntity.SOURCE_LOCAL)
+        assertTrue(
+            CloudBackupManager.pendingUploadItems(listOf(backedUp), mapOf(3L to record(3)), listOf(cloud(hashName))).isEmpty(),
+        )
+    }
 }

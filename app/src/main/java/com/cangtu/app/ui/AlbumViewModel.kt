@@ -51,6 +51,13 @@ data class CloudInventory(
     val files: List<CloudBackupManager.CloudFile> = emptyList(),
 )
 
+/** 从系统异常信息「Invalid Uri: content://media/external/images/media/<id>」里取出失效照片的 mediaId */
+internal fun parseInvalidMediaId(message: String?): Long? {
+    if (message == null) return null
+    val m = Regex("""/media/(\d+)""").find(message) ?: return null
+    return m.groupValues[1].toLongOrNull()
+}
+
 /** 隐藏/恢复/云备份等批量操作的进度（驱动界面上的进度对话框；云备份可停止） */
 data class OpProgress(
     val active: Boolean = false,
@@ -498,7 +505,8 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
             startHidden = true,
             silentAuto = true,
         ) { onProgress, isCancelled ->
-            cloudBackupManager.backup(onProgress, isCancelled)
+            // 自动上传只传从未上传过的新照片；上传过但云端已删除的不自动重传
+            cloudBackupManager.backup(onProgress, isCancelled, skipCloudDeleted = true)
         }
         if (!started) autoUploadPending = true
     }
@@ -512,25 +520,37 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
         true
     }
 
-    /** 上传到云端（本地隐私相册 → 139 云盘，只传云端缺失的） */
+    /** 上传到云端（本地隐私相册 → 139 云盘，只传云端缺失的）。沿用云备份面板已加载的云端列表，不再重复拉取 */
     fun startCloudBackup() {
         if (_cloudAuth.value == null) {
             _cloudMessage.value = "请先连接 139 云盘"
             return
         }
+        val inv = _cloudInventory.value
+        if (!inv.loaded || inv.loading) {
+            _cloudMessage.value = "云端照片列表还在加载，请稍候"
+            return
+        }
+        val snapshot = inv.files.takeIf { inv.error == null }
         launchCloudTask("正在上传到 139 云盘") { onProgress, isCancelled ->
-            cloudBackupManager.backup(onProgress, isCancelled)
+            cloudBackupManager.backup(onProgress, isCancelled, snapshot)
         }
     }
 
-    /** 从云端下载（139 云盘 → 本地隐私相册，只下本地缺失的） */
+    /** 从云端下载（139 云盘 → 本地隐私相册，只下本地缺失的）。沿用云备份面板已加载的云端列表，不再重复拉取 */
     fun startCloudDownload() {
         if (_cloudAuth.value == null) {
             _cloudMessage.value = "请先连接 139 云盘"
             return
         }
+        val inv = _cloudInventory.value
+        if (!inv.loaded || inv.loading) {
+            _cloudMessage.value = "云端照片列表还在加载，请稍候"
+            return
+        }
+        val snapshot = inv.files.takeIf { inv.error == null }
         launchCloudTask("正在从 139 云盘下载") { onProgress, isCancelled ->
-            cloudBackupManager.download(onProgress, isCancelled)
+            cloudBackupManager.download(onProgress, isCancelled, snapshot)
         }
     }
 
@@ -582,20 +602,75 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
-    /** 发起隐藏：通过系统"修改这些照片"授权弹窗拿到写权限，界面用 StartIntentSenderForResult 启动 */
-    fun requestHide(ids: List<Long>, onSystemConfirm: (IntentSender) -> Unit, onError: (String) -> Unit) {
+    /** 发起隐藏：通过系统"修改这些照片"授权弹窗拿到写权限，界面用 StartIntentSenderForResult 启动。
+     *  部分照片已被删除/无法访问时跳过它们，把剩余可访问的照片交给系统授权，并回报跳过的数量。 */
+    fun requestHide(
+        ids: List<Long>,
+        onSystemConfirm: (IntentSender, validIds: List<Long>, skipped: Int) -> Unit,
+        onError: (String) -> Unit,
+    ) {
         if (ids.isEmpty()) return
         viewModelScope.launch {
-            try {
-                val uris = ids.map { ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, it) }
-                val pi = MediaStore.createWriteRequest(app.contentResolver, uris)
-                Log.i(TAG, "requestHide ids=$ids")
-                onSystemConfirm(pi.intentSender)
-            } catch (e: Exception) {
-                Log.w(TAG, "requestHide 失败", e)
-                onError(e.message ?: "无法发起隐藏请求")
+            val existing = withContext(Dispatchers.IO) { queryExistingMediaIds(ids) }
+            var valid = ids.filter { it in existing }
+            var skipped = ids.size - valid.size
+            if (valid.isEmpty()) {
+                onError("$skipped 张照片已不存在或无法访问")
+                return@launch
+            }
+            while (true) {
+                try {
+                    val uris = valid.map { ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, it) }
+                    val pi = MediaStore.createWriteRequest(app.contentResolver, uris)
+                    Log.i(TAG, "requestHide ids=$valid skipped=$skipped")
+                    onSystemConfirm(pi.intentSender, valid, skipped)
+                    return@launch
+                } catch (e: IllegalArgumentException) {
+                    // 系统判定某张照片已不存在/无法访问（Invalid Uri）：只剔掉它，其余继续
+                    val badId = parseInvalidMediaId(e.message)
+                    if (badId == null || badId !in valid) {
+                        Log.w(TAG, "requestHide 失败", e)
+                        onError(e.message ?: "无法发起隐藏请求")
+                        return@launch
+                    }
+                    valid = valid - badId
+                    skipped++
+                    Log.w(TAG, "requestHide 跳过无法访问的照片 id=$badId，剩余 ${valid.size} 张")
+                    if (valid.isEmpty()) {
+                        onError("$skipped 张照片已不存在或无法访问")
+                        return@launch
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "requestHide 失败", e)
+                    onError(e.message ?: "无法发起隐藏请求")
+                    return@launch
+                }
             }
         }
+    }
+
+    /** 查询这些 mediaId 中哪些仍存在于媒体库（已删除/失效的不会出现在结果里） */
+    private fun queryExistingMediaIds(ids: List<Long>): Set<Long> {
+        val out = HashSet<Long>()
+        for (chunk in ids.chunked(400)) {
+            val placeholders = chunk.joinToString(",") { "?" }
+            try {
+                app.contentResolver.query(
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                    arrayOf(MediaStore.MediaColumns._ID),
+                    "${MediaStore.MediaColumns._ID} IN ($placeholders)",
+                    chunk.map { it.toString() }.toTypedArray(),
+                    null,
+                )?.use { c ->
+                    while (c.moveToNext()) out += c.getLong(0)
+                }
+            } catch (e: Exception) {
+                // 查询失败时不预先剔除，交给后面的 createWriteRequest / 隐藏流程逐张处理
+                Log.w(TAG, "查询照片是否仍存在失败: $e")
+                out += chunk
+            }
+        }
+        return out
     }
 
     private val _opProgress = MutableStateFlow(OpProgress())
@@ -605,16 +680,20 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
      * 系统授权通过后执行隐藏（挪文件 + 记录原路径 + 删分析记录）。
      * 期间通过 opProgress 上报进度，界面显示"正在隐藏 i / N"进度框直到完成。
      */
-    fun completeHide(ids: List<Long>, onResult: (moved: Int, message: String, needsSafForNomedia: Boolean) -> Unit) {
+    fun completeHide(
+        ids: List<Long>,
+        skippedInvalid: Int = 0,
+        onResult: (moved: Int, message: String, needsSafForNomedia: Boolean) -> Unit,
+    ) {
         viewModelScope.launch {
             _opProgress.value = OpProgress(active = true, title = "正在隐藏照片", done = 0, total = ids.size)
             val r = try {
-                privateAlbum.hide(ids) { done, total ->
+                privateAlbum.hide(ids, skippedInvalid) { done, total ->
                     _opProgress.value = _opProgress.value.copy(done = done, total = total)
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "completeHide 失败", e)
-                PrivateAlbumManager.OpResult(0, ids.size, "隐藏失败：${e.message ?: "未知错误"}")
+                PrivateAlbumManager.OpResult(0, ids.size + skippedInvalid, "隐藏失败：${e.message ?: "未知错误"}")
             } finally {
                 _opProgress.value = OpProgress()
             }

@@ -44,6 +44,8 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Button
@@ -116,6 +118,14 @@ private val HiddenPathsSaver = listSaver<Set<String>, String>(
 
 private enum class HiddenConfirmAction { RESTORE, DELETE }
 
+/** 隐私相册右上角过滤条件：全部 / 已备份 / 未备份 / 云端已删除 */
+private enum class HiddenFilter(val label: String) {
+    ALL("全部"),
+    BACKED_UP("已备份"),
+    NOT_BACKED_UP("未备份"),
+    CLOUD_DELETED("云端已删除"),
+}
+
 // 「同时删除云端备份」上次选择（删除、恢复各存一份）
 private const val KEY_DELETE_CLOUD_ON_DELETE = "privacy_delete_cloud_on_delete"
 private const val KEY_DELETE_CLOUD_ON_RESTORE = "privacy_delete_cloud_on_restore"
@@ -139,6 +149,9 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
 
     var showCloudSheet by remember { mutableStateOf(false) }
     var showCloudLogin by remember { mutableStateOf(false) }
+    var showFilterMenu by remember { mutableStateOf(false) }
+    var hiddenFilterName by rememberSaveable { mutableStateOf(HiddenFilter.ALL.name) }
+    val hiddenFilter = HiddenFilter.entries.firstOrNull { it.name == hiddenFilterName } ?: HiddenFilter.ALL
 
     // 备份进度弹窗显示期间保持屏幕常亮（点「后台进行」后交给唤醒锁，不再强制亮屏）
     val keepScreenOn = opProgress.active && opProgress.canCancel && !backupProgressHidden
@@ -227,9 +240,52 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
     var pendingRestorePaths by remember { mutableStateOf<List<String>?>(null) }
     var pendingRestoreDeleteCloud by remember { mutableStateOf(false) }
 
-    val counts = remember(items) { PhotoCategory.entries.associateWith { c -> items.count { it.photoCategory == c } } }
+    val backupById = remember(cloudBackups) { cloudBackups.associateBy { it.mediaId } }
+    val cloudIdentifiers = remember(cloudInventory.files) {
+        CloudBackupManager.buildCloudIdentifiers(cloudInventory.files)
+    }
+    // 已备份：云端仍有对应文件（来源不限）；云端已删除：本机来源、上传过但云端找不到
+    val backedUpPaths = remember(items, backupById, cloudIdentifiers, cloudInventory.loaded) {
+        if (!cloudInventory.loaded) {
+            emptySet()
+        } else {
+            items.filter { item ->
+                CloudBackupManager.localKeysOf(item, backupById[item.mediaId]).any { it in cloudIdentifiers }
+            }.map { it.hiddenPath }.toSet()
+        }
+    }
+    val cloudDeletedPaths = remember(items, backupById, cloudInventory.files, cloudInventory.loaded) {
+        if (!cloudInventory.loaded) {
+            emptySet()
+        } else {
+            CloudBackupManager.uploadedLocalsMissingFromCloud(items, backupById, cloudInventory.files)
+                .map { it.hiddenPath }.toSet()
+        }
+    }
+    val filterCounts = remember(items, backedUpPaths, cloudDeletedPaths) {
+        mapOf(
+            HiddenFilter.ALL to items.size,
+            HiddenFilter.BACKED_UP to items.count { it.hiddenPath in backedUpPaths },
+            HiddenFilter.NOT_BACKED_UP to items.count {
+                it.hiddenPath !in backedUpPaths && it.hiddenPath !in cloudDeletedPaths
+            },
+            HiddenFilter.CLOUD_DELETED to items.count { it.hiddenPath in cloudDeletedPaths },
+        )
+    }
+    // 状态过滤后的照片列表（分组、计数、全选都基于它）
+    val statusItems = remember(items, hiddenFilter, backedUpPaths, cloudDeletedPaths) {
+        when (hiddenFilter) {
+            HiddenFilter.ALL -> items
+            HiddenFilter.BACKED_UP -> items.filter { it.hiddenPath in backedUpPaths }
+            HiddenFilter.NOT_BACKED_UP -> items.filter {
+                it.hiddenPath !in backedUpPaths && it.hiddenPath !in cloudDeletedPaths
+            }
+            HiddenFilter.CLOUD_DELETED -> items.filter { it.hiddenPath in cloudDeletedPaths }
+        }
+    }
+    val counts = remember(statusItems) { PhotoCategory.entries.associateWith { c -> statusItems.count { it.photoCategory == c } } }
     // 选中的分组变空后回到「全部」
-    LaunchedEffect(items, selectedTab) {
+    LaunchedEffect(statusItems, selectedTab) {
         if (selectedTab > 0) {
             val cat = PhotoCategory.entries.getOrNull(selectedTab - 1)
             if (cat == null || (counts[cat] ?: 0) == 0) selectedTab = 0
@@ -238,8 +294,8 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
     val visibleCategories = remember(counts) {
         PhotoCategory.entries.filter { (counts[it] ?: 0) > 0 }
     }
-    val filtered = remember(items, selectedTab) {
-        if (selectedTab == 0) items else items.filter { it.photoCategory == PhotoCategory.entries[selectedTab - 1] }
+    val filtered = remember(statusItems, selectedTab) {
+        if (selectedTab == 0) statusItems else statusItems.filter { it.photoCategory == PhotoCategory.entries[selectedTab - 1] }
     }
 
     val scope = rememberCoroutineScope()
@@ -362,23 +418,11 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
         if (cloudAuth != null) vm.refreshCloudInventory()
     }
 
-    val backupById = remember(cloudBackups) { cloudBackups.associateBy { it.mediaId } }
     val localIdentifiers = remember(items, backupById) {
         CloudBackupManager.buildLocalIdentifiers(items, backupById)
     }
-    val cloudIdentifiers = remember(cloudInventory.files) {
-        CloudBackupManager.buildCloudIdentifiers(cloudInventory.files)
-    }
     val cloudCount = cloudInventory.files.size
-    val backedUpCount = remember(items, backupById, cloudIdentifiers, cloudInventory.loaded) {
-        if (!cloudInventory.loaded) {
-            0
-        } else {
-            items.count { item ->
-                CloudBackupManager.localKeysOf(item, backupById[item.mediaId]).any { it in cloudIdentifiers }
-            }
-        }
-    }
+    val backedUpCount = backedUpPaths.size
     val downloadedCount = remember(cloudInventory.files, localIdentifiers, cloudInventory.loaded) {
         if (!cloudInventory.loaded) {
             0
@@ -388,13 +432,7 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
             }
         }
     }
-    val cloudDeletedUploadedCount = remember(items, backupById, cloudInventory.files, cloudInventory.loaded) {
-        if (!cloudInventory.loaded) {
-            0
-        } else {
-            CloudBackupManager.uploadedLocalsMissingFromCloud(items, backupById, cloudInventory.files).size
-        }
-    }
+    val cloudDeletedUploadedCount = cloudDeletedPaths.size
     val pendingUpload = (items.size - backedUpCount).coerceAtLeast(0)
     val pendingDownload = (cloudCount - downloadedCount).coerceAtLeast(0)
     val lastBackupAt = remember(items, backupById) {
@@ -415,7 +453,7 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                         )
                         Text(
                             if (inSelection) "点按照片继续选择 · 横向滑动框选 / 取消"
-                            else "已隐藏 ${items.size} 张，$backedUpCount 张已备份云端",
+                            else "共${items.size}张，已上传${backedUpCount}张",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -434,6 +472,96 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                             Icon(Icons.Filled.Close, contentDescription = "取消选择")
                         }
                     } else {
+                        Box {
+                            val filterActive = hiddenFilter != HiddenFilter.ALL
+                            FilledTonalIconButton(
+                                onClick = { showFilterMenu = true },
+                                modifier = Modifier
+                                    .padding(end = 4.dp)
+                                    .size(40.dp)
+                                    .semantics { contentDescription = "过滤" },
+                                colors = IconButtonDefaults.filledTonalIconButtonColors(
+                                    containerColor = if (filterActive) {
+                                        MaterialTheme.colorScheme.primaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.surfaceContainerHigh
+                                    },
+                                    contentColor = if (filterActive) {
+                                        MaterialTheme.colorScheme.onPrimaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                ),
+                            ) {
+                                FilterIcon(modifier = Modifier.size(20.dp))
+                            }
+                            DropdownMenu(
+                                expanded = showFilterMenu,
+                                onDismissRequest = { showFilterMenu = false },
+                                shape = RoundedCornerShape(18.dp),
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                tonalElevation = 0.dp,
+                                shadowElevation = 10.dp,
+                                modifier = Modifier.width(220.dp),
+                            ) {
+                                HiddenFilter.entries.forEach { option ->
+                                    val selected = option == hiddenFilter
+                                    DropdownMenuItem(
+                                        leadingIcon = {
+                                            Box(Modifier.size(18.dp), contentAlignment = Alignment.Center) {
+                                                if (selected) {
+                                                    Icon(
+                                                        Icons.Filled.Check,
+                                                        contentDescription = null,
+                                                        tint = MaterialTheme.colorScheme.primary,
+                                                        modifier = Modifier.size(18.dp),
+                                                    )
+                                                }
+                                            }
+                                        },
+                                        text = {
+                                            Text(
+                                                option.label,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                                color = if (selected) {
+                                                    MaterialTheme.colorScheme.primary
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurface
+                                                },
+                                            )
+                                        },
+                                        trailingIcon = {
+                                            Surface(
+                                                shape = RoundedCornerShape(50),
+                                                color = if (selected) {
+                                                    MaterialTheme.colorScheme.primaryContainer
+                                                } else {
+                                                    MaterialTheme.colorScheme.surfaceContainerHighest
+                                                },
+                                            ) {
+                                                Text(
+                                                    "${filterCounts[option] ?: 0}",
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 1.dp),
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = if (selected) {
+                                                        MaterialTheme.colorScheme.onPrimaryContainer
+                                                    } else {
+                                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                                    },
+                                                )
+                                            }
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 14.dp),
+                                        onClick = {
+                                            hiddenFilterName = option.name
+                                            showFilterMenu = false
+                                            selectedPaths = emptySet()
+                                        },
+                                    )
+                                }
+                            }
+                        }
                         FilledTonalIconButton(
                             onClick = {
                                 // 备份进行中再点「云备份」：恢复显示进度弹窗
@@ -504,14 +632,20 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                     }
                 }
             } else {
-                CategoryTabs(
-                    total = items.size,
-                    counts = counts,
-                    selected = selectedTab,
-                    categories = visibleCategories,
-                    onSelect = { selectedPaths = emptySet(); selectedTab = it },
-                )
-                if (filtered.isEmpty()) {
+                if (statusItems.isNotEmpty()) {
+                    CategoryTabs(
+                        total = statusItems.size,
+                        counts = counts,
+                        selected = selectedTab,
+                        categories = visibleCategories,
+                        onSelect = { selectedPaths = emptySet(); selectedTab = it },
+                    )
+                }
+                if (statusItems.isEmpty()) {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Text("当前筛选下没有照片", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                } else if (filtered.isEmpty()) {
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         Text("这个分组里没有隐藏的照片", color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
@@ -842,8 +976,8 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                                 showCloudSheet = false
                                 vm.startCloudBackup()
                             },
-                            enabled = cloudInventory.loaded && pendingUpload > 0 && !opProgress.active &&
-                                !cloudExpired && vm.canReadHiddenForBackup(),
+                            enabled = cloudInventory.loaded && !cloudInventory.loading && pendingUpload > 0 &&
+                                !opProgress.active && !cloudExpired && vm.canReadHiddenForBackup(),
                             modifier = Modifier.weight(1f).height(46.dp),
                         ) { Text("上传到云端") }
                         OutlinedButton(
@@ -851,8 +985,8 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                                 showCloudSheet = false
                                 vm.startCloudDownload()
                             },
-                            enabled = cloudInventory.loaded && pendingDownload > 0 && !opProgress.active &&
-                                !cloudExpired && vm.canWriteHiddenForCloud(),
+                            enabled = cloudInventory.loaded && !cloudInventory.loading && pendingDownload > 0 &&
+                                !opProgress.active && !cloudExpired && vm.canWriteHiddenForCloud(),
                             modifier = Modifier.weight(1f).height(46.dp),
                         ) { Text("从云端下载") }
                     }

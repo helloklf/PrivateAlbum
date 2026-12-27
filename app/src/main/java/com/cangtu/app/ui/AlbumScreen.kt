@@ -205,6 +205,8 @@ fun AlbumScreen(vm: AlbumViewModel) {
     var pendingDeleteIds by remember { mutableStateOf<List<Long>>(emptyList()) }
     // 等待系统"修改照片"授权弹窗返回的隐藏 id
     var pendingHideIds by remember { mutableStateOf<List<Long>>(emptyList()) }
+    // 发起隐藏前发现已不存在/无法访问而跳过的照片数量
+    var pendingHideSkipped by remember { mutableStateOf(0) }
 
     // 隐藏目录初始化弹窗：vivo/iQOO 会把 .PrivateAlbum 改名成 _.PrivateAlbum 且仍保留媒体库索引，
     // 首次隐藏前需要用 adb（或 root/Shizuku）创建隐藏目录并写入 .nomedia
@@ -214,10 +216,12 @@ fun AlbumScreen(vm: AlbumViewModel) {
 
     val hideLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
         val ids = pendingHideIds
+        val skipped = pendingHideSkipped
         pendingHideIds = emptyList()
-        android.util.Log.i("CangTu", "hideLauncher result=${result.resultCode} ids=$ids")
+        pendingHideSkipped = 0
+        android.util.Log.i("CangTu", "hideLauncher result=${result.resultCode} ids=$ids skipped=$skipped")
         if (result.resultCode == Activity.RESULT_OK && ids.isNotEmpty()) {
-            vm.completeHide(ids) { moved, msg, needsSetup ->
+            vm.completeHide(ids, skipped) { moved, msg, needsSetup ->
                 Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                 if (moved > 0) selectedIds = emptySet()
                 if (needsSetup) {
@@ -234,12 +238,17 @@ fun AlbumScreen(vm: AlbumViewModel) {
     fun launchHide(ids: List<Long>) {
         vm.requestHide(
             ids = ids,
-            onSystemConfirm = { sender ->
-                pendingHideIds = ids
+            onSystemConfirm = { sender, validIds, skipped ->
+                pendingHideIds = validIds
+                pendingHideSkipped = skipped
+                if (skipped > 0) {
+                    Toast.makeText(context, "$skipped 张照片已不存在或无法访问，已跳过，继续隐藏其余照片", Toast.LENGTH_LONG).show()
+                }
                 try {
                     hideLauncher.launch(IntentSenderRequest.Builder(sender).build())
                 } catch (e: Exception) {
                     pendingHideIds = emptyList()
+                    pendingHideSkipped = 0
                     Toast.makeText(context, "无法打开系统授权弹窗", Toast.LENGTH_SHORT).show()
                 }
             },

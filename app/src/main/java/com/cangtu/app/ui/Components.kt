@@ -459,6 +459,32 @@ fun CloudBackupIcon(
     }
 }
 
+/** 隐私相册右上角「过滤」图标：实心漏斗（与实心云备份图标风格一致） */
+@Composable
+fun FilterIcon(
+    modifier: Modifier = Modifier,
+    tint: Color = LocalContentColor.current,
+) {
+    Canvas(modifier.size(20.dp)) {
+        val s = size.width / 24f
+        val funnel = Path().apply {
+            moveTo(5.5f * s, 4.5f * s)
+            lineTo(18.5f * s, 4.5f * s)
+            cubicTo(20.2f * s, 4.5f * s, 21f * s, 6.4f * s, 19.8f * s, 7.7f * s)
+            lineTo(14.5f * s, 13.2f * s)
+            lineTo(14.5f * s, 18.6f * s)
+            cubicTo(14.5f * s, 19.6f * s, 13.7f * s, 20.2f * s, 12.8f * s, 19.7f * s)
+            lineTo(10.3f * s, 18.3f * s)
+            cubicTo(9.8f * s, 18f * s, 9.5f * s, 17.5f * s, 9.5f * s, 16.9f * s)
+            lineTo(9.5f * s, 13.2f * s)
+            lineTo(4.2f * s, 7.7f * s)
+            cubicTo(3f * s, 6.4f * s, 3.8f * s, 4.5f * s, 5.5f * s, 4.5f * s)
+            close()
+        }
+        drawPath(path = funnel, color = tint)
+    }
+}
+
 /** 设置菜单「隐私相册」图标：线性锁（线宽与菜单里 Check/Refresh 图标一致） */
 @Composable
 fun MenuLockIcon(
