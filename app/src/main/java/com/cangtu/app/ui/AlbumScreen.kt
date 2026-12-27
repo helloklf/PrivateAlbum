@@ -436,7 +436,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
                                     containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                                     tonalElevation = 0.dp,
                                     shadowElevation = 10.dp,
-                                    modifier = Modifier.width(256.dp),
+                                    modifier = Modifier.width(228.dp),
                                 ) {
                                     MenuAction(
                                         title = "精准匹配",

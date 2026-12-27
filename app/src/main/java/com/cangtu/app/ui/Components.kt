@@ -13,8 +13,6 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -498,7 +496,7 @@ data class SortOption(
 )
 
 /** 分类栏右侧常驻的排序按钮：显示当前排序方式和方向，点开紧凑菜单切换字段/倒序开关（首页与隐私相册共用） */
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SortMenuButton(
     label: String,
@@ -542,22 +540,32 @@ fun SortMenuButton(
             shadowElevation = 10.dp,
             modifier = Modifier.width(196.dp),
         ) {
-            // 排序字段每行两个并排；不显示分组标题、说明文字和分割线，菜单更紧凑
-            FlowRow(
+            // 排序字段按 2 列网格对齐（每行两个、等宽）；不显示分组标题、说明文字和分割线，菜单更紧凑
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(start = 12.dp, end = 12.dp, top = 10.dp, bottom = 8.dp),
-                maxItemsInEachRow = 2,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                options.forEach { option ->
-                    SortChoiceChip(
-                        label = option.label,
-                        selected = option.selected,
-                        // 点选排序字段后不关闭菜单，方便接着切「倒序显示」开关
-                        onClick = { onSelectOption(option.key) },
-                    )
+                options.chunked(2).forEach { rowOptions ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        rowOptions.forEach { option ->
+                            SortChoiceChip(
+                                label = option.label,
+                                selected = option.selected,
+                                // 点选排序字段后不关闭菜单，方便接着切「倒序显示」开关
+                                onClick = { onSelectOption(option.key) },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        // 奇数个选项时最后一个不拉伸，保持两列网格对齐
+                        if (rowOptions.size == 1) {
+                            Spacer(Modifier.weight(1f))
+                        }
+                    }
                 }
             }
             Row(
@@ -583,12 +591,13 @@ fun SortMenuButton(
     }
 }
 
-/** 排序菜单里的紧凑单选胶囊：选中时填充主色并加粗，不加对勾图标，宽度更均匀 */
+/** 排序菜单里的紧凑单选胶囊：选中时填充主色并加粗，不加对勾图标，宽度按网格等分 */
 @Composable
 private fun SortChoiceChip(
     label: String,
     selected: Boolean,
     onClick: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
     Surface(
         onClick = onClick,
@@ -596,10 +605,11 @@ private fun SortChoiceChip(
         color = if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
         contentColor = if (selected) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface,
         border = if (selected) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-        modifier = Modifier.height(30.dp),
+        modifier = modifier.height(30.dp),
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 9.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp),
+            horizontalArrangement = Arrangement.Center,
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
