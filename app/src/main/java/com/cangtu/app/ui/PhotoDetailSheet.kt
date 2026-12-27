@@ -68,6 +68,7 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogWindowProvider
+import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -281,6 +282,8 @@ fun PhotoDetailSheet(
                             fullPath = fullPath,
                             onSetLabel = onSetLabel,
                             onDelete = onDelete,
+                            deobfActive = deobfActive[photo.mediaId] == true,
+                            deobfFile = deobfFiles[photo.mediaId],
                         )
                         Spacer(Modifier.height(4.dp))
                     }
@@ -309,6 +312,8 @@ fun PhotoDetailSheet(
                         fullPath = fullPath,
                         onSetLabel = onSetLabel,
                         onDelete = onDelete,
+                        deobfActive = deobfActive[photo.mediaId] == true,
+                        deobfFile = deobfFiles[photo.mediaId],
                     )
                 }
             }
@@ -349,6 +354,8 @@ private fun PhotoPageInfo(
     fullPath: String?,
     onSetLabel: (mediaId: Long, label: PhotoCategory?) -> Unit,
     onDelete: (PhotoEntity) -> Unit,
+    deobfActive: Boolean = false,
+    deobfFile: File? = null,
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -437,7 +444,14 @@ private fun PhotoPageInfo(
     ) {
         val btnPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp)
         FilledTonalButton(
-            onClick = { setAsWallpaper(context, photo.uri) },
+            onClick = {
+                // 左上角已切到「解混淆」时，用解混淆后的图片设为壁纸
+                when {
+                    deobfActive && deobfFile != null -> setFileAsWallpaper(context, deobfFile)
+                    deobfActive -> Toast.makeText(context, "解混淆处理中，请稍候", Toast.LENGTH_SHORT).show()
+                    else -> setAsWallpaper(context, photo.uri)
+                }
+            },
             contentPadding = btnPadding,
             modifier = Modifier.height(36.dp),
         ) {
@@ -526,6 +540,16 @@ internal fun sharePhoto(context: Context, uriString: String) {
         context.startActivity(Intent.createChooser(intent, "分享照片"))
     } catch (e: Exception) {
         Toast.makeText(context, "无法分享：${e.message ?: "未知错误"}", Toast.LENGTH_SHORT).show()
+    }
+}
+
+/** 把应用缓存/私有目录里的图片文件通过 FileProvider 调起系统设为壁纸界面 */
+internal fun setFileAsWallpaper(context: Context, file: File) {
+    try {
+        val uri = FileProvider.getUriForFile(context, context.packageName + ".fileprovider", file)
+        setAsWallpaper(context, uri.toString())
+    } catch (e: Exception) {
+        Toast.makeText(context, "无法设为壁纸：${e.message ?: "未知错误"}", Toast.LENGTH_SHORT).show()
     }
 }
 

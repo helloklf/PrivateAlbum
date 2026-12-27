@@ -1047,6 +1047,7 @@ private fun PhotoGrid(
     val horizontalActivate = with(LocalDensity.current) { 22.dp.toPx() }
     // 网格缩略图请求的像素尺寸（读取 MediaStore 缩略图缓存用）
     val thumbSizePx = with(LocalDensity.current) { 144.dp.roundToPx() }
+    Box(Modifier.fillMaxSize()) {
     LazyVerticalGrid(
         // 自适应列数：竖屏约 3 列，横屏自动多显示几列（格子更小）
         columns = GridCells.Adaptive(minSize = 112.dp),
@@ -1118,6 +1119,8 @@ private fun PhotoGrid(
                 onLongClick = { onPhotoLongClick(photo) },
             )
         }
+    }
+    FloatingScrollbar(gridState)
     }
 }
 

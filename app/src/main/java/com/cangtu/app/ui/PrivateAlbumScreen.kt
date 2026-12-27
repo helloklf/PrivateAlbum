@@ -663,6 +663,7 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
         }
         sortCloudItems(base, cloudSort, cloudSortDescending)
     }
+    val cloudGridState = rememberLazyGridState()
     val pendingUpload = (items.size - backedUpCount).coerceAtLeast(0)
     val pendingDownload = (cloudCount - downloadedCount).coerceAtLeast(0)
     val lastBackupAt = remember(items, backupById) {
@@ -972,22 +973,26 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                         if (cloudFiltered.isEmpty()) {
                             CloudMessage("这个分组里没有云盘照片")
                         } else {
-                            LazyVerticalGrid(
-                                columns = GridCells.Adaptive(minSize = 112.dp),
-                                modifier = Modifier.fillMaxSize(),
-                                contentPadding = PaddingValues(4.dp),
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                items(cloudFiltered, key = { it.first.fileId }) { (cf, cat) ->
-                                    val localMatch = localMatchOf(cf)
-                                    CloudCell(
-                                        cf = cf,
-                                        category = cat,
-                                        localPreviewFile = localMatch?.let { hiddenPreviewFile(context, it.mediaId) },
-                                        onClick = { cloudDetailKey = cf.fileId },
-                                    )
+                            Box(Modifier.fillMaxSize()) {
+                                LazyVerticalGrid(
+                                    columns = GridCells.Adaptive(minSize = 112.dp),
+                                    state = cloudGridState,
+                                    modifier = Modifier.fillMaxSize(),
+                                    contentPadding = PaddingValues(4.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    items(cloudFiltered, key = { it.first.fileId }) { (cf, cat) ->
+                                        val localMatch = localMatchOf(cf)
+                                        CloudCell(
+                                            cf = cf,
+                                            category = cat,
+                                            localPreviewFile = localMatch?.let { hiddenPreviewFile(context, it.mediaId) },
+                                            onClick = { cloudDetailKey = cf.fileId },
+                                        )
+                                    }
                                 }
+                                FloatingScrollbar(cloudGridState)
                             }
                         }
                     }
@@ -1055,40 +1060,43 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                         Text("这个分组里没有隐藏的照片", color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 } else {
-                    LazyVerticalGrid(
-                        columns = GridCells.Adaptive(minSize = 112.dp),
-                        state = gridState,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .gridDragSelect(
-                                gridState = gridState,
-                                currentKeys = filtered.map { it.hiddenPath },
-                                selected = selectedPaths,
-                                onSelectedChange = { selectedPaths = it },
-                            ),
-                        contentPadding = PaddingValues(4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        items(filtered, key = { it.hiddenPath }) { item ->
-                            PrivateCell(
-                                item = item,
-                                previewFile = hiddenPreviewFile(context, item.mediaId),
-                                previewKey = "hidden-${item.mediaId}-$previewTick",
-                                cloudBackedUp = cloudInventory.loaded &&
-                                    CloudBackupManager.localKeysOf(item, backupById[item.mediaId]).any { it in cloudIdentifiers },
-                                selected = item.hiddenPath in selectedPaths,
-                                selectionMode = inSelection,
-                                onClick = {
-                                    if (inSelection) {
-                                        selectedPaths = if (item.hiddenPath in selectedPaths) selectedPaths - item.hiddenPath else selectedPaths + item.hiddenPath
-                                    } else {
-                                        detailPath = item.hiddenPath
-                                    }
-                                },
-                                onLongClick = { selectedPaths = selectedPaths + item.hiddenPath },
-                            )
+                    Box(Modifier.fillMaxSize()) {
+                        LazyVerticalGrid(
+                            columns = GridCells.Adaptive(minSize = 112.dp),
+                            state = gridState,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .gridDragSelect(
+                                    gridState = gridState,
+                                    currentKeys = filtered.map { it.hiddenPath },
+                                    selected = selectedPaths,
+                                    onSelectedChange = { selectedPaths = it },
+                                ),
+                            contentPadding = PaddingValues(4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            items(filtered, key = { it.hiddenPath }) { item ->
+                                PrivateCell(
+                                    item = item,
+                                    previewFile = hiddenPreviewFile(context, item.mediaId),
+                                    previewKey = "hidden-${item.mediaId}-$previewTick",
+                                    cloudBackedUp = cloudInventory.loaded &&
+                                        CloudBackupManager.localKeysOf(item, backupById[item.mediaId]).any { it in cloudIdentifiers },
+                                    selected = item.hiddenPath in selectedPaths,
+                                    selectionMode = inSelection,
+                                    onClick = {
+                                        if (inSelection) {
+                                            selectedPaths = if (item.hiddenPath in selectedPaths) selectedPaths - item.hiddenPath else selectedPaths + item.hiddenPath
+                                        } else {
+                                            detailPath = item.hiddenPath
+                                        }
+                                    },
+                                    onLongClick = { selectedPaths = selectedPaths + item.hiddenPath },
+                                )
+                            }
                         }
+                        FloatingScrollbar(gridState)
                     }
                 }
             }
@@ -1625,6 +1633,7 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                         res.resolution?.let { resolutionMap[item.hiddenPath] = it }
                     }
                 }
+                val currentDeobfFile = if (deobfActive[item.hiddenPath] == true) deobfFiles[item.hiddenPath] else null
                 Column(Modifier.fillMaxSize().padding(horizontal = 20.dp).padding(bottom = 20.dp)) {
                     Box(
                         modifier = Modifier
@@ -1634,14 +1643,13 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                             .clip(RoundedCornerShape(14.dp))
                             .background(MaterialTheme.colorScheme.surfaceVariant),
                     ) {
-                        val deobfFile = if (deobfActive[item.hiddenPath] == true) deobfFiles[item.hiddenPath] else null
                         val showingOriginal = originalFile != null
                         AsyncImage(
                             model = ImageRequest.Builder(context)
-                                .data(deobfFile ?: originalFile ?: hiddenPreviewFile(context, item.mediaId))
+                                .data(currentDeobfFile ?: originalFile ?: hiddenPreviewFile(context, item.mediaId))
                                 .memoryCacheKey(
                                     when {
-                                        deobfFile != null -> "hidden-deobf-${item.mediaId}-${deobfFile.lastModified()}"
+                                        currentDeobfFile != null -> "hidden-deobf-${item.mediaId}-${currentDeobfFile.lastModified()}"
                                         showingOriginal -> "hidden-original-${item.mediaId}-$previewTick"
                                         else -> "hidden-detail-${item.mediaId}-$previewTick"
                                     },
@@ -1702,24 +1710,16 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                         val btnPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp)
                         FilledTonalButton(
                             onClick = {
-                                val f = originalFile
+                                // 左上角已切到「解混淆」时，用解混淆后的图片设为壁纸
+                                if (deobfActive[item.hiddenPath] == true && currentDeobfFile == null) {
+                                    Toast.makeText(context, "解混淆处理中，请稍候", Toast.LENGTH_SHORT).show()
+                                    return@FilledTonalButton
+                                }
+                                val f = currentDeobfFile ?: originalFile
                                 if (f == null) {
                                     Toast.makeText(context, "原图加载中，请稍候", Toast.LENGTH_SHORT).show()
                                 } else {
-                                    try {
-                                        val uri = FileProvider.getUriForFile(
-                                            context,
-                                            context.packageName + ".fileprovider",
-                                            f,
-                                        )
-                                        setAsWallpaper(context, uri.toString())
-                                    } catch (e: Exception) {
-                                        Toast.makeText(
-                                            context,
-                                            "无法设为壁纸：${e.message ?: "未知错误"}",
-                                            Toast.LENGTH_SHORT,
-                                        ).show()
-                                    }
+                                    setFileAsWallpaper(context, f)
                                 }
                             },
                             contentPadding = btnPadding,
@@ -1973,6 +1973,7 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                 }
                 val cat = PhotoCategory.entries.firstOrNull { it.label == cf.categoryLabel } ?: PhotoCategory.OTHER
                 val localPreview = localMatch?.let { hiddenPreviewFile(context, it.mediaId) }?.takeIf { it.length() > 0 }
+                val currentDeobfFile = if (deobfActive[cf.fileId] == true) deobfFiles[cf.fileId] else null
                 Column(Modifier.fillMaxSize().padding(horizontal = 20.dp).padding(bottom = 20.dp)) {
                     Box(
                         modifier = Modifier
@@ -1983,12 +1984,11 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                             .background(MaterialTheme.colorScheme.surfaceVariant),
                         contentAlignment = Alignment.Center,
                     ) {
-                        val deobfFile = if (deobfActive[cf.fileId] == true) deobfFiles[cf.fileId] else null
-                        if (deobfFile != null) {
+                        if (currentDeobfFile != null) {
                             AsyncImage(
                                 model = ImageRequest.Builder(context)
-                                    .data(deobfFile)
-                                    .memoryCacheKey("cloud-deobf-${cf.fileId}-${deobfFile.lastModified()}")
+                                    .data(currentDeobfFile)
+                                    .memoryCacheKey("cloud-deobf-${cf.fileId}-${currentDeobfFile.lastModified()}")
                                     .build(),
                                 contentDescription = cf.name,
                                 contentScale = ContentScale.Fit,
@@ -2103,24 +2103,16 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                         val btnPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
                         FilledTonalButton(
                             onClick = {
-                                val f = originalFile
+                                // 左上角已切到「解混淆」时，用解混淆后的图片设为壁纸
+                                if (deobfActive[cf.fileId] == true && currentDeobfFile == null) {
+                                    Toast.makeText(context, "解混淆处理中，请稍候", Toast.LENGTH_SHORT).show()
+                                    return@FilledTonalButton
+                                }
+                                val f = currentDeobfFile ?: originalFile
                                 if (f == null) {
                                     Toast.makeText(context, "原图加载中，请稍候", Toast.LENGTH_SHORT).show()
                                 } else {
-                                    try {
-                                        val uri = FileProvider.getUriForFile(
-                                            context,
-                                            context.packageName + ".fileprovider",
-                                            f,
-                                        )
-                                        setAsWallpaper(context, uri.toString())
-                                    } catch (e: Exception) {
-                                        Toast.makeText(
-                                            context,
-                                            "无法设为壁纸：${e.message ?: "未知错误"}",
-                                            Toast.LENGTH_SHORT,
-                                        ).show()
-                                    }
+                                    setFileAsWallpaper(context, f)
                                 }
                             },
                             contentPadding = btnPadding,

@@ -8,6 +8,19 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.offset
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.IntOffset
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.background
@@ -31,6 +44,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -419,6 +433,130 @@ private fun <K> rangeKeys(keys: List<K>, indexA: Int, indexB: Int): Set<K> {
     val out = HashSet<K>()
     for (i in start..end) out.add(keys[i])
     return out
+}
+
+private data class ScrollbarMetrics(
+    val totalCount: Int,
+    val visibleCount: Int,
+    val fraction: Float,
+    val thumbFraction: Float,
+)
+
+/**
+ * 网格右侧的悬浮滚动滑块（只有滑块、没有滑轨）：
+ * 滚动时淡入显示当前浏览位置，按住滑块上下拖动可快速拉到任意位置；
+ * 内容不足一屏时不显示。用法：包在 LazyVerticalGrid 外层的 Box 里，和网格同级叠加。
+ */
+@Composable
+fun FloatingScrollbar(gridState: LazyGridState, modifier: Modifier = Modifier) {
+    val density = LocalDensity.current
+    val minThumbPx = with(density) { 44.dp.toPx() }
+    var containerHeight by remember { mutableStateOf(0) }
+    var dragging by remember { mutableStateOf(false) }
+    val metrics by remember(gridState) {
+        derivedStateOf {
+            val info = gridState.layoutInfo
+            val total = info.totalItemsCount
+            val visibleItems = info.visibleItemsInfo
+            val visibleCount = visibleItems.size
+            if (total <= 0 || visibleCount == 0 || total <= visibleCount) {
+                null
+            } else {
+                val firstIndex = visibleItems.firstOrNull()?.index ?: gridState.firstVisibleItemIndex
+                val maxFirst = (total - visibleCount).coerceAtLeast(1)
+                ScrollbarMetrics(
+                    totalCount = total,
+                    visibleCount = visibleCount,
+                    fraction = (firstIndex.toFloat() / maxFirst).coerceIn(0f, 1f),
+                    // 滑块长度按「可见比例」估算，最短 44dp 保证手指好按
+                    thumbFraction = (visibleCount.toFloat() / total).coerceIn(0.07f, 1f),
+                )
+            }
+        }
+    }
+    val scope = rememberCoroutineScope()
+    var seekJob by remember { mutableStateOf<Job?>(null) }
+    // 滚动/拖动时显示，停下约 1.2 秒后淡出
+    var holdVisible by remember { mutableStateOf(false) }
+    val active = dragging || gridState.isScrollInProgress
+    LaunchedEffect(active) {
+        if (active) {
+            holdVisible = true
+        } else {
+            delay(1200)
+            holdVisible = false
+        }
+    }
+    val shown = active || holdVisible
+
+    Box(modifier.fillMaxSize().onSizeChanged { containerHeight = it.height }) {
+        val m = metrics
+        if (m != null && containerHeight > 0) {
+            val thumbPx = (containerHeight * m.thumbFraction)
+                .coerceAtLeast(minThumbPx)
+                .coerceAtMost(containerHeight.toFloat())
+            val travel = (containerHeight - thumbPx).coerceAtLeast(1f)
+            val yPx = (m.fraction * travel).roundToInt()
+            val alpha by animateFloatAsState(
+                targetValue = if (shown) 0.92f else 0f,
+                animationSpec = tween(durationMillis = 260),
+                label = "floatingScrollbarAlpha",
+            )
+            val fractionState by rememberUpdatedState(m.fraction)
+            val travelState by rememberUpdatedState(travel)
+            // 拖动滑块时按比例定位到对应条目；取消上一次未完成的滚动，避免旧目标回跳
+            val seek by rememberUpdatedState<(Float) -> Unit> { targetFraction ->
+                val info = gridState.layoutInfo
+                val total = info.totalItemsCount
+                val maxFirst = (total - info.visibleItemsInfo.size).coerceAtLeast(1)
+                val target = (targetFraction * maxFirst).roundToInt()
+                    .coerceIn(0, (total - 1).coerceAtLeast(0))
+                seekJob?.cancel()
+                seekJob = scope.launch { gridState.scrollToItem(target) }
+            }
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .offset { IntOffset(0, yPx) }
+                    .width(36.dp)
+                    .height(with(density) { thumbPx.toDp() })
+                    .then(
+                        if (shown) {
+                            Modifier.pointerInput(gridState) {
+                                var startFraction = 0f
+                                var accumulated = 0f
+                                detectDragGestures(
+                                    onDragStart = {
+                                        dragging = true
+                                        startFraction = fractionState
+                                        accumulated = 0f
+                                    },
+                                    onDragEnd = { dragging = false },
+                                    onDragCancel = { dragging = false },
+                                    onDrag = { change, dragAmount ->
+                                        change.consume()
+                                        accumulated += dragAmount.y
+                                        seek((startFraction + accumulated / travelState).coerceIn(0f, 1f))
+                                    },
+                                )
+                            }
+                        } else {
+                            Modifier
+                        },
+                    ),
+                contentAlignment = Alignment.CenterEnd,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .padding(end = 10.dp)
+                        .fillMaxHeight()
+                        .width(8.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = alpha)),
+                )
+            }
+        }
+    }
 }
 
 /** 隐私相册右上角「云备份」图标：实心云朵 + 镂空向上箭头（与首页实心设置图标风格一致） */

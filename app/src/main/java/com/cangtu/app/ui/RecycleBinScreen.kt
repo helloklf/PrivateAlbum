@@ -297,45 +297,48 @@ fun RecycleBinScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                         modifier = Modifier.weight(1f),
                     )
                 }
-                LazyVerticalGrid(
-                    columns = GridCells.Adaptive(minSize = 112.dp),
-                    state = gridState,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .gridDragSelect(
-                            gridState = gridState,
-                            currentKeys = entries.map { it.key },
-                            selected = selectedKeys,
-                            onSelectedChange = { selectedKeys = it },
-                            requireExistingSelection = false,
-                        ),
-                    contentPadding = PaddingValues(4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    items(entries, key = { it.key }) { entry ->
-                        val selected = entry.key in selectedKeys
-                        val onClick = {
-                            selectedKeys = if (selected) selectedKeys - entry.key else selectedKeys + entry.key
-                        }
-                        val onLongClick = { selectedKeys = selectedKeys + entry.key }
-                        when (entry) {
-                            is TrashEntry.System -> TrashCell(
-                                model = entry.photo.uri,
-                                label = entry.photo.displayName,
-                                selected = selected,
-                                onClick = onClick,
-                                onLongClick = onLongClick,
-                            )
-                            is TrashEntry.Hidden -> TrashCell(
-                                model = hiddenTrashPreviewFile(context, entry.item.mediaId),
-                                label = entry.item.displayName,
-                                selected = selected,
-                                onClick = onClick,
-                                onLongClick = onLongClick,
-                            )
+                Box(Modifier.fillMaxSize()) {
+                    LazyVerticalGrid(
+                        columns = GridCells.Adaptive(minSize = 112.dp),
+                        state = gridState,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .gridDragSelect(
+                                gridState = gridState,
+                                currentKeys = entries.map { it.key },
+                                selected = selectedKeys,
+                                onSelectedChange = { selectedKeys = it },
+                                requireExistingSelection = false,
+                            ),
+                        contentPadding = PaddingValues(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        items(entries, key = { it.key }) { entry ->
+                            val selected = entry.key in selectedKeys
+                            val onClick = {
+                                selectedKeys = if (selected) selectedKeys - entry.key else selectedKeys + entry.key
+                            }
+                            val onLongClick = { selectedKeys = selectedKeys + entry.key }
+                            when (entry) {
+                                is TrashEntry.System -> TrashCell(
+                                    model = entry.photo.uri,
+                                    label = entry.photo.displayName,
+                                    selected = selected,
+                                    onClick = onClick,
+                                    onLongClick = onLongClick,
+                                )
+                                is TrashEntry.Hidden -> TrashCell(
+                                    model = hiddenTrashPreviewFile(context, entry.item.mediaId),
+                                    label = entry.item.displayName,
+                                    selected = selected,
+                                    onClick = onClick,
+                                    onLongClick = onLongClick,
+                                )
+                            }
                         }
                     }
+                    FloatingScrollbar(gridState)
                 }
             }
         }
