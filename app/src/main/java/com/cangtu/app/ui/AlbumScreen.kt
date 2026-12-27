@@ -472,7 +472,8 @@ fun AlbumScreen(vm: AlbumViewModel) {
                             Icon(Icons.Filled.Close, contentDescription = "取消选择")
                         }
                     } else {
-                        if (granted && photos.isNotEmpty()) {
+                        // 只要权限齐全就保留设置入口，相册为空或正在扫描时也能进入隐私相册/回收站
+                        if (granted) {
                             Box {
                                 FilledTonalIconButton(
                                     onClick = { showMenu = true },
@@ -656,7 +657,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
                     }
                 }
                 when {
-                    photos.isEmpty() -> EmptyView(progress)
+                    photos.isEmpty() -> EmptyView(progress, showPartialHint = hasPartial)
                     filtered.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         Text(
                             if (strictGrouping && selectedTab != 0) "这个分组里没有精准匹配的照片" else "这个分组里还没有照片",
@@ -976,7 +977,7 @@ private fun ProgressSection(progress: AnalysisProgress) {
 }
 
 @Composable
-private fun EmptyView(progress: AnalysisProgress) {
+private fun EmptyView(progress: AnalysisProgress, showPartialHint: Boolean) {
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         if (progress.isBusy) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -989,7 +990,11 @@ private fun EmptyView(progress: AnalysisProgress) {
                 Text("没有找到照片", style = MaterialTheme.typography.titleMedium)
                 Spacer(Modifier.height(8.dp))
                 Text(
-                    "如果刚才只授权了部分照片，可以点上方「管理」允许访问全部照片。",
+                    if (showPartialHint) {
+                        "如果刚才只授权了部分照片，可以点上方「管理」允许访问全部照片。"
+                    } else {
+                        "手机相册里暂时还没有照片。"
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center,
