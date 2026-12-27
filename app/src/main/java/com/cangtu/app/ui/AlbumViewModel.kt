@@ -509,7 +509,12 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
             silentAuto = true,
         ) { onProgress, isCancelled ->
             // 自动上传只传从未上传过的新照片；上传过但云端已删除的不自动重传
-            cloudBackupManager.backup(onProgress, isCancelled, skipCloudDeleted = true)
+            cloudBackupManager.backup(
+                onProgress,
+                isCancelled,
+                skipCloudDeleted = true,
+                onUploaded = { addUploadedToInventory(it) },
+            )
         }
         if (!started) autoUploadPending = true
     }
@@ -536,7 +541,25 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
         }
         val snapshot = inv.files.takeIf { inv.error == null }
         launchCloudTask("正在上传到 139 云盘") { onProgress, isCancelled ->
-            cloudBackupManager.backup(onProgress, isCancelled, snapshot)
+            cloudBackupManager.backup(
+                onProgress,
+                isCancelled,
+                snapshot,
+                onUploaded = { addUploadedToInventory(it) },
+            )
+        }
+    }
+
+    private val inventoryPatchLock = Any()
+
+    /** 上传成功后把新文件即时并入本地云端列表（乐观更新），任务结束仍会用完整列表校准一次 */
+    private fun addUploadedToInventory(cf: CloudBackupManager.CloudFile) {
+        if (cf.fileId.isBlank()) return
+        synchronized(inventoryPatchLock) {
+            val cur = _cloudInventory.value
+            if (!cur.loaded) return
+            if (cur.files.any { it.fileId == cf.fileId }) return
+            _cloudInventory.value = cur.copy(files = cur.files + cf)
         }
     }
 

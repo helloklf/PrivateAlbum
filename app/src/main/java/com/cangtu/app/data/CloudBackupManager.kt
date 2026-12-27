@@ -88,6 +88,7 @@ class CloudBackupManager(
         isCancelled: () -> Boolean,
         preloadedCloudFiles: List<CloudFile>? = null,
         skipCloudDeleted: Boolean = false,
+        onUploaded: (CloudFile) -> Unit = {},
     ): Result = withContext(Dispatchers.IO) {
         val auth = store.load()
             ?: return@withContext Result(0, 0, 0, false, false, "请先连接 139 云盘")
@@ -177,14 +178,19 @@ class CloudBackupManager(
                                 return@withPermit
                             }
                             val size = tmp.length()
-                            // 隐私相册文件已按 <sha256>.<扩展名> 命名：直接用文件名里的哈希，旧文件才现算
+                            // 以实际文件内容计算哈希：文件名里的哈希可能过期（如文件被替换过），
+                            // 若直接拿文件名哈希上报，139 会返回 04010327「文件内容摘要值不匹配」
                             val hiddenName = hiddenFileName(item)
                             val knownSha = HashName.shaFromName(hiddenName)
-                            val sha = knownSha ?: HashName.sha256File(tmp)
-                            val uploadName = if (knownSha != null) hiddenName else HashName.fileName(
-                                sha,
-                                HashName.extFromName(hiddenName) ?: HashName.extFromName(item.displayName) ?: "jpg",
-                            )
+                            val sha = HashName.sha256File(tmp)
+                            val uploadName = if (knownSha != null && knownSha == sha) {
+                                hiddenName
+                            } else {
+                                HashName.fileName(
+                                    sha,
+                                    HashName.extFromName(hiddenName) ?: HashName.extFromName(item.displayName) ?: "jpg",
+                                )
+                            }
                             val folderId = folderIds[item.photoCategory.key]
                                 ?: throw Cloud139Client.CloudException("缺少分类目录：${item.photoCategory.label}")
                             var lastError: Exception? = null
@@ -216,6 +222,17 @@ class CloudBackupManager(
                                 ),
                             )
                             uploaded.incrementAndGet()
+                            // 通知界面把这张即时并入云端列表，顶部「已上传 x/xx」和进度条立刻刷新，不用等结束后的整表刷新
+                            runCatching {
+                                onUploaded(
+                                    CloudFile(
+                                        categoryLabel = item.photoCategory.label,
+                                        fileId = result.fileId,
+                                        name = result.remoteName.ifBlank { uploadName },
+                                        size = size,
+                                    ),
+                                )
+                            }
                         } catch (e: Cloud139Client.AuthExpiredException) {
                             authExpired.set(true)
                             firstError.compareAndSet(null, e.message ?: "139 云盘授权已失效")

@@ -108,6 +108,7 @@ import coil.request.ImageRequest
 import com.cangtu.app.data.Cloud139Store
 import com.cangtu.app.data.CloudBackupManager
 import com.cangtu.app.data.HiddenPhotoEntity
+import com.cangtu.app.data.ImageObfuscator
 import com.cangtu.app.data.PhotoCategory
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -1188,8 +1189,46 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
         }
         // 当前页原图分辨率（左上角显示）；各页加载原图后写入这个 map
         val resolutionMap = remember { mutableStateMapOf<String, Pair<Int, Int>>() }
+        // 解混淆切换：显示原图 vs 对原图做一次「解混淆」后的结果
+        val deobfActive = remember { mutableStateMapOf<String, Boolean>() }
+        val deobfBusy = remember { mutableStateMapOf<String, Boolean>() }
+        val deobfFiles = remember { mutableStateMapOf<String, File>() }
+        fun toggleDeobfuscate(item: HiddenPhotoEntity) {
+            val key = item.hiddenPath
+            if (deobfBusy[key] == true) return
+            if (deobfActive[key] == true) {
+                deobfActive[key] = false
+                return
+            }
+            deobfActive[key] = true
+            if (deobfFiles[key]?.exists() == true) return
+            deobfBusy[key] = true
+            vm.loadHiddenOriginal(item) { res ->
+                val f = res.file
+                if (f == null) {
+                    deobfActive[key] = false
+                    deobfBusy[key] = false
+                    Toast.makeText(context, "原图加载失败，无法解混淆", Toast.LENGTH_SHORT).show()
+                    return@loadHiddenOriginal
+                }
+                scope.launch {
+                    val dir = File(context.cacheDir, "obfuscated").apply { mkdirs() }
+                    val out = File(dir, "view_${item.mediaId}_dec.jpg")
+                    val ok = createDeobfuscatedFile({ ImageObfuscator.decodeBitmap(f) }, out)
+                    if (ok) {
+                        deobfFiles[key] = out
+                    } else {
+                        deobfActive[key] = false
+                        Toast.makeText(context, "解混淆失败，原图可能无法读取", Toast.LENGTH_SHORT).show()
+                    }
+                    deobfBusy[key] = false
+                }
+            }
+        }
         val currentPageItem = filtered.getOrNull(pagerState.currentPage)
         val currentResolution = currentPageItem?.let { resolutionMap[it.hiddenPath] }
+        val currentDeobfActive = currentPageItem != null && deobfActive[currentPageItem.hiddenPath] == true
+        val currentDeobfBusy = currentPageItem != null && deobfBusy[currentPageItem.hiddenPath] == true
         ModalBottomSheet(
             onDismissRequest = { closeDetailAndSyncScroll() },
             sheetState = sheetState,
@@ -1199,14 +1238,38 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                         .fillMaxWidth()
                         .padding(top = 12.dp, bottom = 8.dp),
                 ) {
-                    Text(
-                        text = currentResolution?.let { (w, h) -> "$w × $h" } ?: "",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    Row(
                         modifier = Modifier
                             .align(Alignment.CenterStart)
-                            .padding(start = 20.dp),
-                    )
+                            .padding(start = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        IconButton(
+                            onClick = { currentPageItem?.let { toggleDeobfuscate(it) } },
+                            enabled = currentPageItem != null && !currentDeobfBusy,
+                            modifier = Modifier.size(32.dp),
+                        ) {
+                            if (currentDeobfBusy) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                            } else {
+                                MaskIcon(
+                                    modifier = Modifier.size(20.dp),
+                                    tint = if (currentDeobfActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    cutoutColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                                )
+                            }
+                        }
+                        Text(
+                            text = currentResolution?.let { (w, h) -> "$w × $h" } ?: "",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(start = 2.dp),
+                        )
+                    }
                     Box(
                         modifier = Modifier
                             .align(Alignment.Center)
@@ -1251,13 +1314,17 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                             .clip(RoundedCornerShape(14.dp))
                             .background(MaterialTheme.colorScheme.surfaceVariant),
                     ) {
+                        val deobfFile = if (deobfActive[item.hiddenPath] == true) deobfFiles[item.hiddenPath] else null
                         val showingOriginal = originalFile != null
                         AsyncImage(
                             model = ImageRequest.Builder(context)
-                                .data(originalFile ?: hiddenPreviewFile(context, item.mediaId))
+                                .data(deobfFile ?: originalFile ?: hiddenPreviewFile(context, item.mediaId))
                                 .memoryCacheKey(
-                                    if (showingOriginal) "hidden-original-${item.mediaId}-$previewTick"
-                                    else "hidden-detail-${item.mediaId}-$previewTick",
+                                    when {
+                                        deobfFile != null -> "hidden-deobf-${item.mediaId}-${deobfFile.lastModified()}"
+                                        showingOriginal -> "hidden-original-${item.mediaId}-$previewTick"
+                                        else -> "hidden-detail-${item.mediaId}-$previewTick"
+                                    },
                                 )
                                 .build(),
                             contentDescription = item.displayName,
@@ -1341,8 +1408,8 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                             Text("设为壁纸", style = MaterialTheme.typography.labelLarge)
                         }
                         Spacer(Modifier.width(8.dp))
-                        OutlinedButton(
-                            onClick = {
+                        ShareMenuButton(
+                            onClickOriginal = {
                                 val f = originalFile
                                 if (f == null) {
                                     Toast.makeText(context, "原图加载中，请稍候", Toast.LENGTH_SHORT).show()
@@ -1363,13 +1430,21 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                                     }
                                 }
                             },
-                            contentPadding = btnPadding,
-                            modifier = Modifier.height(36.dp),
-                        ) {
-                            Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("分享", style = MaterialTheme.typography.labelLarge)
-                        }
+                            onClickObfuscated = {
+                                val f = originalFile
+                                if (f == null) {
+                                    Toast.makeText(context, "原图加载中，请稍候", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    scope.launch {
+                                        Toast.makeText(context, "正在生成混淆图片…", Toast.LENGTH_SHORT).show()
+                                        val ok = shareObfuscatedPhoto(context) { ImageObfuscator.decodeBitmap(f) }
+                                        if (!ok) {
+                                            Toast.makeText(context, "混淆失败，原图可能无法读取", Toast.LENGTH_LONG).show()
+                                        }
+                                    }
+                                }
+                            },
+                        )
                         Spacer(Modifier.weight(1f))
                         TextButton(
                             onClick = {
@@ -1430,7 +1505,54 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
         val currentCloud = cloudPagerList.getOrNull(pagerState.currentPage)
         // 各页原图加载后解析出的分辨率，显示在左上角（与本地详情一致）
         val resolutionMap = remember { mutableStateMapOf<String, Pair<Int, Int>>() }
+        // 解混淆切换：显示原图 vs 对原图做一次「解混淆」后的结果
+        val deobfActive = remember { mutableStateMapOf<String, Boolean>() }
+        val deobfBusy = remember { mutableStateMapOf<String, Boolean>() }
+        val deobfFiles = remember { mutableStateMapOf<String, File>() }
+        fun toggleCloudDeobfuscate(cf: CloudBackupManager.CloudFile) {
+            val key = cf.fileId
+            if (deobfBusy[key] == true) return
+            if (deobfActive[key] == true) {
+                deobfActive[key] = false
+                return
+            }
+            deobfActive[key] = true
+            if (deobfFiles[key]?.exists() == true) return
+            deobfBusy[key] = true
+            fun fail() {
+                deobfActive[key] = false
+                deobfBusy[key] = false
+                Toast.makeText(context, "原图加载失败，无法解混淆", Toast.LENGTH_SHORT).show()
+            }
+            fun startTransform(f: File) {
+                scope.launch {
+                    val dir = File(context.cacheDir, "obfuscated").apply { mkdirs() }
+                    val out = File(dir, "view_cloud_${key}_dec.jpg")
+                    val ok = createDeobfuscatedFile({ ImageObfuscator.decodeBitmap(f) }, out)
+                    if (ok) {
+                        deobfFiles[key] = out
+                    } else {
+                        deobfActive[key] = false
+                        Toast.makeText(context, "解混淆失败，原图可能无法读取", Toast.LENGTH_SHORT).show()
+                    }
+                    deobfBusy[key] = false
+                }
+            }
+            val localMatch = localMatchOf(cf)
+            if (localMatch != null) {
+                vm.loadHiddenOriginal(localMatch) { res ->
+                    val f = res.file
+                    if (f == null) fail() else startTransform(f)
+                }
+            } else {
+                vm.loadCloudOriginal(cf) { f ->
+                    if (f == null) fail() else startTransform(f)
+                }
+            }
+        }
         val currentResolution = currentCloud?.let { resolutionMap[it.fileId] }
+        val currentCloudDeobfActive = currentCloud != null && deobfActive[currentCloud.fileId] == true
+        val currentCloudDeobfBusy = currentCloud != null && deobfBusy[currentCloud.fileId] == true
         ModalBottomSheet(
             onDismissRequest = { cloudDetailKey = null },
             sheetState = sheetState,
@@ -1440,14 +1562,38 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                         .fillMaxWidth()
                         .padding(top = 12.dp, bottom = 8.dp),
                 ) {
-                    Text(
-                        text = currentResolution?.let { (w, h) -> "$w × $h" } ?: "",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    Row(
                         modifier = Modifier
                             .align(Alignment.CenterStart)
-                            .padding(start = 20.dp),
-                    )
+                            .padding(start = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        IconButton(
+                            onClick = { currentCloud?.let { toggleCloudDeobfuscate(it) } },
+                            enabled = currentCloud != null && !currentCloudDeobfBusy,
+                            modifier = Modifier.size(32.dp),
+                        ) {
+                            if (currentCloudDeobfBusy) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp,
+                                    color = MaterialTheme.colorScheme.primary,
+                                )
+                            } else {
+                                MaskIcon(
+                                    modifier = Modifier.size(20.dp),
+                                    tint = if (currentCloudDeobfActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    cutoutColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                                )
+                            }
+                        }
+                        Text(
+                            text = currentResolution?.let { (w, h) -> "$w × $h" } ?: "",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(start = 2.dp),
+                        )
+                    }
                     Box(
                         modifier = Modifier
                             .align(Alignment.Center)
@@ -1516,7 +1662,18 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                             .background(MaterialTheme.colorScheme.surfaceVariant),
                         contentAlignment = Alignment.Center,
                     ) {
-                        if (originalFile != null) {
+                        val deobfFile = if (deobfActive[cf.fileId] == true) deobfFiles[cf.fileId] else null
+                        if (deobfFile != null) {
+                            AsyncImage(
+                                model = ImageRequest.Builder(context)
+                                    .data(deobfFile)
+                                    .memoryCacheKey("cloud-deobf-${cf.fileId}-${deobfFile.lastModified()}")
+                                    .build(),
+                                contentDescription = cf.name,
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        } else if (originalFile != null) {
                             AsyncImage(
                                 model = ImageRequest.Builder(context)
                                     .data(originalFile)
@@ -1651,8 +1808,8 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                             Text("设为壁纸", style = MaterialTheme.typography.labelLarge)
                         }
                         Spacer(Modifier.width(8.dp))
-                        OutlinedButton(
-                            onClick = {
+                        ShareMenuButton(
+                            onClickOriginal = {
                                 val f = originalFile
                                 if (f == null) {
                                     Toast.makeText(context, "原图加载中，请稍候", Toast.LENGTH_SHORT).show()
@@ -1673,13 +1830,21 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                                     }
                                 }
                             },
-                            contentPadding = btnPadding,
-                            modifier = Modifier.height(36.dp),
-                        ) {
-                            Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("分享", style = MaterialTheme.typography.labelLarge)
-                        }
+                            onClickObfuscated = {
+                                val f = originalFile
+                                if (f == null) {
+                                    Toast.makeText(context, "原图加载中，请稍候", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    scope.launch {
+                                        Toast.makeText(context, "正在生成混淆图片…", Toast.LENGTH_SHORT).show()
+                                        val ok = shareObfuscatedPhoto(context) { ImageObfuscator.decodeBitmap(f) }
+                                        if (!ok) {
+                                            Toast.makeText(context, "混淆失败，原图可能无法读取", Toast.LENGTH_LONG).show()
+                                        }
+                                    }
+                                }
+                            },
+                        )
                         Spacer(Modifier.weight(1f))
                         TextButton(
                             onClick = {

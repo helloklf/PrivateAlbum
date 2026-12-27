@@ -520,12 +520,6 @@ class Cloud139Client(
         return if (needData) obj.optJSONObject("data") else null
     }
 
-    private fun looksLikeAuthError(code: String, message: String): Boolean {
-        val s = "$code $message".lowercase()
-        return listOf("登录", "授权", "认证", "token", "未登录", "unauth", "401", "403")
-            .any { s.contains(it) }
-    }
-
     private fun randomStr(len: Int): String {
         val chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
         val sb = StringBuilder(len)
@@ -605,4 +599,16 @@ class Cloud139Client(
                 .digest(text.toByteArray(Charsets.UTF_8))
                 .joinToString("") { String.format(Locale.ROOT, "%02x", it) }
     }
+}
+
+/**
+ * 判断 139 返回的业务错误是否属于授权/登录失效。
+ * 注意不能直接做子串匹配数字：例如业务错误码 04010327（文件内容摘要值不匹配）里含有 "401"，
+ * 会被误判成授权过期，导致上传中断并让用户以为授权失效。
+ */
+internal fun looksLikeAuthError(code: String, message: String): Boolean {
+    val text = "$code $message".lowercase()
+    if (listOf("登录", "授权", "认证", "token", "未登录", "unauth").any { text.contains(it) }) return true
+    // 401/403 只作为独立数字（HTTP 状态码）出现时才算
+    return Regex("""(?<!\d)(401|403)(?!\d)""").containsMatchIn(text)
 }

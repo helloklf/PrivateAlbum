@@ -2,4 +2,5 @@
 <paths>
     <cache-path name="hidden_detail" path="hidden_detail/" />
     <cache-path name="cloud139_view" path="cloud139_view/" />
+    <cache-path name="obfuscated" path="obfuscated/" />
 </paths>

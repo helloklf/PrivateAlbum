@@ -36,9 +36,11 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -50,8 +52,10 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -69,8 +73,11 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.cangtu.app.data.ImageObfuscator
 import com.cangtu.app.data.PhotoCategory
 import com.cangtu.app.data.PhotoEntity
+import kotlinx.coroutines.launch
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -107,6 +114,38 @@ fun PhotoDetailSheet(
         }
     }
 
+    // 解混淆切换：对当前显示的原图做一次「解混淆」变换（原图→混淆，混淆图→还原）
+    val scope = rememberCoroutineScope()
+    val deobfActive = remember { mutableStateMapOf<Long, Boolean>() }
+    val deobfBusy = remember { mutableStateMapOf<Long, Boolean>() }
+    val deobfFiles = remember { mutableStateMapOf<Long, File>() }
+    fun toggleDeobfuscate(photo: PhotoEntity) {
+        val key = photo.mediaId
+        if (deobfBusy[key] == true) return
+        if (deobfActive[key] == true) {
+            deobfActive[key] = false
+            return
+        }
+        deobfActive[key] = true
+        if (deobfFiles[key]?.exists() == true) return
+        deobfBusy[key] = true
+        scope.launch {
+            val dir = File(context.cacheDir, "obfuscated").apply { mkdirs() }
+            val out = File(dir, "view_gallery_${key}_dec.jpg")
+            val ok = createDeobfuscatedFile(
+                { ImageObfuscator.decodeBitmap(context, Uri.parse(photo.uri)) },
+                out,
+            )
+            if (ok) {
+                deobfFiles[key] = out
+            } else {
+                deobfActive[key] = false
+                Toast.makeText(context, "解混淆失败，图片可能无法读取", Toast.LENGTH_SHORT).show()
+            }
+            deobfBusy[key] = false
+        }
+    }
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
@@ -115,11 +154,52 @@ fun PhotoDetailSheet(
         dragHandle = {
             Box(
                 modifier = Modifier
-                    .padding(top = 16.dp, bottom = 10.dp)
-                    .size(width = 32.dp, height = 4.dp)
-                    .clip(RoundedCornerShape(50))
-                    .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)),
-            )
+                    .fillMaxWidth()
+                    .padding(top = 10.dp, bottom = 8.dp),
+            ) {
+                val currentPhoto = photos.getOrNull(pagerState.currentPage)
+                val active = currentPhoto != null && deobfActive[currentPhoto.mediaId] == true
+                val busy = currentPhoto != null && deobfBusy[currentPhoto.mediaId] == true
+                IconButton(
+                    onClick = { currentPhoto?.let { toggleDeobfuscate(it) } },
+                    enabled = currentPhoto != null && !busy,
+                    modifier = Modifier
+                        .align(Alignment.CenterStart)
+                        .padding(start = 8.dp)
+                        .size(32.dp),
+                ) {
+                    if (busy) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(16.dp),
+                            strokeWidth = 2.dp,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    } else {
+                        MaskIcon(
+                            modifier = Modifier.size(20.dp),
+                            tint = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            cutoutColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                        )
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .size(width = 32.dp, height = 4.dp)
+                        .clip(RoundedCornerShape(50))
+                        .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)),
+                )
+                if (photos.size > 1) {
+                    Text(
+                        "${pagerState.currentPage + 1} / ${photos.size}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .align(Alignment.CenterEnd)
+                            .padding(end = 20.dp),
+                    )
+                }
+            }
         },
     ) {
         // 弹窗在独立 Dialog 窗口里，主界面的状态栏隐藏管不到这里；在弹窗窗口里按横竖屏统一隐藏/显示状态栏
@@ -170,6 +250,7 @@ fun PhotoDetailSheet(
                     PhotoImageBox(
                         photo = photo,
                         context = context,
+                        overrideFile = if (deobfActive[photo.mediaId] == true) deobfFiles[photo.mediaId] else null,
                         modifier = Modifier
                             .weight(1.15f)
                             .fillMaxHeight()
@@ -184,8 +265,6 @@ fun PhotoDetailSheet(
                     ) {
                         PhotoPageInfo(
                             photo = photo,
-                            page = page,
-                            total = photos.size,
                             context = context,
                             fullPath = fullPath,
                             onSetLabel = onSetLabel,
@@ -202,10 +281,10 @@ fun PhotoDetailSheet(
                         .padding(horizontal = 20.dp)
                         .padding(bottom = 14.dp),
                 ) {
-                    PhotoCounter(page = page, total = photos.size)
                     PhotoImageBox(
                         photo = photo,
                         context = context,
+                        overrideFile = if (deobfActive[photo.mediaId] == true) deobfFiles[photo.mediaId] else null,
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(1f)
@@ -214,13 +293,10 @@ fun PhotoDetailSheet(
                     Spacer(Modifier.height(6.dp))
                     PhotoPageInfo(
                         photo = photo,
-                        page = page,
-                        total = photos.size,
                         context = context,
                         fullPath = fullPath,
                         onSetLabel = onSetLabel,
                         onDelete = onDelete,
-                        showCounter = false,
                     )
                 }
             }
@@ -229,29 +305,22 @@ fun PhotoDetailSheet(
 }
 
 @Composable
-private fun PhotoCounter(page: Int, total: Int) {
-    if (total <= 1) return
-    Row(
-        modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp),
-        horizontalArrangement = Arrangement.End,
-    ) {
-        Text(
-            text = "${page + 1} / $total",
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-    }
-}
-
-@Composable
-private fun PhotoImageBox(photo: PhotoEntity, context: Context, modifier: Modifier) {
+private fun PhotoImageBox(photo: PhotoEntity, context: Context, modifier: Modifier, overrideFile: File? = null) {
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(14.dp))
             .background(MaterialTheme.colorScheme.surfaceVariant),
     ) {
+        val model = if (overrideFile != null) {
+            ImageRequest.Builder(context)
+                .data(overrideFile)
+                .memoryCacheKey("gallery-deobf-${photo.mediaId}-${overrideFile.lastModified()}")
+                .build()
+        } else {
+            ImageRequest.Builder(context).data(photo.uri).crossfade(true).build()
+        }
         AsyncImage(
-            model = ImageRequest.Builder(context).data(photo.uri).crossfade(true).build(),
+            model = model,
             contentDescription = photo.displayName,
             contentScale = ContentScale.Fit,
             modifier = Modifier.fillMaxSize(),
@@ -263,16 +332,11 @@ private fun PhotoImageBox(photo: PhotoEntity, context: Context, modifier: Modifi
 @Composable
 private fun PhotoPageInfo(
     photo: PhotoEntity,
-    page: Int,
-    total: Int,
     context: Context,
     fullPath: String?,
     onSetLabel: (mediaId: Long, label: PhotoCategory?) -> Unit,
     onDelete: (PhotoEntity) -> Unit,
-    showCounter: Boolean = true,
 ) {
-    if (showCounter) PhotoCounter(page = page, total = total)
-
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
@@ -353,6 +417,7 @@ private fun PhotoPageInfo(
     )
 
     Spacer(Modifier.height(10.dp))
+    val shareScope = rememberCoroutineScope()
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
@@ -366,15 +431,20 @@ private fun PhotoPageInfo(
             Text("设为壁纸", style = MaterialTheme.typography.labelLarge)
         }
         Spacer(Modifier.width(8.dp))
-        OutlinedButton(
-            onClick = { sharePhoto(context, photo.uri) },
-            contentPadding = btnPadding,
-            modifier = Modifier.height(36.dp),
-        ) {
-            Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(16.dp))
-            Spacer(Modifier.width(4.dp))
-            Text("分享", style = MaterialTheme.typography.labelLarge)
-        }
+        ShareMenuButton(
+            onClickOriginal = { sharePhoto(context, photo.uri) },
+            onClickObfuscated = {
+                shareScope.launch {
+                    Toast.makeText(context, "正在生成混淆图片…", Toast.LENGTH_SHORT).show()
+                    val ok = shareObfuscatedPhoto(context) {
+                        ImageObfuscator.decodeBitmap(context, Uri.parse(photo.uri))
+                    }
+                    if (!ok) {
+                        Toast.makeText(context, "混淆失败，图片可能无法读取", Toast.LENGTH_LONG).show()
+                    }
+                }
+            },
+        )
         Spacer(Modifier.weight(1f))
         TextButton(
             onClick = { onDelete(photo) },
