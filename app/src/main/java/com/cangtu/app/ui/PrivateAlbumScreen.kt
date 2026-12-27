@@ -119,8 +119,6 @@ private enum class HiddenConfirmAction { RESTORE, DELETE }
 // 「同时删除云端备份」上次选择（删除、恢复各存一份）
 private const val KEY_DELETE_CLOUD_ON_DELETE = "privacy_delete_cloud_on_delete"
 private const val KEY_DELETE_CLOUD_ON_RESTORE = "privacy_delete_cloud_on_restore"
-// 用户选择过「继续上传/下载」且勾了不再提示后，跳过后台运行白名单提示
-private const val KEY_SKIP_BATTERY_PROMPT = "cloud_skip_battery_prompt"
 
 /**
  * 隐私相册：展示已隐藏到 .PrivateAlbum/<分类>/ 的照片（分类信息在隐藏时记录，保持不变），
@@ -184,16 +182,12 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
     // 点右上角「云备份」时的后台运行白名单提示
     var showBatteryDialog by remember { mutableStateOf(false) }
     var pendingOpenCloudSheet by remember { mutableStateOf(false) }
-    var batteryDontAsk by remember { mutableStateOf(false) }
 
-    /** 打开云备份面板前检查是否已加入后台运行白名单；没有则先提示去设置 */
+    /** 打开云备份面板前检查是否已加入后台运行白名单；没有则先提示去设置（每次都提示，直到加入白名单） */
     fun openCloudSheetWithCheck() {
-        if (BackgroundWhitelist.isIgnoringBattery(context) ||
-            settingsPrefs.getBoolean(KEY_SKIP_BATTERY_PROMPT, false)
-        ) {
+        if (BackgroundWhitelist.isIgnoringBattery(context)) {
             showCloudSheet = true
         } else {
-            batteryDontAsk = false
             pendingOpenCloudSheet = true
             showBatteryDialog = true
         }
@@ -632,42 +626,20 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
     }
 
     if (showBatteryDialog) {
-        fun rememberDontAsk() {
-            if (batteryDontAsk) {
-                settingsPrefs.edit().putBoolean(KEY_SKIP_BATTERY_PROMPT, true).apply()
-            }
-        }
         AlertDialog(
             onDismissRequest = {
-                rememberDontAsk()
                 showBatteryDialog = false
                 pendingOpenCloudSheet = false
             },
             title = { Text("允许藏图后台运行？") },
             text = {
-                Column {
-                    Text(
-                        "备份/下载期间如果锁屏或切到其他应用，系统可能会中断任务。建议把藏图加入后台运行白名单（忽略电池优化）。",
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable { batteryDontAsk = !batteryDontAsk }
-                            .padding(vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        CheckBoxGlyph(state = if (batteryDontAsk) CheckState.ALL else CheckState.NONE)
-                        Text("以后不再提示", style = MaterialTheme.typography.bodyMedium)
-                    }
-                }
+                Text(
+                    "备份/下载期间如果锁屏或切到其他应用，系统可能会中断任务。建议把藏图加入后台运行白名单（忽略电池优化）。",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
             },
             confirmButton = {
                 TextButton(onClick = {
-                    rememberDontAsk()
                     showBatteryDialog = false
                     val opened = BackgroundWhitelist.request(context)
                     if (!opened) {
@@ -680,7 +652,6 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
             },
             dismissButton = {
                 TextButton(onClick = {
-                    rememberDontAsk()
                     showBatteryDialog = false
                     pendingOpenCloudSheet = false
                     showCloudSheet = true
