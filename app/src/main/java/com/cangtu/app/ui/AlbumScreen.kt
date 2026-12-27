@@ -124,6 +124,10 @@ private enum class AlbumSort(val label: String, val defaultDescending: Boolean) 
     FILE_SIZE("文件大小", true),
 }
 
+// 首页排序方式上次选择（排序字段 + 方向分开存，与隐私相册互不影响）
+private const val KEY_ALBUM_SORT = "album_sort"
+private const val KEY_ALBUM_SORT_DESC = "album_sort_desc"
+
 private fun sortAlbumPhotos(items: List<PhotoEntity>, sort: AlbumSort, descending: Boolean): List<PhotoEntity> {
     if (sort == AlbumSort.MODIFIED && descending) return items // 与数据库默认查询顺序一致，无需重排
     val primary = when (sort) {
@@ -210,10 +214,24 @@ fun AlbumScreen(vm: AlbumViewModel) {
         if (hasFull || hasPartial) vm.startAnalysis()
     }
 
+    // 设置项"精准匹配"与首页排序方式都持久化保存在同一份 SharedPreferences 里
+    val prefs = remember { context.getSharedPreferences("settings", android.content.Context.MODE_PRIVATE) }
     var selectedTab by rememberSaveable { mutableStateOf(0) }
-    var albumSortName by rememberSaveable { mutableStateOf(AlbumSort.MODIFIED.name) }
+    var albumSortName by rememberSaveable {
+        mutableStateOf(prefs.getString(KEY_ALBUM_SORT, AlbumSort.MODIFIED.name) ?: AlbumSort.MODIFIED.name)
+    }
     val albumSort = AlbumSort.entries.firstOrNull { it.name == albumSortName } ?: AlbumSort.MODIFIED
-    var albumSortDescending by rememberSaveable { mutableStateOf(AlbumSort.MODIFIED.defaultDescending) }
+    var albumSortDescending by rememberSaveable {
+        mutableStateOf(prefs.getBoolean(KEY_ALBUM_SORT_DESC, AlbumSort.MODIFIED.defaultDescending))
+    }
+    fun updateAlbumSort(name: String, descending: Boolean) {
+        albumSortName = name
+        albumSortDescending = descending
+        prefs.edit()
+            .putString(KEY_ALBUM_SORT, name)
+            .putBoolean(KEY_ALBUM_SORT_DESC, descending)
+            .apply()
+    }
     val gridState = rememberLazyGridState()
     val scope = rememberCoroutineScope()
     var selectedId by rememberSaveable { mutableStateOf<Long?>(null) }
@@ -226,7 +244,6 @@ fun AlbumScreen(vm: AlbumViewModel) {
     var showMenu by remember { mutableStateOf(false) }
     // 设置项"精准匹配"：更严格的分组——只有分组匹配度 100% 的照片留在原分组，其余归入"其它"；
     // 纯本地计算已有结果，不重新扫描。持久化保存
-    val prefs = remember { context.getSharedPreferences("settings", android.content.Context.MODE_PRIVATE) }
     var strictGrouping by rememberSaveable {
         mutableStateOf(prefs.getBoolean("strict_grouping", prefs.getBoolean("perfect_match_only", false)))
     }
@@ -638,11 +655,10 @@ fun AlbumScreen(vm: AlbumViewModel) {
                             onSelectOption = { key ->
                                 val picked = AlbumSort.entries.firstOrNull { it.name == key }
                                 if (picked != null && picked != albumSort) {
-                                    albumSortName = picked.name
-                                    albumSortDescending = picked.defaultDescending
+                                    updateAlbumSort(picked.name, picked.defaultDescending)
                                 }
                             },
-                            onDescendingChange = { albumSortDescending = it },
+                            onDescendingChange = { updateAlbumSort(albumSortName, it) },
                         )
                     }
                 }

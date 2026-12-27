@@ -195,6 +195,12 @@ private fun sortCloudItems(
 private const val KEY_DELETE_CLOUD_ON_DELETE = "privacy_delete_cloud_on_delete"
 private const val KEY_DELETE_CLOUD_ON_RESTORE = "privacy_delete_cloud_on_restore"
 
+// 隐私相册排序方式上次选择（本地 / 云端各自保存，也与首页排序分开存）
+private const val KEY_HIDDEN_SORT = "privacy_hidden_sort"
+private const val KEY_HIDDEN_SORT_DESC = "privacy_hidden_sort_desc"
+private const val KEY_CLOUD_SORT = "privacy_cloud_sort"
+private const val KEY_CLOUD_SORT_DESC = "privacy_cloud_sort_desc"
+
 /**
  * 隐私相册：展示已隐藏到 .PrivateAlbum/<分类>/ 的照片（分类信息在隐藏时记录，保持不变），
  * 支持单张（点开大图）或长按多选后恢复到原位置。
@@ -218,13 +224,41 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
     var showFilterMenu by remember { mutableStateOf(false) }
     var hiddenFilterName by rememberSaveable { mutableStateOf(HiddenFilter.ALL.name) }
     val hiddenFilter = HiddenFilter.entries.firstOrNull { it.name == hiddenFilterName } ?: HiddenFilter.ALL
-    // 本地 / 云端各自的排序方式和方向（只影响展示顺序，不改数据库和云端数据）
-    var hiddenSortName by rememberSaveable { mutableStateOf(HiddenSort.HIDDEN_TIME.name) }
+    // 隐私相册的偏好设置（排序方式、「同时删除云端备份」等）与首页共用一份 SharedPreferences
+    val settingsPrefs = remember { context.getSharedPreferences("settings", Context.MODE_PRIVATE) }
+    // 本地 / 云端各自的排序方式和方向（只影响展示顺序，不改数据库和云端数据），并记住上次选择
+    val savedHiddenSort = HiddenSort.entries.firstOrNull {
+        it.name == settingsPrefs.getString(KEY_HIDDEN_SORT, HiddenSort.HIDDEN_TIME.name)
+    } ?: HiddenSort.HIDDEN_TIME
+    var hiddenSortName by rememberSaveable { mutableStateOf(savedHiddenSort.name) }
     val hiddenSort = HiddenSort.entries.firstOrNull { it.name == hiddenSortName } ?: HiddenSort.HIDDEN_TIME
-    var hiddenSortDescending by rememberSaveable { mutableStateOf(HiddenSort.HIDDEN_TIME.defaultDescending) }
-    var cloudSortName by rememberSaveable { mutableStateOf(CloudSort.DEFAULT.name) }
+    var hiddenSortDescending by rememberSaveable {
+        mutableStateOf(settingsPrefs.getBoolean(KEY_HIDDEN_SORT_DESC, savedHiddenSort.defaultDescending))
+    }
+    val savedCloudSort = CloudSort.entries.firstOrNull {
+        it.name == settingsPrefs.getString(KEY_CLOUD_SORT, CloudSort.DEFAULT.name)
+    } ?: CloudSort.DEFAULT
+    var cloudSortName by rememberSaveable { mutableStateOf(savedCloudSort.name) }
     val cloudSort = CloudSort.entries.firstOrNull { it.name == cloudSortName } ?: CloudSort.DEFAULT
-    var cloudSortDescending by rememberSaveable { mutableStateOf(CloudSort.DEFAULT.defaultDescending) }
+    var cloudSortDescending by rememberSaveable {
+        mutableStateOf(settingsPrefs.getBoolean(KEY_CLOUD_SORT_DESC, savedCloudSort.defaultDescending))
+    }
+    fun updateHiddenSort(name: String, descending: Boolean) {
+        hiddenSortName = name
+        hiddenSortDescending = descending
+        settingsPrefs.edit()
+            .putString(KEY_HIDDEN_SORT, name)
+            .putBoolean(KEY_HIDDEN_SORT_DESC, descending)
+            .apply()
+    }
+    fun updateCloudSort(name: String, descending: Boolean) {
+        cloudSortName = name
+        cloudSortDescending = descending
+        settingsPrefs.edit()
+            .putString(KEY_CLOUD_SORT, name)
+            .putBoolean(KEY_CLOUD_SORT_DESC, descending)
+            .apply()
+    }
     var cloudSelectedTab by rememberSaveable { mutableStateOf(0) }
     var cloudDetailKey by rememberSaveable { mutableStateOf<String?>(null) }
     var cloudDeleteTarget by remember { mutableStateOf<CloudBackupManager.CloudFile?>(null) }
@@ -256,7 +290,6 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
     var confirmAction by remember { mutableStateOf<HiddenConfirmAction?>(null) }
     var confirmPaths by remember { mutableStateOf<List<String>>(emptyList()) }
     // 「同时删除云端备份」记住上次选择：删除和恢复各自独立保存
-    val settingsPrefs = remember { context.getSharedPreferences("settings", Context.MODE_PRIVATE) }
     var deleteCloudOnDelete by remember {
         mutableStateOf(settingsPrefs.getBoolean(KEY_DELETE_CLOUD_ON_DELETE, false))
     }
@@ -930,11 +963,10 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                                 onSelectOption = { key ->
                                     val picked = CloudSort.entries.firstOrNull { it.name == key }
                                     if (picked != null && picked != cloudSort) {
-                                        cloudSortName = picked.name
-                                        cloudSortDescending = picked.defaultDescending
+                                        updateCloudSort(picked.name, picked.defaultDescending)
                                     }
                                 },
-                                onDescendingChange = { cloudSortDescending = it },
+                                onDescendingChange = { updateCloudSort(cloudSortName, it) },
                             )
                         }
                         if (cloudFiltered.isEmpty()) {
@@ -1008,11 +1040,10 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                         onSelectOption = { key ->
                             val picked = HiddenSort.entries.firstOrNull { it.name == key }
                             if (picked != null && picked != hiddenSort) {
-                                hiddenSortName = picked.name
-                                hiddenSortDescending = picked.defaultDescending
+                                updateHiddenSort(picked.name, picked.defaultDescending)
                             }
                         },
-                        onDescendingChange = { hiddenSortDescending = it },
+                        onDescendingChange = { updateHiddenSort(hiddenSortName, it) },
                     )
                 }
                 if (statusItems.isEmpty()) {
