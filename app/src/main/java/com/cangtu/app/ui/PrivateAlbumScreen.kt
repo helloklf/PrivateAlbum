@@ -58,7 +58,6 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -174,6 +173,8 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
 
     // 备份进度弹窗显示期间保持屏幕常亮（点「后台进行」后交给唤醒锁，不再强制亮屏）
     val keepScreenOn = opProgress.active && opProgress.canCancel && !backupProgressHidden
+    // 用户点了「后台进行」：进度弹窗隐藏中，点顶部标题/进度区域可重新弹出进度弹窗
+    val backgroundProgressHidden = opProgress.active && opProgress.canCancel && backupProgressHidden
     val rootView = LocalView.current
     DisposableEffect(keepScreenOn) {
         if (keepScreenOn) rootView.keepScreenOn = true
@@ -433,6 +434,18 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
     val localIdentifiers = remember(items, backupById) {
         CloudBackupManager.buildLocalIdentifiers(items, backupById)
     }
+    // 本地标识 → 对应的本地隐私相册照片：云端照片如果本地已经有了，缩略图/大图直接用本地版本
+    val localKeyOwners = remember(items, backupById) {
+        val map = HashMap<String, HiddenPhotoEntity>()
+        for (item in items) {
+            for (key in CloudBackupManager.localKeysOf(item, backupById[item.mediaId])) {
+                map.putIfAbsent(key, item)
+            }
+        }
+        map
+    }
+    fun localMatchOf(cf: CloudBackupManager.CloudFile): HiddenPhotoEntity? =
+        CloudBackupManager.cloudIdentifiersOf(cf).firstNotNullOfOrNull { localKeyOwners[it] }
     val cloudCount = cloudInventory.files.size
     val backedUpCount = backedUpPaths.size
     val downloadedCount = remember(cloudInventory.files, localIdentifiers, cloudInventory.loaded) {
@@ -473,7 +486,16 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
         topBar = {
             TopAppBar(
                 title = {
-                    Column {
+                    Column(
+                        modifier = if (backgroundProgressHidden) {
+                            Modifier.clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                            ) { vm.showBackupProgress() }
+                        } else {
+                            Modifier
+                        },
+                    ) {
                         Text(
                             if (inSelection) "已选 ${selectedPaths.size} 张" else "隐私相册",
                             style = MaterialTheme.typography.titleLarge,
@@ -492,17 +514,31 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                val uploadFraction = if (items.isEmpty()) 0f else backedUpCount.toFloat() / items.size
-                                LinearProgressIndicator(
-                                    progress = { uploadFraction.coerceIn(0f, 1f) },
+                                // 进度条按 5% 一格，向下取整（如 99.999% 显示 95%）
+                                val uploadFraction = if (items.isEmpty()) {
+                                    0f
+                                } else {
+                                    (backedUpCount.toLong() * 20 / items.size).toInt() / 20f
+                                }
+                                // 用 Box 自己画轨道和填充，保证未上传部分的底色一定可见
+                                val clampedFraction = uploadFraction.coerceIn(0f, 1f)
+                                Box(
                                     modifier = Modifier
-                                        .width(40.dp)
-                                        .height(4.dp)
-                                        .clip(RoundedCornerShape(50)),
-                                    color = MaterialTheme.colorScheme.primary,
-                                    trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-                                    drawStopIndicator = {},
-                                )
+                                        .width(56.dp)
+                                        .height(6.dp)
+                                        .clip(RoundedCornerShape(50))
+                                        .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)),
+                                ) {
+                                    if (clampedFraction > 0f) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth(clampedFraction)
+                                                .fillMaxHeight()
+                                                .clip(RoundedCornerShape(50))
+                                                .background(MaterialTheme.colorScheme.primary),
+                                        )
+                                    }
+                                }
                                 Text(
                                     "已上传${backedUpCount}/${items.size}张",
                                     style = MaterialTheme.typography.bodySmall,
@@ -675,11 +711,11 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                                 verticalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
                                 items(cloudFiltered, key = { it.first.fileId }) { (cf, cat) ->
+                                    val localMatch = localMatchOf(cf)
                                     CloudCell(
                                         cf = cf,
                                         category = cat,
-                                        downloaded = CloudBackupManager.cloudIdentifiersOf(cf)
-                                            .any { it in localIdentifiers },
+                                        localPreviewFile = localMatch?.let { hiddenPreviewFile(context, it.mediaId) },
                                         onClick = { cloudDetailKey = cf.fileId },
                                     )
                                 }
@@ -1438,14 +1474,24 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                 modifier = Modifier.fillMaxWidth().fillMaxHeight(0.90f),
             ) { page ->
                 val cf = cloudPagerList.getOrNull(page) ?: return@HorizontalPager
-                var originalFile by remember(cf.fileId) { mutableStateOf<File?>(null) }
-                var loadState by remember(cf.fileId) { mutableStateOf(0) } // 0 加载中 1 成功 2 失败
+                val localMatch = localMatchOf(cf)
+                var originalFile by remember(cf.fileId, localMatch?.mediaId) { mutableStateOf<File?>(null) }
+                var loadState by remember(cf.fileId, localMatch?.mediaId) { mutableStateOf(0) } // 0 加载中 1 成功 2 失败
                 var retryTick by remember(cf.fileId) { mutableStateOf(0) }
-                LaunchedEffect(cf.fileId, retryTick) {
+                LaunchedEffect(cf.fileId, retryTick, localMatch?.mediaId) {
                     loadState = 0
-                    vm.loadCloudOriginal(cf) { f ->
-                        originalFile = f
-                        loadState = if (f != null) 1 else 2
+                    if (localMatch != null) {
+                        // 本地隐私相册里已有这张：直接读本地原图，不再下载云端版本
+                        vm.loadHiddenOriginal(localMatch) { res ->
+                            originalFile = res.file
+                            res.resolution?.let { resolutionMap[cf.fileId] = it }
+                            loadState = if (res.file != null) 1 else 2
+                        }
+                    } else {
+                        vm.loadCloudOriginal(cf) { f ->
+                            originalFile = f
+                            loadState = if (f != null) 1 else 2
+                        }
                     }
                 }
                 LaunchedEffect(originalFile) {
@@ -1459,6 +1505,7 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                     if (size != null) resolutionMap[cf.fileId] = size
                 }
                 val cat = PhotoCategory.entries.firstOrNull { it.label == cf.categoryLabel } ?: PhotoCategory.OTHER
+                val localPreview = localMatch?.let { hiddenPreviewFile(context, it.mediaId) }?.takeIf { it.length() > 0 }
                 Column(Modifier.fillMaxSize().padding(horizontal = 20.dp).padding(bottom = 20.dp)) {
                     Box(
                         modifier = Modifier
@@ -1480,7 +1527,17 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                                 modifier = Modifier.fillMaxSize(),
                             )
                         } else {
-                            if (cf.thumbnailUrl.isNotBlank()) {
+                            if (localPreview != null) {
+                                AsyncImage(
+                                    model = ImageRequest.Builder(context)
+                                        .data(localPreview)
+                                        .memoryCacheKey("hidden-${localMatch.mediaId}-${localPreview.lastModified()}")
+                                        .build(),
+                                    contentDescription = cf.name,
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            } else if (cf.thumbnailUrl.isNotBlank()) {
                                 AsyncImage(
                                     model = ImageRequest.Builder(context)
                                         .data(cf.thumbnailUrl)
@@ -1559,7 +1616,7 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Spacer(Modifier.height(10.dp))
-                    val downloaded = CloudBackupManager.cloudIdentifiersOf(cf).any { it in localIdentifiers }
+                    val downloaded = localMatch != null
                     var downloading by remember(cf.fileId) { mutableStateOf(false) }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -1855,10 +1912,11 @@ private fun CloudMessage(
 private fun CloudCell(
     cf: CloudBackupManager.CloudFile,
     category: PhotoCategory,
-    downloaded: Boolean,
+    localPreviewFile: File?,
     onClick: () -> Unit,
 ) {
     val context = LocalContext.current
+    val downloaded = localPreviewFile != null
     Box(
         modifier = Modifier
             .aspectRatio(1f)
@@ -1866,7 +1924,20 @@ private fun CloudCell(
             .background(MaterialTheme.colorScheme.surfaceVariant)
             .clickable(onClick = onClick),
     ) {
-        if (cf.thumbnailUrl.isNotBlank()) {
+        if (localPreviewFile != null && localPreviewFile.length() > 0) {
+            // 本地隐私相册里已有这张：直接显示本地预览图，不请求云端缩略图
+            SubcomposeAsyncImage(
+                model = ImageRequest.Builder(context)
+                    .data(localPreviewFile)
+                    .memoryCacheKey("hidden-${cf.fileId}-${localPreviewFile.lastModified()}")
+                    .build(),
+                contentDescription = cf.name,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+                loading = { CloudCellPlaceholder() },
+                error = { CloudCellPlaceholder() },
+            )
+        } else if (cf.thumbnailUrl.isNotBlank()) {
             SubcomposeAsyncImage(
                 model = ImageRequest.Builder(context)
                     .data(cf.thumbnailUrl)
