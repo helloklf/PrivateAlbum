@@ -39,8 +39,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.ButtonDefaults
@@ -361,7 +363,11 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                     }
                 },
                 actions = {
-                    if (!inSelection) {
+                    if (inSelection) {
+                        IconButton(onClick = { selectedPaths = emptySet() }) {
+                            Icon(Icons.Filled.Close, contentDescription = "取消选择")
+                        }
+                    } else {
                         FilledTonalIconButton(
                             onClick = {
                                 // 备份进行中再点「云备份」：恢复显示进度弹窗
@@ -403,7 +409,6 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                     onInvert = { selectedPaths = filtered.map { it.hiddenPath }.toSet() - selectedPaths },
                     onRestore = { askConfirm(HiddenConfirmAction.RESTORE, selectedPaths.toList()) },
                     onDelete = { askConfirm(HiddenConfirmAction.DELETE, selectedPaths.toList()) },
-                    onCancel = { selectedPaths = emptySet() },
                 )
             }
         },
@@ -950,23 +955,52 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                         Spacer(Modifier.width(8.dp))
                         OutlinedButton(
                             onClick = {
+                                val f = originalFile
+                                if (f == null) {
+                                    Toast.makeText(context, "原图加载中，请稍候", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    try {
+                                        val uri = FileProvider.getUriForFile(
+                                            context,
+                                            context.packageName + ".fileprovider",
+                                            f,
+                                        )
+                                        sharePhoto(context, uri.toString())
+                                    } catch (e: Exception) {
+                                        Toast.makeText(
+                                            context,
+                                            "无法分享：${e.message ?: "未知错误"}",
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                    }
+                                }
+                            },
+                            contentPadding = btnPadding,
+                            modifier = Modifier.height(36.dp),
+                        ) {
+                            Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("分享", style = MaterialTheme.typography.labelLarge)
+                        }
+                        Spacer(Modifier.weight(1f))
+                        TextButton(
+                            onClick = {
                                 val path = item.hiddenPath
                                 askConfirm(HiddenConfirmAction.RESTORE, listOf(path))
                             },
                             enabled = !restoring,
-                            contentPadding = btnPadding,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                             modifier = Modifier.height(36.dp),
                         ) {
                             Text("恢复", style = MaterialTheme.typography.labelLarge)
                         }
-                        Spacer(Modifier.weight(1f))
                         TextButton(
                             onClick = {
                                 val path = item.hiddenPath
                                 askConfirm(HiddenConfirmAction.DELETE, listOf(path))
                             },
                             enabled = !restoring,
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                             colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
                             modifier = Modifier.height(36.dp),
                         ) {
@@ -989,7 +1023,6 @@ private fun PrivateSelectionBar(
     onInvert: () -> Unit,
     onRestore: () -> Unit,
     onDelete: () -> Unit,
-    onCancel: () -> Unit,
 ) {
     SelectionBarShell(count = count, totalInView = totalInView, onSelectAll = onSelectAll, onInvert = onInvert) {
         val compact = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
@@ -998,9 +1031,6 @@ private fun PrivateSelectionBar(
         }
         TextButton(onClick = onDelete, contentPadding = compact) {
             Text("删除", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.SemiBold)
-        }
-        TextButton(onClick = onCancel, contentPadding = compact) {
-            Text("取消", color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }

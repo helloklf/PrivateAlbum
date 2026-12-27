@@ -34,6 +34,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -184,6 +185,13 @@ fun RecycleBinScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
                     }
                 },
+                actions = {
+                    if (selectedIds.isNotEmpty()) {
+                        IconButton(onClick = { selectedIds = emptySet() }) {
+                            Icon(Icons.Filled.Close, contentDescription = "取消选择")
+                        }
+                    }
+                },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surface),
             )
         },
@@ -204,9 +212,6 @@ fun RecycleBinScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                     }
                     TextButton(onClick = { showPurgeConfirm = true }, contentPadding = compact) {
                         Text("彻底删除", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.SemiBold)
-                    }
-                    TextButton(onClick = { selectedIds = emptySet() }, contentPadding = compact) {
-                        Text("取消", color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
             }

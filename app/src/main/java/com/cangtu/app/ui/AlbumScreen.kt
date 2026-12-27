@@ -400,7 +400,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
                                     containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                                     tonalElevation = 0.dp,
                                     shadowElevation = 10.dp,
-                                    modifier = Modifier.width(300.dp),
+                                    modifier = Modifier.width(256.dp),
                                 ) {
                                     MenuAction(
                                         title = "精准匹配",
@@ -425,7 +425,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
                                     )
                                     MenuAction(
                                         title = "隐私相册",
-                                        subtitle = "已隐藏的照片 · 可查看/恢复",
+                                        subtitle = "查看/恢复隐藏的图片",
                                         icon = { MenuLockIcon() },
                                         onClick = {
                                             showMenu = false
@@ -489,7 +489,6 @@ fun AlbumScreen(vm: AlbumViewModel) {
                         // Android 11+：直接走系统"移入回收站"确认弹窗；旧系统才弹自家确认框
                         if (canTrash) startDelete(selectedIds.toList()) else showDeleteConfirm = true
                     },
-                    onCancel = { selectedIds = emptySet() },
                 )
             }
         },
@@ -737,7 +736,6 @@ private fun SelectionBar(
     onInvert: () -> Unit,
     onHide: () -> Unit,
     onDelete: () -> Unit,
-    onCancel: () -> Unit,
 ) {
     SelectionBarShell(count = count, totalInView = totalInView, onSelectAll = onSelectAll, onInvert = onInvert) {
         val compact = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
@@ -746,9 +744,6 @@ private fun SelectionBar(
         }
         TextButton(onClick = onDelete, contentPadding = compact) {
             Text("删除", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.SemiBold)
-        }
-        TextButton(onClick = onCancel, contentPadding = compact) {
-            Text("取消", color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }

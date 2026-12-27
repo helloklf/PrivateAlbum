@@ -432,7 +432,7 @@ private fun CompactCategoryChip(
 }
 
 /** 调起系统分享面板 */
-private fun sharePhoto(context: Context, uriString: String) {
+internal fun sharePhoto(context: Context, uriString: String) {
     try {
         val uri = Uri.parse(uriString)
         val intent = Intent(Intent.ACTION_SEND).apply {
