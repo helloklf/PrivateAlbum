@@ -113,6 +113,10 @@ private val HiddenPathsSaver = listSaver<Set<String>, String>(
 
 private enum class HiddenConfirmAction { RESTORE, DELETE }
 
+// 「同时删除云端备份」上次选择（删除、恢复各存一份）
+private const val KEY_DELETE_CLOUD_ON_DELETE = "privacy_delete_cloud_on_delete"
+private const val KEY_DELETE_CLOUD_ON_RESTORE = "privacy_delete_cloud_on_restore"
+
 /**
  * 隐私相册：展示已隐藏到 .PrivateAlbum/<分类>/ 的照片（分类信息在隐藏时记录，保持不变），
  * 支持单张（点开大图）或长按多选后恢复到原位置。
@@ -155,7 +159,23 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
     val gridState = rememberLazyGridState()
     var confirmAction by remember { mutableStateOf<HiddenConfirmAction?>(null) }
     var confirmPaths by remember { mutableStateOf<List<String>>(emptyList()) }
-    var confirmDeleteCloud by remember { mutableStateOf(false) }
+    // 「同时删除云端备份」记住上次选择：删除和恢复各自独立保存
+    val settingsPrefs = remember { context.getSharedPreferences("settings", Context.MODE_PRIVATE) }
+    var deleteCloudOnDelete by remember {
+        mutableStateOf(settingsPrefs.getBoolean(KEY_DELETE_CLOUD_ON_DELETE, false))
+    }
+    var deleteCloudOnRestore by remember {
+        mutableStateOf(settingsPrefs.getBoolean(KEY_DELETE_CLOUD_ON_RESTORE, false))
+    }
+    fun setDeleteCloudChoice(restore: Boolean, checked: Boolean) {
+        if (restore) {
+            deleteCloudOnRestore = checked
+            settingsPrefs.edit().putBoolean(KEY_DELETE_CLOUD_ON_RESTORE, checked).apply()
+        } else {
+            deleteCloudOnDelete = checked
+            settingsPrefs.edit().putBoolean(KEY_DELETE_CLOUD_ON_DELETE, checked).apply()
+        }
+    }
     // 预览图缓存版本号：补生成预览后 +1，让格子重新加载
     var previewTick by remember { mutableStateOf(0) }
     LaunchedEffect(items) {
@@ -264,14 +284,13 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
     fun askConfirm(action: HiddenConfirmAction, paths: List<String>) {
         if (paths.isEmpty() || restoring) return
         confirmPaths = paths
-        confirmDeleteCloud = false
         confirmAction = action
     }
 
     fun confirmPendingAction() {
         val action = confirmAction ?: return
         val paths = confirmPaths
-        val deleteCloud = confirmDeleteCloud
+        val deleteCloud = if (action == HiddenConfirmAction.RESTORE) deleteCloudOnRestore else deleteCloudOnDelete
         confirmAction = null
         if (paths.isEmpty()) return
         if (action == HiddenConfirmAction.RESTORE) {
@@ -337,6 +356,13 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
             cloudInventory.files.count { cf ->
                 CloudBackupManager.cloudIdentifiersOf(cf).any { it in localIdentifiers }
             }
+        }
+    }
+    val cloudDeletedUploadedCount = remember(items, backupById, cloudInventory.files, cloudInventory.loaded) {
+        if (!cloudInventory.loaded) {
+            0
+        } else {
+            CloudBackupManager.uploadedLocalsMissingFromCloud(items, backupById, cloudInventory.files).size
         }
     }
     val pendingUpload = (items.size - backedUpCount).coerceAtLeast(0)
@@ -509,13 +535,15 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
 
     confirmAction?.let { action ->
         val count = confirmPaths.size
+        val isRestore = action == HiddenConfirmAction.RESTORE
+        val deleteCloudChecked = if (isRestore) deleteCloudOnRestore else deleteCloudOnDelete
         AlertDialog(
             onDismissRequest = { if (!restoring) confirmAction = null },
             title = {
                 Text(
                     when {
-                        action == HiddenConfirmAction.RESTORE && count == 1 -> "恢复这张照片？"
-                        action == HiddenConfirmAction.RESTORE -> "恢复选中的 $count 张照片？"
+                        isRestore && count == 1 -> "恢复这张照片？"
+                        isRestore -> "恢复选中的 $count 张照片？"
                         count == 1 -> "删除这张照片？"
                         else -> "删除选中的 $count 张照片？"
                     },
@@ -524,7 +552,7 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
             text = {
                 Column {
                     Text(
-                        if (action == HiddenConfirmAction.RESTORE) {
+                        if (isRestore) {
                             "照片会恢复到原来的位置，隐私相册里不再保留。"
                         } else {
                             "照片会从隐私相册中永久删除，无法恢复。"
@@ -536,12 +564,12 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(8.dp))
-                            .clickable(enabled = !restoring) { confirmDeleteCloud = !confirmDeleteCloud }
+                            .clickable(enabled = !restoring) { setDeleteCloudChoice(isRestore, !deleteCloudChecked) }
                             .padding(vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        CheckBoxGlyph(state = if (confirmDeleteCloud) CheckState.ALL else CheckState.NONE)
+                        CheckBoxGlyph(state = if (deleteCloudChecked) CheckState.ALL else CheckState.NONE)
                         Text("同时删除云端备份", style = MaterialTheme.typography.bodyMedium)
                     }
                 }
@@ -763,6 +791,17 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                             modifier = Modifier.weight(1f).height(46.dp),
                         ) { Text("从云端下载") }
                     }
+                    Spacer(Modifier.height(4.dp))
+                    TextButton(
+                        onClick = {
+                            vm.trashUploadedLocalsMissingFromCloud { n ->
+                                val msg = if (n > 0) "已将 $n 张移入回收站" else "没有已从云端删除的照片"
+                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        enabled = cloudInventory.loaded && !cloudInventory.loading && !opProgress.active && !cloudExpired,
+                        modifier = Modifier.align(Alignment.CenterHorizontally),
+                    ) { Text("删除不在云端的照片") }
                 }
             }
             if (cloudAuth != null && cloudInventory.loading) {
@@ -913,6 +952,12 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                         minLines = 2,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        "来源：${if (item.source == HiddenPhotoEntity.SOURCE_CLOUD) "云端下载" else "本机相册"}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
                     )
                     Text(
                         "隐藏时间：${SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(item.hiddenAt))}",

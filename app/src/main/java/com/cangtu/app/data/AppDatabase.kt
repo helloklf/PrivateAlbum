@@ -5,7 +5,7 @@ import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
-@Database(entities = [PhotoEntity::class, HiddenPhotoEntity::class, CloudBackupEntity::class], version = 12, exportSchema = false)
+@Database(entities = [PhotoEntity::class, HiddenPhotoEntity::class, CloudBackupEntity::class], version = 13, exportSchema = false)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun photoDao(): PhotoDao
 
@@ -31,6 +31,14 @@ abstract class AppDatabase : RoomDatabase() {
                         "`sha256` TEXT NOT NULL, `category` TEXT NOT NULL, `remoteFileId` TEXT NOT NULL, " +
                         "`remoteName` TEXT NOT NULL, `backedUpAt` INTEGER NOT NULL, PRIMARY KEY(`mediaId`))",
                 )
+            }
+        }
+
+        /** v12 -> v13：隐藏照片记录增加来源（本机/云端下载）与回收站时间 */
+        val MIGRATION_12_13 = object : Migration(12, 13) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `hidden_photos` ADD COLUMN `source` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `hidden_photos` ADD COLUMN `trashedAt` INTEGER NOT NULL DEFAULT 0")
             }
         }
     }

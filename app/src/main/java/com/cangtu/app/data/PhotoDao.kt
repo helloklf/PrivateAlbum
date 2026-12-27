@@ -42,11 +42,30 @@ interface PhotoDao {
 
     // ---- 隐私相册（已隐藏的照片） ----
 
-    @Query("SELECT * FROM hidden_photos ORDER BY hiddenAt DESC")
+    @Query("SELECT * FROM hidden_photos WHERE trashedAt = 0 ORDER BY hiddenAt DESC")
     fun observeHidden(): Flow<List<HiddenPhotoEntity>>
 
-    @Query("SELECT * FROM hidden_photos")
+    @Query("SELECT * FROM hidden_photos WHERE trashedAt = 0")
     suspend fun getHidden(): List<HiddenPhotoEntity>
+
+    /** 隐私相册回收站（App 内回收站，文件仍保留在隐藏目录） */
+    @Query("SELECT * FROM hidden_photos WHERE trashedAt > 0 ORDER BY trashedAt DESC")
+    fun observeHiddenTrash(): Flow<List<HiddenPhotoEntity>>
+
+    @Query("SELECT * FROM hidden_photos WHERE trashedAt > 0 ORDER BY trashedAt DESC")
+    suspend fun getHiddenTrash(): List<HiddenPhotoEntity>
+
+    /** 静默移入隐私相册回收站（保留文件与记录，隐私相册不再显示） */
+    @Query("UPDATE hidden_photos SET trashedAt = :at WHERE hiddenPath IN (:paths) AND trashedAt = 0")
+    suspend fun markHiddenTrashed(paths: List<String>, at: Long)
+
+    /** 从隐私相册回收站恢复回隐私相册；恢复后视为本机照片，不再参与云端删除自动清理 */
+    @Query("UPDATE hidden_photos SET trashedAt = 0, source = 0 WHERE hiddenPath IN (:paths) AND trashedAt > 0")
+    suspend fun restoreHiddenFromTrash(paths: List<String>)
+
+    /** 更新照片来源（本机 / 云端下载） */
+    @Query("UPDATE hidden_photos SET source = :source WHERE hiddenPath IN (:paths)")
+    suspend fun setHiddenSource(paths: List<String>, source: Int)
 
     @Upsert
     suspend fun upsertHidden(items: List<HiddenPhotoEntity>)

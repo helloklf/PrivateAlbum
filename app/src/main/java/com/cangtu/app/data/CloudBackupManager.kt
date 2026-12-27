@@ -22,7 +22,7 @@ import java.util.concurrent.atomic.AtomicReference
 
 /**
  * 隐私相册 ↔ 139 云盘同步。
- * 云端目录：我的云盘/藏图备份/<分类>/<原文件名>。
+ * 云端目录：我的云盘/藏图备份/<分类>/<sha256>.<扩展名>（新隐藏的照片本地就是哈希命名，云端沿用同一文件名）。
  *
  * 是否「已备份 / 已下载」始终以实时拉取的云端文件列表与本地隐私相册对比为准，
  * 不依赖本地历史记录（避免用户在 139 App 里删除云端文件后本地仍显示已备份）。
@@ -116,6 +116,14 @@ class CloudBackupManager(
         }
         val cloudIds = buildCloudIdentifiers(cloudFiles)
         val records = dao.getCloudBackups().associateBy { it.mediaId }
+        // 从没上传过，但云端已经有相同哈希的文件（其他设备传过）：来源直接标为「云端下载」，之后跟随云端删除
+        val matchedFromCloud = localItemsMatchedCloudByHash(items, records, cloudFiles)
+        if (matchedFromCloud.isNotEmpty()) {
+            matchedFromCloud.map { it.hiddenPath }.chunked(500).forEach { paths ->
+                dao.setHiddenSource(paths, HiddenPhotoEntity.SOURCE_CLOUD)
+            }
+            Log.i(TAG, "139 上传：${matchedFromCloud.size} 张本地照片云端已有相同哈希，来源标为云端下载")
+        }
         val pending = items.filter { item ->
             localKeysOf(item, records[item.mediaId]).none { it in cloudIds }
         }
@@ -168,7 +176,14 @@ class CloudBackupManager(
                                 return@withPermit
                             }
                             val size = tmp.length()
-                            val sha = sha256File(tmp)
+                            // 隐私相册文件已按 <sha256>.<扩展名> 命名：直接用文件名里的哈希，旧文件才现算
+                            val hiddenName = hiddenFileName(item)
+                            val knownSha = HashName.shaFromName(hiddenName)
+                            val sha = knownSha ?: HashName.sha256File(tmp)
+                            val uploadName = if (knownSha != null) hiddenName else HashName.fileName(
+                                sha,
+                                HashName.extFromName(hiddenName) ?: HashName.extFromName(item.displayName) ?: "jpg",
+                            )
                             val folderId = folderIds[item.photoCategory.key]
                                 ?: throw Cloud139Client.CloudException("缺少分类目录：${item.photoCategory.label}")
                             var lastError: Exception? = null
@@ -176,7 +191,7 @@ class CloudBackupManager(
                             for (attempt in 0 until 2) {
                                 if (authExpired.get() || isCancelled()) break
                                 try {
-                                    result = client.uploadFile(folderId, item.displayName, tmp, sha)
+                                    result = client.uploadFile(folderId, uploadName, tmp, sha)
                                     lastError = null
                                     break
                                 } catch (e: Cloud139Client.AuthExpiredException) {
@@ -267,8 +282,12 @@ class CloudBackupManager(
             return@withContext Result(0, 0, 0, false, false, "云端「藏图备份」里没有可下载的照片")
         }
         val localIds = buildLocalIdentifiers(items, records)
+        val seenHashNames = HashSet<String>()
         val pending = cloudFiles.filter { cf ->
             cloudIdentifiersOf(cf).none { it in localIds }
+        }.filter { cf ->
+            // 同一内容（同哈希文件名）在云端不同分类里出现多次时只下载一份
+            !HashName.isHashName(cf.name) || seenHashNames.add(cf.name)
         }
         val skipped = cloudFiles.size - pending.size
         if (pending.isEmpty()) {
@@ -328,7 +347,7 @@ class CloudBackupManager(
                                     mediaId = row.mediaId,
                                     name = row.displayName,
                                     size = row.size,
-                                    sha256 = "",
+                                    sha256 = HashName.shaFromName(cf.name) ?: "",
                                     category = row.category,
                                     remoteFileId = cf.fileId,
                                     remoteName = cf.name,
@@ -426,14 +445,24 @@ class CloudBackupManager(
         if (fileIds.isEmpty()) {
             return@withContext CloudDeleteResult(0, 0, "云端没有对应备份")
         }
+        // 还有别的本地照片共用同一个云端文件时不能删，否则那张照片的云端备份会一起消失
+        val remainingFileIds = referencedRemoteFileIds(
+            dao.getHidden(),
+            dao.getCloudBackups().associateBy { it.mediaId },
+        )
+        val sharedProtected = fileIds.filter { it in remainingFileIds }
+        val deletableIds = fileIds.filter { it !in remainingFileIds }
+        if (deletableIds.isEmpty()) {
+            return@withContext CloudDeleteResult(0, 0, "云端备份仍被其他照片共用，已保留")
+        }
         var deleted = 0
         var failed = 0
         var firstError: String? = null
         var authExpired = false
         val deletedIds = ArrayList<String>()
-        val totalFiles = fileIds.size
+        val totalFiles = deletableIds.size
         onProgress(0, totalFiles)
-        for (chunk in fileIds.toList().chunked(100)) {
+        for (chunk in deletableIds.chunked(100)) {
             try {
                 client.deleteFiles(chunk)
                 deleted += chunk.size
@@ -454,26 +483,14 @@ class CloudBackupManager(
         if (deleted > 0 && failed == 0 && matchedItemIds.isNotEmpty()) {
             matchedItemIds.chunked(500).forEach { dao.deleteCloudBackups(it) }
         }
+        val protectedNote = if (sharedProtected.isNotEmpty()) "（${sharedProtected.size} 张仍被其他照片共用，已保留）" else ""
         val message = when {
             authExpired -> "139 云盘授权已过期，云端备份未删除"
-            failed == 0 -> "已同时删除云端备份 $deleted 张"
+            failed == 0 -> "已同时删除云端备份 $deleted 张$protectedNote"
             deleted == 0 -> "云端备份删除失败：${firstError ?: "未知错误"}"
             else -> "云端备份已删除 $deleted 张，$failed 张失败（${firstError ?: "未知错误"}）"
         }
         CloudDeleteResult(deleted, failed, message, deletedIds)
-    }
-
-    private fun sha256File(file: File): String {
-        val md = MessageDigest.getInstance("SHA-256")
-        file.inputStream().use { input ->
-            val buf = ByteArray(128 * 1024)
-            while (true) {
-                val n = input.read(buf)
-                if (n < 0) break
-                md.update(buf, 0, n)
-            }
-        }
-        return md.digest().joinToString("") { String.format(Locale.ROOT, "%02x", it) }
     }
 
     companion object {
@@ -483,39 +500,128 @@ class CloudBackupManager(
 
         // ---- 本地照片与云端文件的对应关系（供 UI 计数与上传/下载判断共用） ----
 
+        private fun hiddenFileName(item: HiddenPhotoEntity): String = item.hiddenPath.substringAfterLast('/')
+
         private fun cloudKey(label: String, name: String, size: Long): String = "n\u0001$label\u0001$name\u0001$size"
+
+        /** 哈希文件名全局匹配：不区分分类，同一张图在多台设备上被分到不同分组也能对应上 */
+        private fun hashKey(name: String, size: Long): String = "h\u0001$name\u0001$size"
 
         private fun fileKey(fileId: String, size: Long): String = "id\u0001$fileId\u0001$size"
 
-        /** 本地照片对应的云文件标识：分类+显示名+大小、记录里的云端名+大小、记录里的 fileId+大小 */
+        /**
+         * 本地照片对应的云文件标识：隐藏文件名+大小（新文件即哈希名）、哈希名全局标识、
+         * 旧版按显示名上传的兼容标识、记录里的云端名+大小、记录里的 fileId+大小。
+         */
         fun localKeysOf(item: HiddenPhotoEntity, record: CloudBackupEntity?): List<String> {
             val label = item.photoCategory.label
-            val keys = ArrayList<String>(3)
-            keys.add(cloudKey(label, item.displayName, item.size))
-            record?.remoteName?.takeIf { it.isNotBlank() }?.let { rn ->
-                val k = cloudKey(label, rn, item.size)
+            val fileName = hiddenFileName(item)
+            val keys = ArrayList<String>(6)
+            fun add(k: String) {
                 if (k !in keys) keys.add(k)
             }
+            add(cloudKey(label, fileName, item.size))
+            if (HashName.isHashName(fileName)) add(hashKey(fileName, item.size))
+            add(cloudKey(label, item.displayName, item.size))
+            record?.remoteName?.takeIf { it.isNotBlank() }?.let { rn ->
+                add(cloudKey(label, rn, item.size))
+                if (HashName.isHashName(rn)) add(hashKey(rn, item.size))
+            }
             record?.remoteFileId?.takeIf { it.isNotBlank() }?.let { fid ->
-                val k = fileKey(fid, item.size)
-                if (k !in keys) keys.add(k)
+                add(fileKey(fid, item.size))
             }
             return keys
         }
 
-        fun cloudIdentifiersOf(cf: CloudFile): List<String> =
-            listOf(cloudKey(cf.categoryLabel, cf.name, cf.size), fileKey(cf.fileId, cf.size))
+        fun cloudIdentifiersOf(cf: CloudFile): List<String> {
+            val keys = ArrayList<String>(3)
+            keys.add(cloudKey(cf.categoryLabel, cf.name, cf.size))
+            keys.add(fileKey(cf.fileId, cf.size))
+            if (HashName.isHashName(cf.name)) keys.add(hashKey(cf.name, cf.size))
+            return keys
+        }
 
         fun buildLocalIdentifiers(items: List<HiddenPhotoEntity>, records: Map<Long, CloudBackupEntity>): Set<String> {
-            val set = HashSet<String>(items.size * 2)
+            val set = HashSet<String>(items.size * 3)
             for (item in items) set.addAll(localKeysOf(item, records[item.mediaId]))
             return set
         }
 
         fun buildCloudIdentifiers(files: List<CloudFile>): Set<String> {
-            val set = HashSet<String>(files.size * 2)
+            val set = HashSet<String>(files.size * 3)
             for (f in files) set.addAll(cloudIdentifiersOf(f))
             return set
+        }
+
+        /** 这些本地照片的备份记录所引用的云端 fileId（用于判断云端文件是否还被其他照片共用） */
+        fun referencedRemoteFileIds(
+            items: List<HiddenPhotoEntity>,
+            records: Map<Long, CloudBackupEntity>,
+        ): Set<String> {
+            val out = HashSet<String>()
+            for (item in items) {
+                records[item.mediaId]?.remoteFileId?.takeIf { it.isNotBlank() }?.let { out.add(it) }
+            }
+            return out
+        }
+
+        /**
+         * 找出「来源：云端下载」但云端列表里已经没有对应文件的本地照片（用于静默移入回收站）。
+         * 本机隐藏的照片（source=LOCAL）无论云端如何变化都不在此列。
+         */
+        fun cloudOriginalsMissingFromCloud(
+            items: List<HiddenPhotoEntity>,
+            records: Map<Long, CloudBackupEntity>,
+            cloudFiles: List<CloudFile>,
+        ): List<HiddenPhotoEntity> {
+            val cloudOriginals = items.filter { it.source == HiddenPhotoEntity.SOURCE_CLOUD }
+            if (cloudOriginals.isEmpty()) return emptyList()
+            val cloudIds = buildCloudIdentifiers(cloudFiles)
+            return cloudOriginals.filter { item ->
+                localKeysOf(item, records[item.mediaId]).none { it in cloudIds }
+            }
+        }
+
+        /**
+         * 找出「本机来源、成功上传过（有备份记录）、但现在云端已经找不到」的照片。
+         * 需要用户在云备份弹窗点「删除不在云端的照片」才会移入回收站；从没上传过的照片不在其中。
+         */
+        fun uploadedLocalsMissingFromCloud(
+            items: List<HiddenPhotoEntity>,
+            records: Map<Long, CloudBackupEntity>,
+            cloudFiles: List<CloudFile>,
+        ): List<HiddenPhotoEntity> {
+            if (items.none { it.source == HiddenPhotoEntity.SOURCE_LOCAL && records[it.mediaId] != null }) {
+                return emptyList()
+            }
+            val cloudIds = buildCloudIdentifiers(cloudFiles)
+            return items.filter { item ->
+                if (item.source != HiddenPhotoEntity.SOURCE_LOCAL) return@filter false
+                val rec = records[item.mediaId] ?: return@filter false
+                localKeysOf(item, rec).none { it in cloudIds }
+            }
+        }
+
+        /**
+         * 找出从没上传过（没有备份记录）、但云端已有相同哈希文件的本地照片。
+         * 这类照片准备上传时会被哈希匹配命中，来源应标为「云端下载」。
+         */
+        fun localItemsMatchedCloudByHash(
+            items: List<HiddenPhotoEntity>,
+            records: Map<Long, CloudBackupEntity>,
+            cloudFiles: List<CloudFile>,
+        ): List<HiddenPhotoEntity> {
+            val cloudHashIds = HashSet<String>()
+            for (cf in cloudFiles) {
+                if (HashName.isHashName(cf.name)) cloudHashIds.add(hashKey(cf.name, cf.size))
+            }
+            if (cloudHashIds.isEmpty()) return emptyList()
+            return items.filter { item ->
+                if (item.source != HiddenPhotoEntity.SOURCE_LOCAL) return@filter false
+                if (records[item.mediaId] != null) return@filter false
+                val fileName = hiddenFileName(item)
+                HashName.isHashName(fileName) && hashKey(fileName, item.size) in cloudHashIds
+            }
         }
     }
 }

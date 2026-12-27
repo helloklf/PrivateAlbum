@@ -44,6 +44,22 @@ import kotlin.math.roundToInt
  */
 private enum class HideMoveMode { ROOT, SHIZUKU, MEDIASTORE }
 
+/** 隐藏一张照片的计划；sha256 / hashName 在并发计算内容哈希后填上 */
+private data class HidePlan(
+    val id: Long,
+    val uri: Uri,
+    val originalRelPath: String,
+    val originalName: String,
+    val size: Long,
+    val dateModified: Long,
+    val category: PhotoCategory,
+    val targetRelNoSlash: String,
+    val mime: String,
+) {
+    var sha256: String? = null
+    var hashName: String? = null
+}
+
 class PrivateAlbumManager(
     private val context: Context,
     private val dao: PhotoDao,
@@ -222,7 +238,7 @@ class PrivateAlbumManager(
         android.util.Log.i("CangTu", "hide 开始：${ids.size} 张，方式=$moveMode，vivo=$isVivo")
 
         val photoMap = dao.getAll().associateBy { it.mediaId }
-        // 目标目录里已占用的文件名（含之前隐藏的、以及隐藏目录里实际残留的文件）→ 用于生成不冲突的新名字
+        // 隐私相册里已占用的文件名（数据库记录 + 目录里实际残留的文件）：哈希命名后按文件名全局去重
         val takenNames = HashMap<String, MutableSet<String>>()
         dao.getHidden().forEach { h ->
             val rel = h.hiddenPath.removePrefix(ROOT_PREFIX)
@@ -231,32 +247,25 @@ class PrivateAlbumManager(
             if (dir.isNotEmpty() && name.isNotEmpty()) takenNames.getOrPut(dir) { HashSet() }.add(name)
         }
         collectExistingHiddenNames(takenNames)
+        val existingNames: MutableSet<String> = Collections.synchronizedSet(HashSet())
+        takenNames.values.forEach { existingNames.addAll(it) }
 
         val now = System.currentTimeMillis()
         var failed = 0
         var nomediaFailed = 0
         val rows = Collections.synchronizedList(ArrayList<HiddenPhotoEntity>())
+        val mergedCount = AtomicInteger(0)
 
         withContext(Dispatchers.IO) {
-            data class HidePlan(
-                val id: Long,
-                val uri: Uri,
-                val originalRelPath: String,
-                val originalName: String,
-                val size: Long,
-                val dateModified: Long,
-                val category: PhotoCategory,
-                val targetRelNoSlash: String,
-                val uniqueName: String,
-            )
             val plans = ArrayList<HidePlan>(ids.size)
-            // 第一步：查原信息 + 预分配唯一目标文件名（顺序、轻量）
+            // 第一步：查原信息（顺序、轻量）
             for (id in ids) {
                 val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
                 var relPath = ""
                 var name = ""
                 var size = 0L
                 var dateModified = 0L
+                var mime = ""
                 try {
                     context.contentResolver.query(
                         uri,
@@ -265,6 +274,7 @@ class PrivateAlbumManager(
                             MediaStore.MediaColumns.DISPLAY_NAME,
                             MediaStore.MediaColumns.SIZE,
                             MediaStore.MediaColumns.DATE_MODIFIED,
+                            MediaStore.MediaColumns.MIME_TYPE,
                         ),
                         null, null, null,
                     )?.use { c ->
@@ -273,6 +283,7 @@ class PrivateAlbumManager(
                             name = c.getString(1) ?: ""
                             size = c.getLong(2)
                             dateModified = c.getLong(3) * 1000L
+                            mime = c.getString(4) ?: ""
                         }
                     }
                 } catch (e: Exception) {
@@ -285,10 +296,7 @@ class PrivateAlbumManager(
                 }
                 val category = photoMap[id]?.effectiveCategory ?: PhotoCategory.OTHER
                 val targetRelNoSlash = "$HIDDEN_ROOT_REL/${category.label}"
-                val taken = takenNames.getOrPut(targetRelNoSlash) { HashSet() }
-                val uniqueName = uniqueName(taken, name)
-                taken.add(uniqueName)
-                plans += HidePlan(id, uri, relPath, name, size, dateModified, category, targetRelNoSlash, uniqueName)
+                plans += HidePlan(id, uri, relPath, name, size, dateModified, category, targetRelNoSlash, mime)
             }
 
             val total = plans.size
@@ -298,14 +306,40 @@ class PrivateAlbumManager(
             val parallel = 6
             val semaphore = Semaphore(parallel)
 
-            // 第二步之一：并发生成预览图（隐藏后无法按原路径读取，必须先存好预览）
+            fun srcPathOf(plan: HidePlan): String = "$ROOT_PREFIX${plan.originalRelPath}${plan.originalName}"
+
+            // 第二步之一：并发生成预览图 + 计算内容哈希与扩展名（隐藏文件按 <sha256>.<扩展名> 命名）
             if (total > 0) {
                 coroutineScope {
                     for (plan in plans) {
                         launch {
-                            semaphore.withPermit { runCatching { generatePreviewFromUri(plan.id) } }
+                            semaphore.withPermit {
+                                // 隐藏后无法按原路径读取，必须先存好预览
+                                runCatching { generatePreviewFromUri(plan.id) }
+                                val h = runCatching {
+                                    HashName.hashMedia(context, plan.uri, srcPathOf(plan), plan.originalName, plan.mime)
+                                }.getOrNull()
+                                if (h != null) {
+                                    plan.sha256 = h.sha256
+                                    plan.hashName = HashName.fileName(h.sha256, h.ext)
+                                }
+                            }
                         }
                     }
+                }
+            }
+
+            // 按哈希文件名分组：同一内容只保留一份隐藏文件（已存在的或本批第一张成功的），其余源文件直接移除（合并）
+            val groups = LinkedHashMap<String, MutableList<HidePlan>>()
+            for (plan in plans) {
+                val hashName = plan.hashName
+                if (plan.sha256 == null || hashName == null) {
+                    failedCount.incrementAndGet()
+                    finished.incrementAndGet()
+                    onProgress(finished.get(), total)
+                    android.util.Log.w("CangTu", "hide 计算哈希失败 id=${plan.id} name=${plan.originalName}")
+                } else {
+                    groups.getOrPut(hashName) { ArrayList() }.add(plan)
                 }
             }
 
@@ -313,6 +347,8 @@ class PrivateAlbumManager(
             val pendingIds = ArrayList<Long>()
             val flushMutex = Mutex()
             val movedSrcPaths = Collections.synchronizedList(ArrayList<String>())
+            // 被合并掉的重复源文件 id，收尾时一并确认媒体库记录已清除
+            val mergedIds = Collections.synchronizedList(ArrayList<Long>())
 
             suspend fun flushPending(force: Boolean) {
                 flushMutex.withLock {
@@ -337,7 +373,8 @@ class PrivateAlbumManager(
                 val row = HiddenPhotoEntity(
                     hiddenPath = "$ROOT_PREFIX$actualRel/$actualName",
                     originalPath = "$ROOT_PREFIX${plan.originalRelPath}${plan.originalName}",
-                    displayName = actualName,
+                    // 隐藏文件本身叫 <sha256>.<扩展名>，展示与恢复仍沿用原文件名
+                    displayName = plan.originalName,
                     category = plan.category.key,
                     mediaId = plan.id,
                     size = plan.size,
@@ -354,7 +391,31 @@ class PrivateAlbumManager(
                 if (needFlush) flushPending(false)
             }
 
-            // 第二步之二：按方式搬运文件并分批登记
+            // 重复内容的源文件：直接移除（隐藏相册里已经有一份相同内容的文件）
+            suspend fun deleteDuplicateRoot(plan: HidePlan): Boolean {
+                val srcPath = srcPathOf(plan)
+                val res = try {
+                    RootHelper.run("rm -f ${shQuote(srcPath)} && echo __DELETED__")
+                } catch (e: Exception) {
+                    android.util.Log.w("CangTu", "hide root 删除重复源文件失败 id=${plan.id}: $e", e)
+                    null
+                }
+                if (res != null && res.second.contains("__DELETED__")) {
+                    movedSrcPaths += srcPath
+                    mergedIds += plan.id
+                    return true
+                }
+                return false
+            }
+
+            fun deleteDuplicateMediaStore(plan: HidePlan): Boolean = try {
+                context.contentResolver.delete(plan.uri, null, null) > 0
+            } catch (e: Exception) {
+                android.util.Log.w("CangTu", "hide 删除重复源文件失败 id=${plan.id}: $e", e)
+                false
+            }
+
+            // 第二步之二：按方式搬运文件并分批登记（同哈希分组内先尝试移入一份，其余作为重复合并）
             when (moveMode) {
                 HideMoveMode.ROOT -> {
                     val dotRoot = "$ROOT_PREFIX$HIDDEN_ROOT_REL"
@@ -365,32 +426,46 @@ class PrivateAlbumManager(
                         )
                     }
                     coroutineScope {
-                        for (plan in plans) {
+                        for ((hashName, group) in groups) {
                             launch {
                                 semaphore.withPermit {
-                                    try {
-                                        val srcPath = "$ROOT_PREFIX${plan.originalRelPath}${plan.originalName}"
-                                        val dstDir = "$ROOT_PREFIX${plan.targetRelNoSlash}"
-                                        val dstPath = "$dstDir/${plan.uniqueName}"
-                                        val res = try {
-                                            RootHelper.run(
-                                                "mkdir -p ${shQuote(dstDir)}",
-                                                "if [ -e ${shQuote(dstPath)} ]; then echo __EXISTS__; elif mv ${shQuote(srcPath)} ${shQuote(dstPath)}; then echo __MOVED__; fi",
-                                            )
-                                        } catch (e: Exception) {
-                                            android.util.Log.w("CangTu", "hide root mv 失败 id=${plan.id}: $e", e)
-                                            null
+                                    var ownerDone = existingNames.contains(hashName)
+                                    var existing = ownerDone
+                                    for (plan in group) {
+                                        try {
+                                            if (ownerDone || existing) {
+                                                if (deleteDuplicateRoot(plan)) mergedCount.incrementAndGet() else failedCount.incrementAndGet()
+                                            } else {
+                                                val srcPath = srcPathOf(plan)
+                                                val dstDir = "$ROOT_PREFIX${plan.targetRelNoSlash}"
+                                                val dstPath = "$dstDir/$hashName"
+                                                val res = try {
+                                                    RootHelper.run(
+                                                        "mkdir -p ${shQuote(dstDir)}",
+                                                        "if [ -e ${shQuote(dstPath)} ]; then echo __EXISTS__; elif mv ${shQuote(srcPath)} ${shQuote(dstPath)}; then echo __MOVED__; fi",
+                                                    )
+                                                } catch (e: Exception) {
+                                                    android.util.Log.w("CangTu", "hide root mv 失败 id=${plan.id}: $e", e)
+                                                    null
+                                                }
+                                                if (res != null && res.second.contains("__MOVED__")) {
+                                                    movedSrcPaths += srcPath
+                                                    recordMoved(plan, plan.targetRelNoSlash, hashName)
+                                                    ownerDone = true
+                                                    existingNames.add(hashName)
+                                                } else if (res != null && res.second.contains("__EXISTS__")) {
+                                                    // 目标已有同哈希文件（内容相同）：当前源文件按重复合并
+                                                    existing = true
+                                                    existingNames.add(hashName)
+                                                    if (deleteDuplicateRoot(plan)) mergedCount.incrementAndGet() else failedCount.incrementAndGet()
+                                                } else {
+                                                    android.util.Log.w("CangTu", "hide root mv 未成功 id=${plan.id} src=$srcPath dst=$dstPath out=${res?.second}")
+                                                    failedCount.incrementAndGet()
+                                                }
+                                            }
+                                        } finally {
+                                            onProgress(finished.incrementAndGet(), total)
                                         }
-                                        if (res != null && res.second.contains("__MOVED__")) {
-                                            movedSrcPaths += srcPath
-                                            recordMoved(plan, plan.targetRelNoSlash, plan.uniqueName)
-                                        } else {
-                                            android.util.Log.w("CangTu", "hide root mv 未成功 id=${plan.id} src=$srcPath dst=$dstPath out=${res?.second}")
-                                            failedCount.incrementAndGet()
-                                            synchronized(takenNames) { takenNames[plan.targetRelNoSlash]?.remove(plan.uniqueName) }
-                                        }
-                                    } finally {
-                                        onProgress(finished.incrementAndGet(), total)
                                     }
                                 }
                             }
@@ -402,90 +477,128 @@ class PrivateAlbumManager(
                 HideMoveMode.SHIZUKU -> {
                     // 只绑定一次 UserService，顺序搬运（单次调用只是 Binder rename，很快）
                     val movedList = ArrayList<Triple<HidePlan, String, String>>()
+                    val processedCount = AtomicInteger(0)
                     val bound = ShizukuHelper.runWithMover(timeoutMs = 20_000) { mover ->
-                        for (plan in plans) {
-                            val srcPath = "$ROOT_PREFIX${plan.originalRelPath}${plan.originalName}"
-                            val dstPath = "$ROOT_PREFIX${plan.targetRelNoSlash}/${plan.uniqueName}"
-                            val movedTo = try {
-                                mover.moveBack(srcPath, dstPath)
-                            } catch (_: Exception) {
-                                null
+                        for ((hashName, group) in groups) {
+                            var ownerDone = existingNames.contains(hashName)
+                            var existing = ownerDone
+                            for (plan in group) {
+                                val srcPath = srcPathOf(plan)
+                                try {
+                                    if (ownerDone || existing) {
+                                        if (mover.delete(srcPath)) {
+                                            movedSrcPaths += srcPath
+                                            mergedIds += plan.id
+                                            mergedCount.incrementAndGet()
+                                        } else {
+                                            failedCount.incrementAndGet()
+                                        }
+                                    } else {
+                                        val dstPath = "$ROOT_PREFIX${plan.targetRelNoSlash}/$hashName"
+                                        val movedTo = try {
+                                            mover.moveBack(srcPath, dstPath)
+                                        } catch (_: Exception) {
+                                            null
+                                        }
+                                        if (!movedTo.isNullOrEmpty()) {
+                                            val rel = movedTo.removePrefix(ROOT_PREFIX).substringBeforeLast('/')
+                                            val name = movedTo.substringAfterLast('/')
+                                            movedSrcPaths += srcPath
+                                            movedList += Triple(plan, rel, name)
+                                            ownerDone = true
+                                            existingNames.add(hashName)
+                                        } else {
+                                            failedCount.incrementAndGet()
+                                        }
+                                    }
+                                } finally {
+                                    processedCount.incrementAndGet()
+                                    onProgress(finished.incrementAndGet(), total)
+                                }
                             }
-                            if (!movedTo.isNullOrEmpty()) {
-                                val rel = movedTo.removePrefix(ROOT_PREFIX).substringBeforeLast('/')
-                                val name = movedTo.substringAfterLast('/')
-                                movedList += Triple(plan, rel, name)
-                            } else {
-                                failedCount.incrementAndGet()
-                                synchronized(takenNames) { takenNames[plan.targetRelNoSlash]?.remove(plan.uniqueName) }
-                            }
-                            onProgress(finished.incrementAndGet(), total)
                         }
                         true
                     }
                     if (bound == true) {
                         for ((plan, rel, name) in movedList) {
-                            movedSrcPaths += "$ROOT_PREFIX${plan.originalRelPath}${plan.originalName}"
                             recordMoved(plan, rel, name)
                         }
                     } else {
-                        failedCount.addAndGet(plans.size - movedList.size)
-                        finished.set(total)
-                        onProgress(total, total)
+                        val remaining = groups.values.sumOf { it.size } - processedCount.get()
+                        if (remaining > 0) {
+                            failedCount.addAndGet(remaining)
+                            finished.addAndGet(remaining)
+                            onProgress(finished.get().coerceAtMost(total), total)
+                        }
                     }
                     flushPending(true)
                 }
 
                 HideMoveMode.MEDIASTORE -> {
-                    // 仅非 vivo 且没有 root/Shizuku 时使用：走 MediaStore update(RELATIVE_PATH)
+                    // 仅非 vivo 且没有 root/Shizuku 时使用：走 MediaStore update(RELATIVE_PATH + DISPLAY_NAME)
                     coroutineScope {
-                        for (plan in plans) {
+                        for ((hashName, group) in groups) {
                             launch {
                                 semaphore.withPermit {
-                                    try {
-                                        var updateOk = false
+                                    var ownerDone = existingNames.contains(hashName)
+                                    var existing = ownerDone
+                                    for (plan in group) {
                                         try {
-                                            val cv = ContentValues().apply {
-                                                put(MediaStore.MediaColumns.RELATIVE_PATH, "${plan.targetRelNoSlash}/")
-                                            }
-                                            updateOk = context.contentResolver.update(plan.uri, cv, null, null) > 0
-                                        } catch (e: Exception) {
-                                            android.util.Log.w("CangTu", "hide update 失败 id=${plan.id} -> ${plan.targetRelNoSlash}/", e)
-                                            val rowStillExists = try {
-                                                context.contentResolver.query(
-                                                    plan.uri, arrayOf(MediaStore.MediaColumns._ID), null, null, null,
-                                                )?.use { it.moveToFirst() } ?: false
-                                            } catch (_: Exception) {
-                                                true
-                                            }
-                                            if (!rowStillExists) updateOk = true
-                                        }
-                                        if (updateOk) {
-                                            var actualRel = plan.targetRelNoSlash
-                                            var actualName = plan.uniqueName
-                                            try {
-                                                context.contentResolver.query(
-                                                    plan.uri,
-                                                    arrayOf(MediaStore.MediaColumns.RELATIVE_PATH, MediaStore.MediaColumns.DISPLAY_NAME),
-                                                    null, null, null,
-                                                )?.use { c ->
-                                                    if (c.moveToFirst()) {
-                                                        val rp = c.getString(0)?.trimEnd('/') ?: ""
-                                                        val dn = c.getString(1) ?: ""
-                                                        if (rp.isNotEmpty()) actualRel = rp
-                                                        if (dn.isNotEmpty()) actualName = dn
-                                                    }
+                                            if (ownerDone || existing) {
+                                                if (deleteDuplicateMediaStore(plan)) {
+                                                    mergedIds += plan.id
+                                                    mergedCount.incrementAndGet()
+                                                } else {
+                                                    failedCount.incrementAndGet()
                                                 }
-                                            } catch (e: Exception) {
-                                                android.util.Log.w("CangTu", "hide 回读实际路径失败 id=${plan.id}: $e")
+                                            } else {
+                                                var updateOk = false
+                                                try {
+                                                    val cv = ContentValues().apply {
+                                                        put(MediaStore.MediaColumns.RELATIVE_PATH, "${plan.targetRelNoSlash}/")
+                                                        put(MediaStore.MediaColumns.DISPLAY_NAME, hashName)
+                                                    }
+                                                    updateOk = context.contentResolver.update(plan.uri, cv, null, null) > 0
+                                                } catch (e: Exception) {
+                                                    android.util.Log.w("CangTu", "hide update 失败 id=${plan.id} -> ${plan.targetRelNoSlash}/$hashName", e)
+                                                    val rowStillExists = try {
+                                                        context.contentResolver.query(
+                                                            plan.uri, arrayOf(MediaStore.MediaColumns._ID), null, null, null,
+                                                        )?.use { it.moveToFirst() } ?: false
+                                                    } catch (_: Exception) {
+                                                        true
+                                                    }
+                                                    if (!rowStillExists) updateOk = true
+                                                }
+                                                if (updateOk) {
+                                                    var actualRel = plan.targetRelNoSlash
+                                                    var actualName = hashName
+                                                    try {
+                                                        context.contentResolver.query(
+                                                            plan.uri,
+                                                            arrayOf(MediaStore.MediaColumns.RELATIVE_PATH, MediaStore.MediaColumns.DISPLAY_NAME),
+                                                            null, null, null,
+                                                        )?.use { c ->
+                                                            if (c.moveToFirst()) {
+                                                                val rp = c.getString(0)?.trimEnd('/') ?: ""
+                                                                val dn = c.getString(1) ?: ""
+                                                                if (rp.isNotEmpty()) actualRel = rp
+                                                                if (dn.isNotEmpty()) actualName = dn
+                                                            }
+                                                        }
+                                                    } catch (e: Exception) {
+                                                        android.util.Log.w("CangTu", "hide 回读实际路径失败 id=${plan.id}: $e")
+                                                    }
+                                                    recordMoved(plan, actualRel, actualName)
+                                                    ownerDone = true
+                                                    existingNames.add(hashName)
+                                                } else {
+                                                    failedCount.incrementAndGet()
+                                                }
                                             }
-                                            recordMoved(plan, actualRel, actualName)
-                                        } else {
-                                            failedCount.incrementAndGet()
-                                            synchronized(takenNames) { takenNames[plan.targetRelNoSlash]?.remove(plan.uniqueName) }
+                                        } finally {
+                                            onProgress(finished.incrementAndGet(), total)
                                         }
-                                    } finally {
-                                        onProgress(finished.incrementAndGet(), total)
                                     }
                                 }
                             }
@@ -495,9 +608,9 @@ class PrivateAlbumManager(
                 }
             }
 
-            if (rows.isNotEmpty()) {
+            if (rows.isNotEmpty() || mergedIds.isNotEmpty()) {
                 val rowList = rows.toList()
-                val idList = rowList.map { it.mediaId }
+                val idList = rowList.map { it.mediaId } + mergedIds.toList()
                 if (moveMode == HideMoveMode.MEDIASTORE) {
                     var finalRows = rowList
                     if (findStillIndexed(idList).isNotEmpty()) Thread.sleep(300)
@@ -505,7 +618,7 @@ class PrivateAlbumManager(
                     if (survivors.isNotEmpty()) {
                         finalRows = rowList.map { r ->
                             survivors[r.mediaId]?.let { (rel, name) ->
-                                r.copy(hiddenPath = "$ROOT_PREFIX$rel$name", displayName = name)
+                                r.copy(hiddenPath = "$ROOT_PREFIX$rel$name")
                             } ?: r
                         }
                         val actualRootDirs = survivors.values
@@ -540,12 +653,17 @@ class PrivateAlbumManager(
             }
             failed = failedCount.get()
         }
-        val moved = rows.size
-        if (moved > 0 && nomediaFailed == 0) markDirsReady()
+        val fileRows = rows.size
+        val merged = mergedCount.get()
+        val moved = fileRows + merged
+        if (fileRows > 0 && nomediaFailed == 0) markDirsReady()
+        val mergedNote = if (merged > 0) "（其中 $merged 张与已有照片相同，已合并）" else ""
         val message = when {
             moved == 0 -> "隐藏失败：$failed 张照片无法移动"
             nomediaFailed > 0 -> "已隐藏 $moved 张，但当前系统需要再授权一次 Pictures 目录才能真正隐藏"
-            failed > 0 -> "已隐藏 $moved 张，$failed 张失败"
+            failed > 0 -> "已隐藏 $moved 张$mergedNote，$failed 张失败"
+            fileRows == 0 -> "已合并 $merged 张与隐私相册中相同的照片"
+            merged > 0 -> "已隐藏 $moved 张$mergedNote"
             else -> "已隐藏 $moved 张到隐私相册"
         }
         return OpResult(moved, failed, message, needsSafForNomedia = nomediaFailed > 0)
@@ -890,6 +1008,7 @@ class PrivateAlbumManager(
             size = size,
             dateModified = now,
             hiddenAt = now,
+            source = HiddenPhotoEntity.SOURCE_CLOUD,
         )
     }
 
@@ -1090,6 +1209,54 @@ class PrivateAlbumManager(
         paths.chunked(500).forEach { dao.deleteHidden(it) }
     }
 
+    /**
+     * 隐藏文件已经不在，但相册里已经有它（原位置或 Pictures 回退位置，且大小一致）：
+     * 通常是之前恢复完成后 App 被中断、残留了隐藏记录。返回相册里现有文件的路径；没找到返回 null。
+     */
+    private fun findAlreadyRestoredPath(item: HiddenPhotoEntity): String? {
+        val candidates = LinkedHashSet<String>()
+        candidates += item.originalPath
+        candidates += "$ROOT_PREFIX" + "Pictures/${item.displayName}"
+        for (p in candidates) {
+            val size = fileSizeIfExists(p) ?: continue
+            if (size > 0 && (item.size <= 0 || size == item.size)) return p
+        }
+        return null
+    }
+
+    private fun fileSizeIfExists(path: String): Long? {
+        try {
+            val f = File(path)
+            if (f.exists() && f.isFile) {
+                val len = f.length()
+                if (len > 0) return len
+            }
+        } catch (_: Exception) {
+        }
+        if (RootHelper.peek() == true && rootExists(path)) {
+            val r = runCatching { RootHelper.run("stat -c %s ${shQuote(path)} 2>/dev/null") }.getOrNull()
+            val len = r?.second?.trim()?.toLongOrNull()
+            if (len != null && len > 0) return len
+        }
+        val tree = savedTreeUri()
+        if (tree != null && path.startsWith(ROOT_PREFIX)) {
+            try {
+                val rel = path.removePrefix(ROOT_PREFIX)
+                val doc = DocumentsContract.buildDocumentUriUsingTree(tree, "primary:$rel")
+                context.contentResolver.query(
+                    doc, arrayOf(DocumentsContract.Document.COLUMN_SIZE), null, null, null,
+                )?.use { c ->
+                    if (c.moveToFirst()) {
+                        val len = c.getLong(0)
+                        if (len > 0) return len
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+        return null
+    }
+
     /** Shizuku：UserService 特权进程里用纯 File API 把隐藏文件挪回原路径，成功后通知媒体库扫描 */
     private suspend fun restoreWithShizuku(
         items: List<HiddenPhotoEntity>,
@@ -1100,6 +1267,7 @@ class PrivateAlbumManager(
         val succeeded = ArrayList<HiddenPhotoEntity>()
         val restoredPaths = ArrayList<String>()
         var relocated = 0
+        var recovered = 0
         var done = 0
         onProgress(0, items.size)
         val bound = ShizukuHelper.runWithMover { mover ->
@@ -1122,6 +1290,16 @@ class PrivateAlbumManager(
                     succeeded += item
                     previewFile(item.mediaId).delete()
                     if (dst != item.originalPath) relocated++
+                } else {
+                    // 隐藏文件已经不在，但相册里已有同大小文件：说明之前已恢复过，清理残留记录
+                    val restoredCopy = findAlreadyRestoredPath(item)
+                    if (restoredCopy != null) {
+                        restoredPaths += restoredCopy
+                        removedKeys += item.hiddenPath
+                        succeeded += item
+                        previewFile(item.mediaId).delete()
+                        recovered++
+                    }
                 }
                 done++
                 onProgress(done, items.size)
@@ -1138,6 +1316,7 @@ class PrivateAlbumManager(
         val message = when {
             moved == 0 -> "恢复失败：隐藏文件不存在（$failed 张）"
             failed > 0 -> "已恢复 $moved 张，$failed 张失败"
+            recovered == moved -> "已恢复 $moved 张"
             relocated > 0 -> "已恢复 $moved 张（其中 $relocated 张原位置已有同名文件，已加序号）"
             else -> "已恢复 $moved 张到原位置"
         }
@@ -1152,6 +1331,7 @@ class PrivateAlbumManager(
         var moved = 0
         var failed = 0
         var relocated = 0
+        var recovered = 0
         var done = 0
         val removedKeys = ArrayList<String>()
         val succeeded = ArrayList<HiddenPhotoEntity>()
@@ -1161,7 +1341,18 @@ class PrivateAlbumManager(
             val src = listOfNotNull(item.hiddenPath, alternateHiddenPath(item.hiddenPath))
                 .firstOrNull { rootExists(it) }
             if (src == null) {
-                failed++
+                // 隐藏文件已经不在，但相册里已有同大小文件：说明之前已恢复过，清理残留记录
+                val restoredCopy = findAlreadyRestoredPath(item)
+                if (restoredCopy != null) {
+                    restoredPaths += restoredCopy
+                    removedKeys += item.hiddenPath
+                    succeeded += item
+                    previewFile(item.mediaId).delete()
+                    moved++
+                    recovered++
+                } else {
+                    failed++
+                }
                 done++
                 onProgress(done, items.size)
                 continue
@@ -1207,6 +1398,7 @@ class PrivateAlbumManager(
         val message = when {
             moved == 0 -> "恢复失败：隐藏文件不存在（$failed 张）"
             failed > 0 -> "已恢复 $moved 张，$failed 张失败"
+            recovered == moved -> "已恢复 $moved 张"
             relocated > 0 -> "已恢复 $moved 张（其中 $relocated 张原位置已有同名文件，已加序号）"
             else -> "已恢复 $moved 张到原位置"
         }
@@ -1241,16 +1433,29 @@ class PrivateAlbumManager(
         var moved = 0
         var failed = 0
         var relocated = 0
+        var recovered = 0
         var done = 0
         val removedKeys = ArrayList<String>()
         val succeeded = ArrayList<HiddenPhotoEntity>()
+        val recoveredPaths = ArrayList<String>()
 
         withContext(Dispatchers.IO) {
             onProgress(0, items.size)
             for (item in items) {
                 val docUri = hiddenDocUri(item)
                 if (docUri == null) {
-                    failed++
+                    // 隐藏文件已经不在，但相册里已有同大小文件：说明之前已恢复过，清理残留记录
+                    val restoredCopy = findAlreadyRestoredPath(item)
+                    if (restoredCopy != null) {
+                        previewFile(item.mediaId).delete()
+                        removedKeys += item.hiddenPath
+                        succeeded += item
+                        recoveredPaths += restoredCopy
+                        moved++
+                        recovered++
+                    } else {
+                        failed++
+                    }
                     done++
                     onProgress(done, items.size)
                     continue
@@ -1305,10 +1510,12 @@ class PrivateAlbumManager(
                 onProgress(done, items.size)
             }
             if (removedKeys.isNotEmpty()) deleteHiddenChunked(removedKeys)
+            if (recoveredPaths.isNotEmpty()) scanFilesAndWait(recoveredPaths)
         }
         val message = when {
             moved == 0 -> "恢复失败：隐藏文件不存在或没有 Pictures 目录授权（$failed 张）"
             failed > 0 -> "已恢复 $moved 张，$failed 张失败"
+            recovered == moved -> "已恢复 $moved 张"
             relocated > 0 -> "已恢复 $moved 张；其中 $relocated 张原目录不是标准相册目录，已放到 Pictures/"
             else -> "已恢复 $moved 张到原位置"
         }
@@ -1320,18 +1527,6 @@ class PrivateAlbumManager(
     private fun splitNameExt(name: String): Pair<String, String> {
         val i = name.lastIndexOf('.')
         return if (i > 0) name.substring(0, i) to name.substring(i) else name to ""
-    }
-
-    /** 目标目录里不冲突的文件名："name.ext"、"name (1).ext"… */
-    private fun uniqueName(taken: Set<String>, name: String): String {
-        if (name !in taken) return name
-        val (base, ext) = splitNameExt(name)
-        var i = 1
-        while (true) {
-            val candidate = "$base ($i)$ext"
-            if (candidate !in taken) return candidate
-            i++
-        }
     }
 
     /** 查询 MediaStore 里该目录下是否已有同名文件，避免插回时冲突 */

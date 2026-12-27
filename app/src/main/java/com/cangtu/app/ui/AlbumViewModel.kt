@@ -357,6 +357,12 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
                 _cloudInventory.value = CloudInventory(loading = false, loaded = true, error = null, files = files)
                 saveInventoryCache(files)
                 Log.i(TAG, "139 云端列表：${files.size} 个文件，耗时 ${System.currentTimeMillis() - started}ms")
+                try {
+                    // 云端已不存在的「从云端下载」照片：本地静默移入回收站
+                    trashCloudOriginalsMissing(files)
+                } catch (e: Exception) {
+                    Log.w(TAG, "处理云端已删除的下载照片失败", e)
+                }
             }.onFailure { e ->
                 if (e is Cloud139Client.AuthExpiredException) _cloudExpired.value = true
                 Log.w(TAG, "读取 139 云端列表失败", e)
@@ -365,6 +371,53 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
                     error = e.message ?: "网络错误",
                 )
             }
+        }
+    }
+
+    /**
+     * 云端列表中已经没有的「来源：云端下载」照片，本地静默移入隐私相册回收站。
+     * 只处理下载来源的照片，本机隐藏的原片永远不会因为云端变化被自动删除。
+     */
+    private suspend fun trashCloudOriginalsMissing(files: List<CloudBackupManager.CloudFile>) {
+        val items = dao.getHidden()
+        if (items.none { it.source == HiddenPhotoEntity.SOURCE_CLOUD }) return
+        val records = dao.getCloudBackups().associateBy { it.mediaId }
+        val gone = CloudBackupManager.cloudOriginalsMissingFromCloud(items, records, files)
+        if (gone.isEmpty()) return
+        val now = System.currentTimeMillis()
+        gone.map { it.hiddenPath }.chunked(500).forEach { dao.markHiddenTrashed(it, now) }
+        gone.map { it.mediaId }.chunked(500).forEach { dao.deleteCloudBackups(it) }
+        Log.i(TAG, "云端已删除 ${gone.size} 张来源云端的照片，已静默移入回收站")
+    }
+
+    /**
+     * 云备份弹窗「删除不在云端的照片」：把本机来源、成功上传过、但云端已找不到的照片移入回收站。
+     * 从没上传过的照片不会处理。
+     */
+    fun trashUploadedLocalsMissingFromCloud(onResult: (trashed: Int) -> Unit) {
+        viewModelScope.launch {
+            val inventory = _cloudInventory.value
+            if (!inventory.loaded) {
+                onResult(0)
+                return@launch
+            }
+            val trashed = withContext(Dispatchers.IO) {
+                try {
+                    val items = dao.getHidden()
+                    val records = dao.getCloudBackups().associateBy { it.mediaId }
+                    val gone = CloudBackupManager.uploadedLocalsMissingFromCloud(items, records, inventory.files)
+                    if (gone.isEmpty()) return@withContext 0
+                    val now = System.currentTimeMillis()
+                    gone.map { it.hiddenPath }.chunked(500).forEach { dao.markHiddenTrashed(it, now) }
+                    gone.map { it.mediaId }.chunked(500).forEach { dao.deleteCloudBackups(it) }
+                    gone.size
+                } catch (e: Exception) {
+                    Log.w(TAG, "删除不在云端的照片失败", e)
+                    0
+                }
+            }
+            Log.i(TAG, "已将 $trashed 张已从云端删除的本机照片移入回收站")
+            onResult(trashed)
         }
     }
 
@@ -515,6 +568,15 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
     val hiddenPhotos: StateFlow<List<HiddenPhotoEntity>> = dao.observeHidden()
         .retryWhen { cause, _ ->
             Log.w(TAG, "读取隐藏照片列表失败，稍后重试", cause)
+            delay(400)
+            true
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    /** 隐私相册回收站：从云端下载的照片在云端被删除后静默移到这里（保留 30 天） */
+    val hiddenTrash: StateFlow<List<HiddenPhotoEntity>> = dao.observeHiddenTrash()
+        .retryWhen { cause, _ ->
+            Log.w(TAG, "读取隐私相册回收站失败，稍后重试", cause)
             delay(400)
             true
         }
@@ -673,9 +735,8 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
                     val cr = deleteCloudCopiesWithProgress(r.succeededItems)
                     msg = "${r.message}；${cr.message}"
                     if (cr.deletedFileIds.isNotEmpty()) removeInventoryFiles(cr.deletedFileIds.toSet())
-                    if (cr.deleted > 0) {
-                        r.succeededItems.map { it.mediaId }.chunked(500).forEach { dao.deleteCloudBackups(it) }
-                    }
+                    // 照片已离开隐私相册，无论云端是否保留，本机的云端备份记录都失效了
+                    r.succeededItems.map { it.mediaId }.chunked(500).forEach { dao.deleteCloudBackups(it) }
                 }
             } finally {
                 _opProgress.value = OpProgress()
@@ -738,13 +799,79 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
     private val _trashed = MutableStateFlow<List<TrashedPhoto>>(emptyList())
     val trashed: StateFlow<List<TrashedPhoto>> = _trashed.asStateFlow()
 
-    /** 重新读取回收站列表 */
+    /** 重新读取回收站列表（同时清理隐私相册回收站里超过 30 天的照片） */
     fun refreshTrash() {
         viewModelScope.launch {
             val list = withContext(Dispatchers.IO) {
+                runCatching { cleanupExpiredHiddenTrash() }
                 runCatching { TrashScanner.queryTrashed(app) }.getOrDefault(emptyList())
             }
             _trashed.value = list
+        }
+    }
+
+    private suspend fun cleanupExpiredHiddenTrash() {
+        val cutoff = System.currentTimeMillis() - 30L * 24 * 60 * 60 * 1000
+        val expired = dao.getHiddenTrash().filter { it.trashedAt in 1..cutoff }
+        if (expired.isEmpty()) return
+        if (RootHelper.peek() != true && !ShizukuHelper.canUse() && !privateAlbum.hasSafTree()) return
+        val r = try {
+            privateAlbum.deleteHidden(expired)
+        } catch (e: Exception) {
+            Log.w(TAG, "清理过期的隐私相册回收站失败", e)
+            return
+        }
+        if (r.succeededItems.isNotEmpty()) {
+            r.succeededItems.map { it.mediaId }.chunked(500).forEach { dao.deleteCloudBackups(it) }
+            Log.i(TAG, "隐私相册回收站已自动清理 ${r.succeededItems.size} 张")
+        }
+    }
+
+    /** 从隐私相册回收站恢复到隐私相册 */
+    fun restoreHiddenTrash(paths: List<String>, onResult: (restored: Int) -> Unit) {
+        if (paths.isEmpty()) {
+            onResult(0)
+            return
+        }
+        viewModelScope.launch {
+            val restored = withContext(Dispatchers.IO) {
+                try {
+                    val set = paths.toSet()
+                    val items = dao.getHiddenTrash().filter { it.hiddenPath in set }
+                    if (items.isEmpty()) return@withContext 0
+                    items.map { it.hiddenPath }.chunked(500).forEach { dao.restoreHiddenFromTrash(it) }
+                    items.size
+                } catch (e: Exception) {
+                    Log.w(TAG, "恢复隐私相册回收站失败", e)
+                    0
+                }
+            }
+            onResult(restored)
+        }
+    }
+
+    /** 彻底删除隐私相册回收站里的照片 */
+    fun purgeHiddenTrash(paths: List<String>, onResult: (deleted: Int, message: String) -> Unit) {
+        if (paths.isEmpty()) {
+            onResult(0, "")
+            return
+        }
+        viewModelScope.launch {
+            val r = try {
+                withContext(Dispatchers.IO) {
+                    val set = paths.toSet()
+                    val items = dao.getHiddenTrash().filter { it.hiddenPath in set }
+                    val res = privateAlbum.deleteHidden(items)
+                    if (res.succeededItems.isNotEmpty()) {
+                        res.succeededItems.map { it.mediaId }.chunked(500).forEach { dao.deleteCloudBackups(it) }
+                    }
+                    res
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "彻底删除隐私相册回收站失败", e)
+                PrivateAlbumManager.OpResult(0, paths.size, "彻底删除失败：${e.message ?: "未知错误"}")
+            }
+            onResult(r.moved, r.message)
         }
     }
 

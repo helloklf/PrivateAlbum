@@ -1,5 +1,6 @@
 package com.cangtu.app.data
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.PrimaryKey
 
@@ -17,6 +18,15 @@ data class HiddenPhotoEntity(
     val size: Long,
     val dateModified: Long,
     val hiddenAt: Long,
+    /** 来源：本机隐藏 or 从云端下载 */
+    @ColumnInfo(defaultValue = "0") val source: Int = SOURCE_LOCAL,
+    /** > 0 表示已移入 App 内回收站（保留文件，隐私相册里不再显示），值为移入时间 */
+    @ColumnInfo(defaultValue = "0") val trashedAt: Long = 0,
 ) {
     val photoCategory: PhotoCategory get() = PhotoCategory.fromKey(category)
+
+    companion object {
+        const val SOURCE_LOCAL = 0
+        const val SOURCE_CLOUD = 1
+    }
 }
