@@ -52,6 +52,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
 import com.cangtu.app.data.PhotoCategory
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.RowScope
@@ -478,6 +479,16 @@ fun FilterIcon(
         drawPath(path = funnel, color = tint)
     }
 }
+
+/**
+ * 屏蔽底部详情弹窗内容区的下滑关闭手势（Material3 1.3 还没有 sheetGesturesEnabled 参数）：
+ * 直接垂直拖动会被 pointerInput 消费掉，弹窗本身不会随下滑移动；返回键、点遮罩和底部按钮仍可正常关闭。
+ * 注意要加在包着 HorizontalPager 的外层 Box 上，直接加在 Pager 的 Modifier 上会干扰其翻页。
+ */
+fun Modifier.blockSheetSwipe(): Modifier = this
+    .pointerInput(Unit) {
+        detectVerticalDragGestures { change, _ -> change.consume() }
+    }
 
 /** 分类栏右侧排序按钮的菜单选项 */
 data class SortOption(

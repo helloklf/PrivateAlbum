@@ -155,40 +155,46 @@ fun PhotoDetailSheet(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = 10.dp, bottom = 8.dp),
+                    .blockSheetSwipe()
+                    .padding(top = 6.dp, bottom = 4.dp),
             ) {
                 val currentPhoto = photos.getOrNull(pagerState.currentPage)
                 val active = currentPhoto != null && deobfActive[currentPhoto.mediaId] == true
                 val busy = currentPhoto != null && deobfBusy[currentPhoto.mediaId] == true
-                IconButton(
-                    onClick = { currentPhoto?.let { toggleDeobfuscate(it) } },
-                    enabled = currentPhoto != null && !busy,
+                Row(
                     modifier = Modifier
                         .align(Alignment.CenterStart)
-                        .padding(start = 8.dp)
-                        .size(32.dp),
+                        .padding(start = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (busy) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(16.dp),
-                            strokeWidth = 2.dp,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
-                    } else {
-                        MaskIcon(
-                            modifier = Modifier.size(20.dp),
-                            tint = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                            cutoutColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                    IconButton(
+                        onClick = { currentPhoto?.let { toggleDeobfuscate(it) } },
+                        enabled = currentPhoto != null && !busy,
+                        modifier = Modifier.size(32.dp),
+                    ) {
+                        if (busy) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(16.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        } else {
+                            MaskIcon(
+                                modifier = Modifier.size(20.dp),
+                                tint = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                cutoutColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                            )
+                        }
+                    }
+                    if (currentPhoto != null && currentPhoto.width > 0 && currentPhoto.height > 0) {
+                        Text(
+                            "${currentPhoto.width} × ${currentPhoto.height}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(start = 2.dp),
                         )
                     }
                 }
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.Center)
-                        .size(width = 32.dp, height = 4.dp)
-                        .clip(RoundedCornerShape(50))
-                        .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)),
-                )
                 if (photos.size > 1) {
                     Text(
                         "${pagerState.currentPage + 1} / ${photos.size}",
@@ -227,11 +233,17 @@ fun PhotoDetailSheet(
             }
             onDispose { }
         }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .fillMaxHeight(0.90f)
+                .blockSheetSwipe(),
+        ) {
         HorizontalPager(
             state = pagerState,
             flingBehavior = pagerFling,
             // 固定为屏幕高度的 90%：弹窗顶部贴近但不顶到状态栏
-            modifier = Modifier.fillMaxWidth().fillMaxHeight(0.90f),
+            modifier = Modifier.fillMaxSize(),
             pageSpacing = 16.dp,
         ) { page ->
             val photo = photos.getOrNull(page) ?: return@HorizontalPager
@@ -254,7 +266,7 @@ fun PhotoDetailSheet(
                         modifier = Modifier
                             .weight(1.15f)
                             .fillMaxHeight()
-                            .padding(vertical = 6.dp),
+                            .padding(bottom = 6.dp),
                     )
                     Spacer(Modifier.width(16.dp))
                     Column(
@@ -288,7 +300,7 @@ fun PhotoDetailSheet(
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(1f)
-                            .padding(vertical = 8.dp),
+                            .padding(bottom = 8.dp),
                     )
                     Spacer(Modifier.height(6.dp))
                     PhotoPageInfo(
@@ -300,6 +312,7 @@ fun PhotoDetailSheet(
                     )
                 }
             }
+        }
         }
     }
 }

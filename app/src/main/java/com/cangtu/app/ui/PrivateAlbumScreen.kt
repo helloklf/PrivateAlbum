@@ -1525,7 +1525,8 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(top = 12.dp, bottom = 8.dp),
+                        .blockSheetSwipe()
+                        .padding(top = 6.dp, bottom = 4.dp),
                 ) {
                     Row(
                         modifier = Modifier
@@ -1559,13 +1560,6 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                             modifier = Modifier.padding(start = 2.dp),
                         )
                     }
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.Center)
-                            .size(width = 32.dp, height = 4.dp)
-                            .clip(RoundedCornerShape(50))
-                            .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)),
-                    )
                     if (filtered.size > 1) {
                         Text(
                             "${pagerState.currentPage + 1} / ${filtered.size}",
@@ -1579,11 +1573,17 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                 }
             },
         ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .fillMaxHeight(0.90f)
+                    .blockSheetSwipe(),
+            ) {
             HorizontalPager(
                 state = pagerState,
                 flingBehavior = pagerFling,
                 // 固定为屏幕高度的 90%，与首页详情弹窗一致（不随照片切换忽高忽低）
-                modifier = Modifier.fillMaxWidth().fillMaxHeight(0.90f),
+                modifier = Modifier.fillMaxSize(),
             ) { page ->
                 val item = filtered.getOrNull(page) ?: return@HorizontalPager
                 // 详情显示原图（通过 root/SAF 取到缓存文件）；加载完成前先用 800px 预览占位
@@ -1599,7 +1599,7 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(1f)
-                            .padding(vertical = 8.dp)
+                            .padding(bottom = 8.dp)
                             .clip(RoundedCornerShape(14.dp))
                             .background(MaterialTheme.colorScheme.surfaceVariant),
                     ) {
@@ -1764,6 +1764,7 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                 }
             }
         }
+        }
     }
 
     // ---------------- 云端照片详情 ----------------
@@ -1849,7 +1850,8 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(top = 12.dp, bottom = 8.dp),
+                        .blockSheetSwipe()
+                        .padding(top = 6.dp, bottom = 4.dp),
                 ) {
                     Row(
                         modifier = Modifier
@@ -1883,13 +1885,6 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                             modifier = Modifier.padding(start = 2.dp),
                         )
                     }
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.Center)
-                            .size(width = 32.dp, height = 4.dp)
-                            .clip(RoundedCornerShape(50))
-                            .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)),
-                    )
                     if (cloudPagerList.size > 1) {
                         Text(
                             "${pagerState.currentPage + 1} / ${cloudPagerList.size}",
@@ -1903,10 +1898,16 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                 }
             },
         ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .fillMaxHeight(0.90f)
+                    .blockSheetSwipe(),
+            ) {
             HorizontalPager(
                 state = pagerState,
                 flingBehavior = pagerFling,
-                modifier = Modifier.fillMaxWidth().fillMaxHeight(0.90f),
+                modifier = Modifier.fillMaxSize(),
             ) { page ->
                 val cf = cloudPagerList.getOrNull(page) ?: return@HorizontalPager
                 val localMatch = localMatchOf(cf)
@@ -1946,7 +1947,7 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(1f)
-                            .padding(vertical = 8.dp)
+                            .padding(bottom = 8.dp)
                             .clip(RoundedCornerShape(14.dp))
                             .background(MaterialTheme.colorScheme.surfaceVariant),
                         contentAlignment = Alignment.Center,
@@ -2169,6 +2170,7 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                         }
                     }
                 }
+            }
             }
         }
     }
