@@ -426,9 +426,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
                                     MenuAction(
                                         title = "隐私相册",
                                         subtitle = "已隐藏的照片 · 可查看/恢复",
-                                        icon = {
-                                            Icon(Icons.Filled.Lock, contentDescription = null, modifier = Modifier.size(20.dp))
-                                        },
+                                        icon = { MenuLockIcon() },
                                         onClick = {
                                             showMenu = false
                                             showPrivateAlbum = true
@@ -442,9 +440,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
                                         MenuAction(
                                             title = "回收站",
                                             subtitle = "恢复或彻底删除照片",
-                                            icon = {
-                                                Icon(Icons.Filled.Delete, contentDescription = null, modifier = Modifier.size(20.dp))
-                                            },
+                                            icon = { MenuTrashIcon() },
                                             onClick = {
                                                 showMenu = false
                                                 showRecycleBin = true
@@ -554,7 +550,13 @@ fun AlbumScreen(vm: AlbumViewModel) {
         }
     }
 
-    OpProgressDialog(opProgress)
+    val backupProgressHidden by vm.backupProgressHidden.collectAsStateWithLifecycle()
+    val dialogProgress = if (opProgress.canCancel && backupProgressHidden) OpProgress() else opProgress
+    OpProgressDialog(
+        progress = dialogProgress,
+        onCancel = { vm.cancelCloudBackup() },
+        onBackground = { vm.hideBackupProgress() },
+    )
 
     if (showHideSetupDialog) {
         HideDirSetupDialog(
@@ -721,8 +723,6 @@ private fun MenuAction(
     )
 }
 
-private enum class CheckState { NONE, PARTIAL, ALL }
-
 /**
  * 多选状态下的底部操作栏（紧凑样式）：
  * 左侧「☑ 全选」（当前分组已全选时打勾，部分选中显示横杠，点击切换）与「反选」；
@@ -739,115 +739,17 @@ private fun SelectionBar(
     onDelete: () -> Unit,
     onCancel: () -> Unit,
 ) {
-    val checkState = when {
-        count <= 0 -> CheckState.NONE
-        count >= totalInView -> CheckState.ALL
-        else -> CheckState.PARTIAL
-    }
-    Surface(tonalElevation = 3.dp, shadowElevation = 10.dp) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(horizontal = 6.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            val compact = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
-
-            // 全选：复选框样式，点击在"全选 / 清空"之间切换
-            Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(50))
-                    .clickable(onClick = onSelectAll)
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                CheckBoxGlyph(state = checkState)
-                Text("全选", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurface)
-            }
-            // 反选：半填充方块图标 + 文字
-            Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(50))
-                    .clickable(onClick = onInvert)
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                InvertGlyph(color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Text("反选", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-
-            Spacer(Modifier.weight(1f))
-
-            TextButton(
-                onClick = onHide,
-                contentPadding = compact,
-            ) {
-                Text("隐藏", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
-            }
-            TextButton(
-                onClick = onDelete,
-                contentPadding = compact,
-            ) {
-                Text("删除", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.SemiBold)
-            }
-            TextButton(
-                onClick = onCancel,
-                contentPadding = compact,
-            ) {
-                Text("取消", color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
+    SelectionBarShell(count = count, totalInView = totalInView, onSelectAll = onSelectAll, onInvert = onInvert) {
+        val compact = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+        TextButton(onClick = onHide, contentPadding = compact) {
+            Text("隐藏", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
         }
-    }
-}
-
-/** 18dp 复选框图形：未选=空心圆角方框，部分选中=实心+横杠，全选=实心+对勾 */
-@Composable
-private fun CheckBoxGlyph(state: CheckState) {
-    val primary = MaterialTheme.colorScheme.primary
-    val onPrimary = MaterialTheme.colorScheme.onPrimary
-    when (state) {
-        CheckState.NONE -> Canvas(Modifier.size(18.dp)) {
-            val stroke = 1.7.dp.toPx()
-            drawRoundRect(
-                color = primary.copy(alpha = 0.7f),
-                topLeft = Offset(stroke / 2, stroke / 2),
-                size = Size(size.width - stroke, size.height - stroke),
-                cornerRadius = CornerRadius(4.dp.toPx()),
-                style = Stroke(stroke),
-            )
+        TextButton(onClick = onDelete, contentPadding = compact) {
+            Text("删除", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.SemiBold)
         }
-        CheckState.PARTIAL, CheckState.ALL -> Box(
-            modifier = Modifier.size(18.dp).clip(RoundedCornerShape(4.dp)).background(primary),
-            contentAlignment = Alignment.Center,
-        ) {
-            if (state == CheckState.ALL) {
-                Icon(Icons.Filled.Check, contentDescription = null, tint = onPrimary, modifier = Modifier.size(13.dp))
-            } else {
-                Box(Modifier.size(width = 8.dp, height = 2.dp).clip(RoundedCornerShape(1.dp)).background(onPrimary))
-            }
+        TextButton(onClick = onCancel, contentPadding = compact) {
+            Text("取消", color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-    }
-}
-
-/** 18dp 反选图形：左边实心、右边空心的圆角方块 */
-@Composable
-private fun InvertGlyph(color: Color) {
-    Canvas(Modifier.size(18.dp)) {
-        val stroke = 1.6.dp.toPx()
-        val radius = CornerRadius(4.dp.toPx())
-        clipRect(right = size.width / 2f) {
-            drawRoundRect(color = color, cornerRadius = radius)
-        }
-        drawRoundRect(
-            color = color,
-            topLeft = Offset(stroke / 2, stroke / 2),
-            size = Size(size.width - stroke, size.height - stroke),
-            cornerRadius = radius,
-            style = Stroke(stroke),
-        )
     }
 }
 

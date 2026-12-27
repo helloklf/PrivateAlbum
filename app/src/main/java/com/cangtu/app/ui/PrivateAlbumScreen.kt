@@ -19,7 +19,9 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -27,6 +29,8 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
@@ -35,15 +39,21 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -52,19 +62,31 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.PagerDefaults
+import androidx.compose.foundation.pager.PagerSnapDistance
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.core.content.FileProvider
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -72,8 +94,11 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.cangtu.app.data.Cloud139Store
+import com.cangtu.app.data.CloudBackupManager
 import com.cangtu.app.data.HiddenPhotoEntity
 import com.cangtu.app.data.PhotoCategory
+import kotlinx.coroutines.launch
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -83,6 +108,8 @@ private val HiddenPathsSaver = listSaver<Set<String>, String>(
     save = { it.toList() },
     restore = { it.toSet() },
 )
+
+private enum class HiddenConfirmAction { RESTORE, DELETE }
 
 /**
  * 隐私相册：展示已隐藏到 .PrivateAlbum/<分类>/ 的照片（分类信息在隐藏时记录，保持不变），
@@ -94,12 +121,39 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
     val context = LocalContext.current
     val items by vm.hiddenPhotos.collectAsStateWithLifecycle()
     val opProgress by vm.opProgress.collectAsStateWithLifecycle()
+    val cloudAuth by vm.cloudAuth.collectAsStateWithLifecycle()
+    val cloudExpired by vm.cloudExpired.collectAsStateWithLifecycle()
+    val cloudInventory by vm.cloudInventory.collectAsStateWithLifecycle()
+    val backupProgressHidden by vm.backupProgressHidden.collectAsStateWithLifecycle()
+    val cloudBackups by vm.cloudBackups.collectAsStateWithLifecycle()
+    val cloudMessage by vm.cloudMessage.collectAsStateWithLifecycle()
+
+    var showCloudSheet by remember { mutableStateOf(false) }
+    var showCloudLogin by remember { mutableStateOf(false) }
+
+    // 备份进度弹窗显示期间保持屏幕常亮（点「后台进行」后交给唤醒锁，不再强制亮屏）
+    val keepScreenOn = opProgress.active && opProgress.canCancel && !backupProgressHidden
+    val rootView = LocalView.current
+    DisposableEffect(keepScreenOn) {
+        if (keepScreenOn) rootView.keepScreenOn = true
+        onDispose { if (keepScreenOn) rootView.keepScreenOn = false }
+    }
+
+    LaunchedEffect(cloudMessage) {
+        val msg = cloudMessage ?: return@LaunchedEffect
+        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+        vm.consumeCloudMessage()
+    }
 
     var selectedPaths by rememberSaveable(stateSaver = HiddenPathsSaver) { mutableStateOf(emptySet<String>()) }
     val inSelection = selectedPaths.isNotEmpty()
     var selectedTab by rememberSaveable { mutableStateOf(0) }
     var detailPath by rememberSaveable { mutableStateOf<String?>(null) }
     var restoring by remember { mutableStateOf(false) }
+    val gridState = rememberLazyGridState()
+    var confirmAction by remember { mutableStateOf<HiddenConfirmAction?>(null) }
+    var confirmPaths by remember { mutableStateOf<List<String>>(emptyList()) }
+    var confirmDeleteCloud by remember { mutableStateOf(false) }
     // 预览图缓存版本号：补生成预览后 +1，让格子重新加载
     var previewTick by remember { mutableStateOf(0) }
     LaunchedEffect(items) {
@@ -119,11 +173,33 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
 
     // 等待 SAF 目录授权后要继续恢复的路径
     var pendingRestorePaths by remember { mutableStateOf<List<String>?>(null) }
+    var pendingRestoreDeleteCloud by remember { mutableStateOf(false) }
 
-    fun doRestore(paths: List<String>) {
+    val counts = remember(items) { PhotoCategory.entries.associateWith { c -> items.count { it.photoCategory == c } } }
+    val filtered = remember(items, selectedTab) {
+        if (selectedTab == 0) items else items.filter { it.photoCategory == PhotoCategory.entries[selectedTab - 1] }
+    }
+
+    val scope = rememberCoroutineScope()
+
+    /** 关闭详情弹窗：如果刚看的照片已经滚出可见区域，把网格滚到它所在的位置（与首页详情一致） */
+    fun closeDetailAndSyncScroll() {
+        val path = detailPath
+        detailPath = null
+        if (path == null) return
+        val idx = filtered.indexOfFirst { it.hiddenPath == path }
+        if (idx < 0) return
+        val visible = gridState.layoutInfo.visibleItemsInfo.any { it.key == path }
+        if (!visible) {
+            scope.launch { gridState.scrollToItem(idx) }
+        }
+    }
+
+
+    fun doRestore(paths: List<String>, deleteCloud: Boolean) {
         if (paths.isEmpty() || restoring) return
         restoring = true
-        vm.restoreHidden(paths) { _, msg ->
+        vm.restoreHidden(paths, deleteCloud) { _, msg ->
             restoring = false
             Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
             selectedPaths = emptySet()
@@ -136,7 +212,7 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
         android.util.Log.i("CangTu", "treeLauncher result uri=$uri pending=${pending?.size}")
         if (uri != null) {
             vm.saveSafTree(uri)
-            if (pending != null) doRestore(pending)
+            if (pending != null) doRestore(pending, pendingRestoreDeleteCloud)
         } else {
             Toast.makeText(context, "未授权 Pictures 目录，无法恢复", Toast.LENGTH_SHORT).show()
         }
@@ -144,8 +220,9 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
 
     var showShizukuDialog by remember { mutableStateOf(false) }
 
-    fun promptSafAuth(paths: List<String>) {
+    fun promptSafAuth(paths: List<String>, deleteCloud: Boolean) {
         pendingRestorePaths = paths
+        pendingRestoreDeleteCloud = deleteCloud
         Toast.makeText(context, "请选择 Pictures 目录并点「使用此文件夹」（仅用于读取隐藏文件来恢复）", Toast.LENGTH_LONG).show()
         val initial = Uri.parse("content://com.android.externalstorage.documents/document/primary%3APictures")
         try {
@@ -156,28 +233,106 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
         }
     }
 
-    fun restore(paths: List<String>) {
+    fun performRestore(paths: List<String>, deleteCloud: Boolean) {
         if (paths.isEmpty() || restoring) return
         if (!vm.canRestoreDirectly()) {
             // 没有 root、也没授权过 SAF：如果 Shizuku 在运行，先问要不要用 Shizuku 授权（可恢复到任意原目录）
             if (vm.hasShizukuService()) {
                 pendingRestorePaths = paths
+                pendingRestoreDeleteCloud = deleteCloud
                 showShizukuDialog = true
             } else {
-                promptSafAuth(paths)
+                promptSafAuth(paths, deleteCloud)
             }
             return
         }
-        doRestore(paths)
+        doRestore(paths, deleteCloud)
+    }
+
+    fun askConfirm(action: HiddenConfirmAction, paths: List<String>) {
+        if (paths.isEmpty() || restoring) return
+        confirmPaths = paths
+        confirmDeleteCloud = false
+        confirmAction = action
+    }
+
+    fun confirmPendingAction() {
+        val action = confirmAction ?: return
+        val paths = confirmPaths
+        val deleteCloud = confirmDeleteCloud
+        confirmAction = null
+        if (paths.isEmpty()) return
+        if (action == HiddenConfirmAction.RESTORE) {
+            if (detailPath != null && detailPath in paths) detailPath = null
+            performRestore(paths, deleteCloud)
+        } else {
+            if (restoring) return
+            // 从详情里删除：不预关详情弹窗；删除完成后自动切到下一张，没得切才关闭详情
+            val fromDetail = detailPath != null && detailPath in paths
+            val currentDetail = detailPath
+            val nextPath = if (fromDetail && currentDetail != null) {
+                val idx = filtered.indexOfFirst { it.hiddenPath == currentDetail }
+                if (idx >= 0) {
+                    filtered.drop(idx + 1).firstOrNull { it.hiddenPath !in paths }?.hiddenPath
+                } else {
+                    null
+                }
+            } else {
+                null
+            }
+            restoring = true
+            vm.deleteHidden(paths, deleteCloud) { deleted, msg ->
+                restoring = false
+                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                selectedPaths = emptySet()
+                if (fromDetail) {
+                    detailPath = if (deleted > 0) nextPath else currentDetail
+                }
+            }
+        }
     }
 
     BackHandler {
         if (inSelection) selectedPaths = emptySet() else onBack()
     }
 
-    val counts = remember(items) { PhotoCategory.entries.associateWith { c -> items.count { it.photoCategory == c } } }
-    val filtered = remember(items, selectedTab) {
-        if (selectedTab == 0) items else items.filter { it.photoCategory == PhotoCategory.entries[selectedTab - 1] }
+    // 进入隐私相册时实时刷新云端列表，顶部副标题与云备份面板都用真实云端数据计数
+    LaunchedEffect(Unit) {
+        if (cloudAuth != null) vm.refreshCloudInventory()
+    }
+
+    val backupById = remember(cloudBackups) { cloudBackups.associateBy { it.mediaId } }
+    val localIdentifiers = remember(items, backupById) {
+        CloudBackupManager.buildLocalIdentifiers(items, backupById)
+    }
+    val cloudIdentifiers = remember(cloudInventory.files) {
+        CloudBackupManager.buildCloudIdentifiers(cloudInventory.files)
+    }
+    val cloudCount = cloudInventory.files.size
+    val backedUpCount = remember(items, backupById, cloudIdentifiers, cloudInventory.loaded) {
+        if (!cloudInventory.loaded) {
+            0
+        } else {
+            items.count { item ->
+                CloudBackupManager.localKeysOf(item, backupById[item.mediaId]).any { it in cloudIdentifiers }
+            }
+        }
+    }
+    val downloadedCount = remember(cloudInventory.files, localIdentifiers, cloudInventory.loaded) {
+        if (!cloudInventory.loaded) {
+            0
+        } else {
+            cloudInventory.files.count { cf ->
+                CloudBackupManager.cloudIdentifiersOf(cf).any { it in localIdentifiers }
+            }
+        }
+    }
+    val pendingUpload = (items.size - backedUpCount).coerceAtLeast(0)
+    val pendingDownload = (cloudCount - downloadedCount).coerceAtLeast(0)
+    val lastBackupAt = remember(items, backupById) {
+        items.mapNotNull { item ->
+            backupById[item.mediaId]?.takeIf { it.size == item.size }?.backedUpAt
+        }.maxOrNull() ?: 0L
     }
 
     Scaffold(
@@ -191,8 +346,8 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                             fontWeight = FontWeight.Bold,
                         )
                         Text(
-                            if (inSelection) "点按照片继续选择 · 恢复后回到原位置"
-                            else "已隐藏 ${items.size} 张 · 恢复后回到原位置",
+                            if (inSelection) "点按照片继续选择 · 横向滑动框选 / 取消"
+                            else "已隐藏 ${items.size} 张，$backedUpCount 张已备份云端",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -203,6 +358,34 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                 navigationIcon = {
                     IconButton(onClick = { if (inSelection) selectedPaths = emptySet() else onBack() }) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
+                    }
+                },
+                actions = {
+                    if (!inSelection) {
+                        FilledTonalIconButton(
+                            onClick = {
+                                // 备份进行中再点「云备份」：恢复显示进度弹窗
+                                if (opProgress.active && opProgress.canCancel) {
+                                    vm.showBackupProgress()
+                                } else {
+                                    showCloudSheet = true
+                                }
+                            },
+                            modifier = Modifier
+                                .padding(end = 4.dp)
+                                .size(40.dp)
+                                .semantics { contentDescription = "云备份" },
+                            colors = IconButtonDefaults.filledTonalIconButtonColors(
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                            ),
+                        ) {
+                            CloudBackupIcon(
+                                modifier = Modifier.size(24.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                cutoutColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            )
+                        }
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -218,7 +401,8 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                         selectedPaths = if (selectedPaths.size >= all.size && all.isNotEmpty()) emptySet() else all
                     },
                     onInvert = { selectedPaths = filtered.map { it.hiddenPath }.toSet() - selectedPaths },
-                    onRestore = { restore(selectedPaths.toList()) },
+                    onRestore = { askConfirm(HiddenConfirmAction.RESTORE, selectedPaths.toList()) },
+                    onDelete = { askConfirm(HiddenConfirmAction.DELETE, selectedPaths.toList()) },
                     onCancel = { selectedPaths = emptySet() },
                 )
             }
@@ -272,7 +456,15 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                 } else {
                     LazyVerticalGrid(
                         columns = GridCells.Adaptive(minSize = 112.dp),
-                        modifier = Modifier.fillMaxSize(),
+                        state = gridState,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .gridDragSelect(
+                                gridState = gridState,
+                                currentKeys = filtered.map { it.hiddenPath },
+                                selected = selectedPaths,
+                                onSelectedChange = { selectedPaths = it },
+                            ),
                         contentPadding = PaddingValues(4.dp),
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -282,6 +474,8 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                                 item = item,
                                 previewFile = hiddenPreviewFile(context, item.mediaId),
                                 previewKey = "hidden-${item.mediaId}-$previewTick",
+                                cloudBackedUp = cloudInventory.loaded &&
+                                    CloudBackupManager.localKeysOf(item, backupById[item.mediaId]).any { it in cloudIdentifiers },
                                 selected = item.hiddenPath in selectedPaths,
                                 selectionMode = inSelection,
                                 onClick = {
@@ -300,7 +494,72 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
         }
     }
 
-    OpProgressDialog(opProgress)
+    val dialogProgress = if (opProgress.canCancel && backupProgressHidden) OpProgress() else opProgress
+    OpProgressDialog(
+        progress = dialogProgress,
+        onCancel = { vm.cancelCloudBackup() },
+        onBackground = { vm.hideBackupProgress() },
+    )
+
+    confirmAction?.let { action ->
+        val count = confirmPaths.size
+        AlertDialog(
+            onDismissRequest = { if (!restoring) confirmAction = null },
+            title = {
+                Text(
+                    when {
+                        action == HiddenConfirmAction.RESTORE && count == 1 -> "恢复这张照片？"
+                        action == HiddenConfirmAction.RESTORE -> "恢复选中的 $count 张照片？"
+                        count == 1 -> "删除这张照片？"
+                        else -> "删除选中的 $count 张照片？"
+                    },
+                )
+            },
+            text = {
+                Column {
+                    Text(
+                        if (action == HiddenConfirmAction.RESTORE) {
+                            "照片会恢复到原来的位置，隐私相册里不再保留。"
+                        } else {
+                            "照片会从隐私相册中永久删除，无法恢复。"
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(enabled = !restoring) { confirmDeleteCloud = !confirmDeleteCloud }
+                            .padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        CheckBoxGlyph(state = if (confirmDeleteCloud) CheckState.ALL else CheckState.NONE)
+                        Text("同时删除云端备份", style = MaterialTheme.typography.bodyMedium)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = { confirmPendingAction() },
+                    enabled = !restoring,
+                ) {
+                    Text(
+                        if (action == HiddenConfirmAction.RESTORE) "恢复" else "删除",
+                        color = if (action == HiddenConfirmAction.RESTORE) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.error
+                        },
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmAction = null }, enabled = !restoring) { Text("取消") }
+            },
+        )
+    }
 
     if (showShizukuDialog) {
         AlertDialog(
@@ -319,60 +578,403 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                     showShizukuDialog = false
                     val p = pendingRestorePaths
                     pendingRestorePaths = null
-                    if (p != null) promptSafAuth(p)
+                    if (p != null) promptSafAuth(p, pendingRestoreDeleteCloud)
                 }) { Text("用系统目录授权") }
             },
+        )
+    }
+
+    // ---------------- 139 云盘备份 ----------------
+
+    // 每次打开云备份面板都实时读取云端文件列表，计数以云端真实内容为准
+    LaunchedEffect(showCloudSheet) {
+        if (showCloudSheet && cloudAuth != null) vm.refreshCloudInventory()
+    }
+
+    if (showCloudSheet) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(onDismissRequest = { showCloudSheet = false }, sheetState = sheetState) {
+            Box(Modifier.fillMaxWidth()) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 28.dp)) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "139 云盘备份",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (cloudAuth != null) {
+                        val compact = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                        TextButton(
+                            onClick = {
+                                showCloudSheet = false
+                                showCloudLogin = true
+                            },
+                            enabled = !opProgress.active,
+                            contentPadding = compact,
+                        ) { Text("重新授权") }
+                        TextButton(
+                            onClick = {
+                                vm.disconnectCloud139()
+                                Toast.makeText(context, "已断开 139 云盘", Toast.LENGTH_SHORT).show()
+                            },
+                            enabled = !opProgress.active,
+                            contentPadding = compact,
+                        ) { Text("断开连接") }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                val auth = cloudAuth
+                if (auth == null) {
+                    Text(
+                        "连接 139 云盘后，可以把隐私相册里的原图备份到云端「藏图备份」目录（按分类存放，原文件名不变）。换机或手机丢失时，直接在 139 云盘 App 的「我的云盘 / 藏图备份」里取回。",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(18.dp))
+                    Button(
+                        onClick = {
+                            showCloudSheet = false
+                            showCloudLogin = true
+                        },
+                        modifier = Modifier.fillMaxWidth().height(46.dp),
+                    ) { Text("连接 139 云盘") }
+                } else {
+                    Text(
+                        "已连接：${Cloud139Store.maskAccount(auth.account)}" + if (cloudExpired) "（授权已过期）" else "",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                        color = if (cloudExpired) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+                    )
+                    if (cloudExpired) {
+                        Text(
+                            "授权已过期，请点下方「重新授权」重新登录 139 云盘",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    // 两组数量：本地（已备份到云端的数量）/ 云端（已下载到本地的数量）
+                    Text(
+                        "本地照片 ${items.size} 张 · 已备份 $backedUpCount 张",
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    when {
+                        cloudInventory.error != null && !cloudInventory.loading -> {
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    "云端读取失败：${cloudInventory.error}",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                TextButton(
+                                    onClick = { vm.refreshCloudInventory() },
+                                    contentPadding = PaddingValues(horizontal = 8.dp),
+                                ) { Text("重试") }
+                            }
+                        }
+                        cloudInventory.loaded -> {
+                            Text(
+                                "云端照片 $cloudCount 张 · 已下载 $downloadedCount 张",
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                            val hasDiff = pendingDownload > 0 || pendingUpload > 0
+                            Text(
+                                "${pendingDownload} 张只存在云端，${pendingUpload} 张只存在本地",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = if (hasDiff) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                            )
+                        }
+                        else -> {
+                            Text(
+                                "云端照片读取中…",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(10.dp))
+                    if (lastBackupAt > 0) {
+                        Text(
+                            "上次备份：${SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(lastBackupAt))}",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Text(
+                        "云端位置：我的云盘 / 藏图备份 / 分类 / 原文件名",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (!vm.canReadHiddenForBackup()) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            "上传需要 root 或授权 Pictures 目录（用于读取隐藏原图）",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                    if (pendingDownload > 0 && !vm.canWriteHiddenForCloud()) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            "下载到隐私相册需要 root 权限",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                        )
+                    }
+                    Spacer(Modifier.height(16.dp))
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        Button(
+                            onClick = {
+                                showCloudSheet = false
+                                vm.startCloudBackup()
+                            },
+                            enabled = cloudInventory.loaded && pendingUpload > 0 && !opProgress.active &&
+                                !cloudExpired && vm.canReadHiddenForBackup(),
+                            modifier = Modifier.weight(1f).height(46.dp),
+                        ) { Text("上传到云端") }
+                        OutlinedButton(
+                            onClick = {
+                                showCloudSheet = false
+                                vm.startCloudDownload()
+                            },
+                            enabled = cloudInventory.loaded && pendingDownload > 0 && !opProgress.active &&
+                                !cloudExpired && vm.canWriteHiddenForCloud(),
+                            modifier = Modifier.weight(1f).height(46.dp),
+                        ) { Text("从云端下载") }
+                    }
+                }
+            }
+            if (cloudAuth != null && cloudInventory.loading) {
+                WaveLoadingIndicator(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 2.dp),
+                )
+            }
+            }
+        }
+    }
+
+    if (showCloudLogin) {
+        Cloud139LoginDialog(
+            vm = vm,
+            onConnected = { msg ->
+                showCloudLogin = false
+                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                showCloudSheet = true
+            },
+            onDismiss = { showCloudLogin = false },
         )
     }
 
     val detail = detailPath?.let { p -> items.firstOrNull { it.hiddenPath == p } }
     if (detail != null) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        ModalBottomSheet(onDismissRequest = { detailPath = null }, sheetState = sheetState) {
-            Column(Modifier.fillMaxWidth().padding(horizontal = 20.dp).padding(bottom = 28.dp)) {
-                AsyncImage(
-                    model = ImageRequest.Builder(context)
-                        .data(hiddenPreviewFile(context, detail.mediaId))
-                        .memoryCacheKey("hidden-detail-${detail.mediaId}-$previewTick")
-                        .build(),
-                    contentDescription = detail.displayName,
-                    contentScale = ContentScale.Fit,
+        val initialPage = remember(detail.hiddenPath) {
+            filtered.indexOfFirst { it.hiddenPath == detail.hiddenPath }.coerceAtLeast(0)
+        }
+        val pagerState = rememberPagerState(initialPage = initialPage) { filtered.size }
+        val pagerFling = PagerDefaults.flingBehavior(
+            state = pagerState,
+            pagerSnapDistance = PagerSnapDistance.atMost(1),
+        )
+        // 横滑切换后同步当前照片
+        LaunchedEffect(pagerState, filtered.size) {
+            snapshotFlow { pagerState.settledPage }.collect { page ->
+                filtered.getOrNull(page)?.let { detailPath = it.hiddenPath }
+            }
+        }
+        // 当前页原图分辨率（左上角显示）；各页加载原图后写入这个 map
+        val resolutionMap = remember { mutableStateMapOf<String, Pair<Int, Int>>() }
+        val currentPageItem = filtered.getOrNull(pagerState.currentPage)
+        val currentResolution = currentPageItem?.let { resolutionMap[it.hiddenPath] }
+        ModalBottomSheet(
+            onDismissRequest = { closeDetailAndSyncScroll() },
+            sheetState = sheetState,
+            dragHandle = {
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(min = 160.dp, max = 340.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(MaterialTheme.colorScheme.surfaceVariant),
-                )
-                Spacer(Modifier.height(14.dp))
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    CategoryBadge(detail.photoCategory)
-                    Text(
-                        detail.displayName,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-                Spacer(Modifier.height(8.dp))
-                Text("隐藏位置：${detail.hiddenPath}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Text("原位置：${detail.originalPath}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Text(
-                    "隐藏时间：${SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(detail.hiddenAt))}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Spacer(Modifier.height(16.dp))
-                Button(
-                    onClick = {
-                        detailPath = null
-                        restore(listOf(detail.hiddenPath))
-                    },
-                    enabled = !restoring,
-                    modifier = Modifier.fillMaxWidth().height(46.dp),
+                        .padding(top = 12.dp, bottom = 8.dp),
                 ) {
-                    Text("恢复到原位置")
+                    Text(
+                        text = currentResolution?.let { (w, h) -> "$w × $h" } ?: "",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .align(Alignment.CenterStart)
+                            .padding(start = 20.dp),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .size(width = 32.dp, height = 4.dp)
+                            .clip(RoundedCornerShape(50))
+                            .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)),
+                    )
+                    if (filtered.size > 1) {
+                        Text(
+                            "${pagerState.currentPage + 1} / ${filtered.size}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier
+                                .align(Alignment.CenterEnd)
+                                .padding(end = 20.dp),
+                        )
+                    }
+                }
+            },
+        ) {
+            HorizontalPager(
+                state = pagerState,
+                flingBehavior = pagerFling,
+                // 固定为屏幕高度的 90%，与首页详情弹窗一致（不随照片切换忽高忽低）
+                modifier = Modifier.fillMaxWidth().fillMaxHeight(0.90f),
+            ) { page ->
+                val item = filtered.getOrNull(page) ?: return@HorizontalPager
+                // 详情显示原图（通过 root/SAF 取到缓存文件）；加载完成前先用 800px 预览占位
+                var originalFile by remember(item.hiddenPath) { mutableStateOf<File?>(null) }
+                LaunchedEffect(item.hiddenPath) {
+                    vm.loadHiddenOriginal(item) { res ->
+                        originalFile = res.file
+                        res.resolution?.let { resolutionMap[item.hiddenPath] = it }
+                    }
+                }
+                Column(Modifier.fillMaxSize().padding(horizontal = 20.dp).padding(bottom = 20.dp)) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                            .padding(vertical = 8.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant),
+                    ) {
+                        val showingOriginal = originalFile != null
+                        AsyncImage(
+                            model = ImageRequest.Builder(context)
+                                .data(originalFile ?: hiddenPreviewFile(context, item.mediaId))
+                                .memoryCacheKey(
+                                    if (showingOriginal) "hidden-original-${item.mediaId}-$previewTick"
+                                    else "hidden-detail-${item.mediaId}-$previewTick",
+                                )
+                                .build(),
+                            contentDescription = item.displayName,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        CategoryBadge(item.photoCategory, large = true)
+                        Text(
+                            item.displayName,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    // 路径固定占 2 行高度，避免不同照片文件名长短导致图片区高度跳动
+                    Text(
+                        "隐藏位置：${item.hiddenPath}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        minLines = 2,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        "原位置：${item.originalPath}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        minLines = 2,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        "隐藏时间：${SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(item.hiddenAt))}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val btnPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp)
+                        FilledTonalButton(
+                            onClick = {
+                                val f = originalFile
+                                if (f == null) {
+                                    Toast.makeText(context, "原图加载中，请稍候", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    try {
+                                        val uri = FileProvider.getUriForFile(
+                                            context,
+                                            context.packageName + ".fileprovider",
+                                            f,
+                                        )
+                                        setAsWallpaper(context, uri.toString())
+                                    } catch (e: Exception) {
+                                        Toast.makeText(
+                                            context,
+                                            "无法设为壁纸：${e.message ?: "未知错误"}",
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                    }
+                                }
+                            },
+                            contentPadding = btnPadding,
+                            modifier = Modifier.height(36.dp),
+                        ) {
+                            Text("设为壁纸", style = MaterialTheme.typography.labelLarge)
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        OutlinedButton(
+                            onClick = {
+                                val path = item.hiddenPath
+                                askConfirm(HiddenConfirmAction.RESTORE, listOf(path))
+                            },
+                            enabled = !restoring,
+                            contentPadding = btnPadding,
+                            modifier = Modifier.height(36.dp),
+                        ) {
+                            Text("恢复", style = MaterialTheme.typography.labelLarge)
+                        }
+                        Spacer(Modifier.weight(1f))
+                        TextButton(
+                            onClick = {
+                                val path = item.hiddenPath
+                                askConfirm(HiddenConfirmAction.DELETE, listOf(path))
+                            },
+                            enabled = !restoring,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                            colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                            modifier = Modifier.height(36.dp),
+                        ) {
+                            Icon(Icons.Filled.Delete, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("删除", style = MaterialTheme.typography.labelLarge)
+                        }
+                    }
                 }
             }
         }
@@ -386,26 +988,19 @@ private fun PrivateSelectionBar(
     onSelectAll: () -> Unit,
     onInvert: () -> Unit,
     onRestore: () -> Unit,
+    onDelete: () -> Unit,
     onCancel: () -> Unit,
 ) {
-    Surface(tonalElevation = 3.dp, shadowElevation = 10.dp) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(horizontal = 6.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            val compact = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
-            TextButton(onClick = onSelectAll, enabled = count < totalInView, contentPadding = compact) { Text("全选") }
-            TextButton(onClick = onInvert, contentPadding = compact) { Text("反选") }
-            Spacer(Modifier.weight(1f))
-            TextButton(onClick = onRestore, contentPadding = compact) {
-                Text("恢复", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
-            }
-            TextButton(onClick = onCancel, contentPadding = compact) {
-                Text("取消", color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
+    SelectionBarShell(count = count, totalInView = totalInView, onSelectAll = onSelectAll, onInvert = onInvert) {
+        val compact = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+        TextButton(onClick = onRestore, contentPadding = compact) {
+            Text("恢复", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
+        }
+        TextButton(onClick = onDelete, contentPadding = compact) {
+            Text("删除", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.SemiBold)
+        }
+        TextButton(onClick = onCancel, contentPadding = compact) {
+            Text("取消", color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
     }
 }
@@ -420,6 +1015,7 @@ private fun PrivateCell(
     item: HiddenPhotoEntity,
     previewFile: File,
     previewKey: String,
+    cloudBackedUp: Boolean,
     selected: Boolean,
     selectionMode: Boolean,
     onClick: () -> Unit,
@@ -445,6 +1041,19 @@ private fun PrivateCell(
             contentScale = ContentScale.Crop,
             modifier = Modifier.fillMaxSize(),
         )
+        if (cloudBackedUp) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(6.dp)
+                    .size(22.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.32f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                CloudMarkIcon(modifier = Modifier.size(14.dp))
+            }
+        }
         if (selectionMode) {
             if (selected) {
                 Box(Modifier.matchParentSize().background(Color.Black.copy(alpha = 0.22f)))

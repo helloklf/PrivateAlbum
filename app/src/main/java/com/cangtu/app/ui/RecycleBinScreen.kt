@@ -8,6 +8,9 @@ import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -89,6 +92,7 @@ fun RecycleBinScreen(vm: AlbumViewModel, onBack: () -> Unit) {
     LaunchedEffect(Unit) { vm.refreshTrash() }
 
     var selectedIds by rememberSaveable(stateSaver = TrashSelectedSaver) { mutableStateOf(emptySet<Long>()) }
+    val gridState = rememberLazyGridState()
     // 列表刷新后去掉已经不存在的选中项
     LaunchedEffect(items) {
         if (selectedIds.isNotEmpty()) {
@@ -184,11 +188,28 @@ fun RecycleBinScreen(vm: AlbumViewModel, onBack: () -> Unit) {
             )
         },
         bottomBar = {
-            RecycleBar(
-                count = selectedIds.size,
-                onRestore = { startRestore() },
-                onPurge = { showPurgeConfirm = true },
-            )
+            if (selectedIds.isNotEmpty()) {
+                SelectionBarShell(
+                    count = selectedIds.size,
+                    totalInView = items.size,
+                    onSelectAll = {
+                        val all = items.map { it.mediaId }.toSet()
+                        selectedIds = if (selectedIds.size >= all.size && all.isNotEmpty()) emptySet() else all
+                    },
+                    onInvert = { selectedIds = items.map { it.mediaId }.toSet() - selectedIds },
+                ) {
+                    val compact = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                    TextButton(onClick = { startRestore() }, contentPadding = compact) {
+                        Text("恢复", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
+                    }
+                    TextButton(onClick = { showPurgeConfirm = true }, contentPadding = compact) {
+                        Text("彻底删除", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.SemiBold)
+                    }
+                    TextButton(onClick = { selectedIds = emptySet() }, contentPadding = compact) {
+                        Text("取消", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
         },
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding)) {
@@ -217,23 +238,32 @@ fun RecycleBinScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                 }
             } else {
                 Row(
-                    modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp),
+                    modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 4.dp, bottom = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        "共 ${items.size} 张 · 点按照片选择",
+                        if (selectedIds.isNotEmpty()) {
+                            "已选 ${selectedIds.size} 张 · 点按照片继续选择 · 横向滑动框选 / 取消"
+                        } else {
+                            "共 ${items.size} 张 · 点按或横向滑动选择"
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.weight(1f),
                     )
-                    val allSelected = selectedIds.size == items.size
-                    TextButton(onClick = {
-                        selectedIds = if (allSelected) emptySet() else items.map { it.mediaId }.toSet()
-                    }) { Text(if (allSelected) "取消全选" else "全选") }
                 }
                 LazyVerticalGrid(
-                    columns = GridCells.Fixed(3),
-                    modifier = Modifier.fillMaxSize(),
+                    columns = GridCells.Adaptive(minSize = 112.dp),
+                    state = gridState,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .gridDragSelect(
+                            gridState = gridState,
+                            currentKeys = items.map { it.mediaId },
+                            selected = selectedIds,
+                            onSelectedChange = { selectedIds = it },
+                            requireExistingSelection = false,
+                        ),
                     contentPadding = PaddingValues(4.dp),
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -249,6 +279,7 @@ fun RecycleBinScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                                     selectedIds + photo.mediaId
                                 }
                             },
+                            onLongClick = { selectedIds = selectedIds + photo.mediaId },
                         )
                     }
                 }
@@ -272,40 +303,14 @@ fun RecycleBinScreen(vm: AlbumViewModel, onBack: () -> Unit) {
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun RecycleBar(count: Int, onRestore: () -> Unit, onPurge: () -> Unit) {
-    Surface(tonalElevation = 3.dp, shadowElevation = 10.dp) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Button(
-                onClick = onRestore,
-                enabled = count > 0,
-                modifier = Modifier.weight(1f).height(48.dp),
-            ) {
-                Text(if (count > 0) "恢复 ($count)" else "恢复")
-            }
-            Button(
-                onClick = onPurge,
-                enabled = count > 0,
-                modifier = Modifier.weight(1f).height(48.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = MaterialTheme.colorScheme.error,
-                    contentColor = MaterialTheme.colorScheme.onError,
-                ),
-            ) {
-                Text(if (count > 0) "彻底删除 ($count)" else "彻底删除")
-            }
-        }
-    }
-}
-
-@Composable
-private fun TrashCell(photo: TrashedPhoto, selected: Boolean, onClick: () -> Unit) {
+private fun TrashCell(
+    photo: TrashedPhoto,
+    selected: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+) {
     val context = LocalContext.current
     val scale by animateFloatAsState(targetValue = if (selected) 0.90f else 1f, label = "trashCellScale")
     Box(
@@ -313,7 +318,7 @@ private fun TrashCell(photo: TrashedPhoto, selected: Boolean, onClick: () -> Uni
             .aspectRatio(1f)
             .clip(RoundedCornerShape(10.dp))
             .background(MaterialTheme.colorScheme.surfaceVariant)
-            .clickable(onClick = onClick),
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick),
     ) {
         AsyncImage(
             model = ImageRequest.Builder(context).data(photo.uri).crossfade(true).build(),

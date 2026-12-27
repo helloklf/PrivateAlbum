@@ -54,6 +54,8 @@ class PrivateAlbumManager(
         val message: String,
         /** 隐藏目录被系统改名（.PrivateAlbum → _.PrivateAlbum）且当前没有能力写 .nomedia，需要用户授权 Pictures 目录收尾 */
         val needsSafForNomedia: Boolean = false,
+        /** 本次操作成功处理的条目（恢复成功/删除成功的原记录），用于同步删除云端备份 */
+        val succeededItems: List<HiddenPhotoEntity> = emptyList(),
     )
 
     // ---------------- 预览图 ----------------
@@ -824,6 +826,154 @@ class PrivateAlbumManager(
         ok
     }
 
+    // ---------------- 云备份读取隐藏原图 ----------------
+
+    /** 当前是否有办法读取隐藏原图（用于云备份）：有 root 或已授权 SAF 的 Pictures 目录 */
+    fun canReadHiddenFiles(): Boolean = hasSafTree() || RootHelper.peek() == true
+
+    /** 是否能往隐私相册目录写文件（从云端下载到隐私相册需要 root；不触发 su 探测） */
+    fun canWriteHiddenFiles(): Boolean = RootHelper.peek() == true
+
+    /**
+     * 把从云端下载的临时文件导入隐私相册（需要 root）：
+     * 复制到 Pictures/.PrivateAlbum/<分类>/<文件名>，重名自动加序号，生成预览图，返回新记录。
+     * 新记录使用负数合成 mediaId（云端照片没有本地 MediaStore id），元数据用负数避开已有 id。
+     */
+    suspend fun importHiddenFromTemp(
+        temp: File,
+        categoryLabel: String,
+        fileName: String,
+        categoryKey: String,
+        mediaId: Long,
+    ): HiddenPhotoEntity? = withContext(Dispatchers.IO) {
+        if (!(RootHelper.peek() == true || RootHelper.isRootAvailable())) return@withContext null
+        if (!temp.exists() || temp.length() <= 0) return@withContext null
+        val safeLabel = categoryLabel.substringAfterLast('/').substringAfterLast('\\')
+        if (safeLabel.isEmpty() || safeLabel == "." || safeLabel == "..") return@withContext null
+        var name = fileName.substringAfterLast('/').substringAfterLast('\\')
+        if (name.isEmpty() || name == "." || name == "..") return@withContext null
+        val size = temp.length()
+        val dirRel = "$HIDDEN_ROOT_REL/$safeLabel"
+        val dirAbs = "$ROOT_PREFIX$dirRel"
+        RootHelper.run("mkdir -p ${shQuote(dirAbs)}")
+        var dstAbs = "$dirAbs/$name"
+        if (rootExists(dstAbs)) {
+            val (base, ext) = splitNameExt(name)
+            var i = 1
+            while (true) {
+                val candName = "$base ($i)$ext"
+                val candAbs = "$dirAbs/$candName"
+                if (!rootExists(candAbs)) {
+                    dstAbs = candAbs
+                    name = candName
+                    break
+                }
+                i++
+            }
+        }
+        val res = RootHelper.run(
+            "cp ${shQuote(temp.absolutePath)} ${shQuote(dstAbs)} && chmod 644 ${shQuote(dstAbs)} && echo __COPIED__",
+        )
+        if (res == null || !res.first || !res.second.contains("__COPIED__") || !rootExists(dstAbs)) return@withContext null
+        // 预览图（供隐私相册网格显示）
+        try {
+            if (!previewFile(mediaId).exists()) savePreviewFromStream(temp.inputStream(), previewFile(mediaId))
+        } catch (_: Exception) {
+        }
+        val now = System.currentTimeMillis()
+        HiddenPhotoEntity(
+            hiddenPath = "$ROOT_PREFIX$dirRel/$name",
+            originalPath = "${ROOT_PREFIX}Pictures/$name",
+            displayName = name,
+            category = categoryKey,
+            mediaId = mediaId,
+            size = size,
+            dateModified = now,
+            hiddenAt = now,
+        )
+    }
+
+    data class HiddenOriginal(val file: File?, val resolution: Pair<Int, Int>?)
+
+    /**
+     * 详情弹窗显示原图用：把隐藏照片原图取到本地缓存文件（cacheDir/hidden_detail/<mediaId>.img），
+     * 同时解析原图宽高。复用已有缓存，最多保留最近 24 张；读取方式走 exportHiddenToTemp（直接/SAF/root）。
+     */
+    suspend fun loadHiddenOriginal(item: HiddenPhotoEntity): HiddenOriginal = withContext(Dispatchers.IO) {
+        val dir = File(context.cacheDir, "hidden_detail").apply { mkdirs() }
+        val dst = File(dir, "${item.mediaId}.img")
+        val file: File? = if (dst.exists() && dst.length() > 0 && (item.size <= 0 || dst.length() == item.size)) {
+            dst.setLastModified(System.currentTimeMillis())
+            dst
+        } else {
+            val ok = runCatching { exportHiddenToTemp(item, dst) }.getOrDefault(false)
+            if (ok && dst.exists() && dst.length() > 0) {
+                dst.setLastModified(System.currentTimeMillis())
+                runCatching {
+                    val files = dir.listFiles()?.filter { it.isFile }?.sortedByDescending { it.lastModified() } ?: emptyList()
+                    files.drop(24).forEach { it.delete() }
+                }
+                dst
+            } else {
+                dst.delete()
+                null
+            }
+        }
+        var resolution: Pair<Int, Int>? = null
+        if (file != null) {
+            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            runCatching { BitmapFactory.decodeFile(file.absolutePath, opts) }
+            if (opts.outWidth > 0 && opts.outHeight > 0) resolution = opts.outWidth to opts.outHeight
+        }
+        HiddenOriginal(file, resolution)
+    }
+
+    /**
+     * 把隐藏照片的原文件复制到临时文件（云备份上传用）。
+     * 依次尝试：直接路径 → SAF → root 复制到缓存并放开读权限（root 写出的文件属主是 root，App 读不了）。
+     */
+    suspend fun exportHiddenToTemp(item: HiddenPhotoEntity, dst: File): Boolean = withContext(Dispatchers.IO) {
+        dst.parentFile?.mkdirs()
+        dst.delete()
+        val candidates = listOfNotNull(item.hiddenPath, alternateHiddenPath(item.hiddenPath))
+        // 1. 直接路径可读（个别 ROM 下 App 可直接读）
+        for (p in candidates) {
+            val src = File(p)
+            if (src.exists() && src.canRead()) {
+                try {
+                    src.inputStream().use { input -> dst.outputStream().use { input.copyTo(it) } }
+                    if (dst.length() > 0) return@withContext true
+                } catch (_: Exception) {
+                    dst.delete()
+                }
+            }
+        }
+        // 2. SAF（用户授权过 Pictures 目录）
+        val docUri = hiddenDocUri(item)
+        if (docUri != null) {
+            try {
+                context.contentResolver.openInputStream(docUri)?.use { input ->
+                    dst.outputStream().use { input.copyTo(it) }
+                }
+                if (dst.length() > 0) return@withContext true
+            } catch (_: Exception) {
+            }
+            dst.delete()
+        }
+        // 3. root：复制到 App 缓存目录并 chmod 644
+        if (RootHelper.peek() == true || RootHelper.isRootAvailable()) {
+            val src = candidates.firstOrNull { rootExists(it) }
+            if (src != null) {
+                val res = RootHelper.run(
+                    "cp ${shQuote(src)} ${shQuote(dst.absolutePath)} && chmod 644 ${shQuote(dst.absolutePath)}",
+                )
+                if (res != null && res.first && dst.exists() && dst.length() > 0) return@withContext true
+                dst.delete()
+            }
+        }
+        false
+    }
+
     // ---------------- 恢复 ----------------
 
     /**
@@ -847,6 +997,94 @@ class PrivateAlbumManager(
         return restoreWithSaf(items, onProgress)
     }
 
+    /**
+     * 永久删除隐私相册里的照片（root → Shizuku → SAF），删除成功后移除隐藏记录与本地预览图。
+     * 云端备份是否一起删除由调用方决定。
+     */
+    suspend fun deleteHidden(
+        items: List<HiddenPhotoEntity>,
+        onProgress: (done: Int, total: Int) -> Unit = { _, _ -> },
+    ): OpResult = withContext(Dispatchers.IO) {
+        if (items.isEmpty()) return@withContext OpResult(0, 0, "没有选中照片")
+        val useRoot = RootHelper.isRootAvailable()
+        val succeeded = ArrayList<HiddenPhotoEntity>()
+        var done = 0
+        onProgress(0, items.size)
+        var handled = false
+        if (useRoot) {
+            handled = true
+            for (item in items) {
+                val src = listOfNotNull(item.hiddenPath, alternateHiddenPath(item.hiddenPath))
+                    .firstOrNull { rootExists(it) }
+                if (src != null) {
+                    val res = RootHelper.run("rm -f ${shQuote(src)} && echo __DELETED__")
+                    if (res != null && res.first && res.second.contains("__DELETED__") && !rootExists(src)) {
+                        succeeded += item
+                        previewFile(item.mediaId).delete()
+                    }
+                }
+                done++
+                onProgress(done, items.size)
+            }
+        } else if (ShizukuHelper.canUse()) {
+            val bound = ShizukuHelper.runWithMover { mover ->
+                for (item in items) {
+                    var ok = false
+                    for (src in listOfNotNull(item.hiddenPath, alternateHiddenPath(item.hiddenPath))) {
+                        if (mover.delete(src)) {
+                            ok = true
+                            break
+                        }
+                    }
+                    if (ok) {
+                        succeeded += item
+                        previewFile(item.mediaId).delete()
+                    }
+                    done++
+                    onProgress(done, items.size)
+                }
+                true
+            }
+            if (bound == true) handled = true
+        }
+        if (!handled) {
+            if (savedTreeUri() == null) {
+                return@withContext OpResult(0, items.size, "删除需要 root、Shizuku 或先授权 Pictures 目录")
+            }
+            done = 0
+            onProgress(0, items.size)
+            for (item in items) {
+                var ok = false
+                for (p in listOfNotNull(item.hiddenPath, alternateHiddenPath(item.hiddenPath))) {
+                    val doc = hiddenDocUriForPath(p) ?: continue
+                    ok = try {
+                        DocumentsContract.deleteDocument(context.contentResolver, doc)
+                    } catch (_: Exception) {
+                        false
+                    }
+                    if (ok) break
+                }
+                if (ok) {
+                    succeeded += item
+                    previewFile(item.mediaId).delete()
+                }
+                done++
+                onProgress(done, items.size)
+            }
+        }
+        if (succeeded.isNotEmpty()) {
+            deleteHiddenChunked(succeeded.map { it.hiddenPath })
+        }
+        val deleted = succeeded.size
+        val failed = items.size - deleted
+        val message = when {
+            deleted == 0 -> "删除失败：照片文件不存在或没有删除权限（$failed 张）"
+            failed > 0 -> "已删除 $deleted 张，$failed 张失败"
+            else -> "已删除 $deleted 张"
+        }
+        OpResult(deleted, failed, message, succeededItems = succeeded)
+    }
+
     /** 分批删除隐藏记录，避免 SQLite 单条语句变量数上限（一次恢复上千张时） */
     private suspend fun deleteHiddenChunked(paths: List<String>) {
         paths.chunked(500).forEach { dao.deleteHidden(it) }
@@ -859,6 +1097,7 @@ class PrivateAlbumManager(
     ): OpResult? = withContext(Dispatchers.IO) {
         if (!ShizukuHelper.canUse()) return@withContext null
         val removedKeys = ArrayList<String>()
+        val succeeded = ArrayList<HiddenPhotoEntity>()
         val restoredPaths = ArrayList<String>()
         var relocated = 0
         var done = 0
@@ -880,6 +1119,7 @@ class PrivateAlbumManager(
                 if (!dst.isNullOrEmpty()) {
                     restoredPaths += dst
                     removedKeys += item.hiddenPath
+                    succeeded += item
                     previewFile(item.mediaId).delete()
                     if (dst != item.originalPath) relocated++
                 }
@@ -901,7 +1141,7 @@ class PrivateAlbumManager(
             relocated > 0 -> "已恢复 $moved 张（其中 $relocated 张原位置已有同名文件，已加序号）"
             else -> "已恢复 $moved 张到原位置"
         }
-        OpResult(moved, failed, message)
+        OpResult(moved, failed, message, succeededItems = succeeded)
     }
 
     /** 有 root：直接 mv 回原路径，再通知媒体库重新索引 */
@@ -914,6 +1154,7 @@ class PrivateAlbumManager(
         var relocated = 0
         var done = 0
         val removedKeys = ArrayList<String>()
+        val succeeded = ArrayList<HiddenPhotoEntity>()
         val restoredPaths = ArrayList<String>()
         onProgress(0, items.size)
         for (item in items) {
@@ -948,6 +1189,7 @@ class PrivateAlbumManager(
             if (res != null && res.first && res.second.contains("__MOVED__")) {
                 restoredPaths += dst
                 removedKeys += item.hiddenPath
+                succeeded += item
                 previewFile(item.mediaId).delete()
                 moved++
                 if (dst != orig) relocated++
@@ -968,7 +1210,7 @@ class PrivateAlbumManager(
             relocated > 0 -> "已恢复 $moved 张（其中 $relocated 张原位置已有同名文件，已加序号）"
             else -> "已恢复 $moved 张到原位置"
         }
-        OpResult(moved, failed, message)
+        OpResult(moved, failed, message, succeededItems = succeeded)
     }
 
     /** 触发媒体库扫描并等待完成（默认最多 5 秒） */
@@ -1001,6 +1243,7 @@ class PrivateAlbumManager(
         var relocated = 0
         var done = 0
         val removedKeys = ArrayList<String>()
+        val succeeded = ArrayList<HiddenPhotoEntity>()
 
         withContext(Dispatchers.IO) {
             onProgress(0, items.size)
@@ -1050,6 +1293,7 @@ class PrivateAlbumManager(
                     previewFile(item.mediaId).delete()
 
                     removedKeys += item.hiddenPath
+                    succeeded += item
                     moved++
                     if (useDirRel != origDirRel) relocated++
                 } catch (e: Exception) {
@@ -1068,7 +1312,7 @@ class PrivateAlbumManager(
             relocated > 0 -> "已恢复 $moved 张；其中 $relocated 张原目录不是标准相册目录，已放到 Pictures/"
             else -> "已恢复 $moved 张到原位置"
         }
-        return OpResult(moved, failed, message)
+        return OpResult(moved, failed, message, succeededItems = succeeded)
     }
 
     // ---------------- 工具 ----------------

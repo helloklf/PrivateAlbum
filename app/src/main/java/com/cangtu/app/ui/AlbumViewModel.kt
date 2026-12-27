@@ -14,6 +14,10 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import com.cangtu.app.CangTuApp
 import com.cangtu.app.analysis.AnalysisProgress
 import com.cangtu.app.data.PhotoCategory
+import com.cangtu.app.data.Cloud139Client
+import com.cangtu.app.data.Cloud139Store
+import com.cangtu.app.data.CloudBackupEntity
+import com.cangtu.app.data.CloudBackupManager
 import com.cangtu.app.data.HiddenPhotoEntity
 import com.cangtu.app.data.PhotoEntity
 import com.cangtu.app.data.PrivateAlbumManager
@@ -23,6 +27,7 @@ import com.cangtu.app.data.ReportExporter
 import com.cangtu.app.data.TrashScanner
 import com.cangtu.app.data.TrashedPhoto
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -31,14 +36,28 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
 
-/** 隐藏/恢复等批量操作的进度（驱动界面上的不可取消进度对话框） */
+/** 139 云端「藏图备份」实时文件列表的加载状态（展示云端数量/已备份/已下载用） */
+data class CloudInventory(
+    val loading: Boolean = false,
+    val loaded: Boolean = false,
+    val error: String? = null,
+    val files: List<CloudBackupManager.CloudFile> = emptyList(),
+)
+
+/** 隐藏/恢复/云备份等批量操作的进度（驱动界面上的进度对话框；云备份可停止） */
 data class OpProgress(
     val active: Boolean = false,
     val title: String = "",
     val done: Int = 0,
     val total: Int = 0,
+    val canCancel: Boolean = false,
 )
 
 class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
@@ -134,6 +153,342 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
 
     private val privateAlbum = PrivateAlbumManager(app, dao)
 
+    // ---------------- 139 云盘备份 ----------------
+
+    private val cloudStore = Cloud139Store(app)
+    private val cloudBackupManager = CloudBackupManager(app, dao, privateAlbum, cloudStore)
+
+    private val _cloudAuth = MutableStateFlow(cloudStore.load())
+    val cloudAuth: StateFlow<Cloud139Store.Auth?> = _cloudAuth.asStateFlow()
+
+    /** 139 云盘授权是否已失效/过期（启动检查或备份时发现，需要用户重新授权） */
+    private val _cloudExpired = MutableStateFlow(
+        cloudStore.load()?.let { auth ->
+            val expire = Cloud139Store.parseToken(auth.token)?.second ?: 0L
+            expire > 0 && expire < System.currentTimeMillis()
+        } ?: false,
+    )
+    val cloudExpired: StateFlow<Boolean> = _cloudExpired.asStateFlow()
+
+    @Volatile
+    private var cloudCheckRunning = false
+
+    val cloudBackups: StateFlow<List<CloudBackupEntity>> = dao.observeCloudBackups()
+        .retryWhen { cause, _ ->
+            Log.w(TAG, "读取云备份记录失败，稍后重试", cause)
+            delay(400)
+            true
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    private val _cloudMessage = MutableStateFlow<String?>(null)
+    val cloudMessage: StateFlow<String?> = _cloudMessage.asStateFlow()
+
+    private val _cloudInventory = MutableStateFlow(CloudInventory())
+    val cloudInventory: StateFlow<CloudInventory> = _cloudInventory.asStateFlow()
+
+    private fun inventoryCacheFile(): File = File(app.filesDir, "cloud139_inventory.json")
+
+    /** 启动时先用上次拉到的云端列表占位，打开隐私相册时立刻有数字，再由后台刷新校准 */
+    private fun loadInventoryCache() {
+        val auth = _cloudAuth.value ?: return
+        val f = inventoryCacheFile()
+        if (!f.exists()) return
+        runCatching {
+            val obj = JSONObject(f.readText())
+            if (obj.optString("account") != auth.account) return
+            val arr = obj.optJSONArray("files") ?: JSONArray()
+            val files = ArrayList<CloudBackupManager.CloudFile>(arr.length())
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                files.add(
+                    CloudBackupManager.CloudFile(
+                        categoryLabel = o.optString("categoryLabel"),
+                        fileId = o.optString("fileId"),
+                        name = o.optString("name"),
+                        size = o.optLong("size"),
+                    ),
+                )
+            }
+            _cloudInventory.value = CloudInventory(loading = false, loaded = true, error = null, files = files)
+        }
+    }
+
+    /** 云端删除成功后，直接从本地缓存的云端列表里移除对应文件，省去再拉一次完整列表 */
+    private fun removeInventoryFiles(fileIds: Set<String>) {
+        if (fileIds.isEmpty()) return
+        val cur = _cloudInventory.value
+        if (!cur.loaded) return
+        val remain = cur.files.filter { it.fileId !in fileIds }
+        if (remain.size == cur.files.size) return
+        _cloudInventory.value = cur.copy(files = remain)
+        saveInventoryCache(remain)
+    }
+
+    private fun saveInventoryCache(files: List<CloudBackupManager.CloudFile>) {
+        val auth = _cloudAuth.value ?: return
+        runCatching {
+            val arr = JSONArray()
+            for (f in files) {
+                arr.put(JSONObject().apply {
+                    put("categoryLabel", f.categoryLabel)
+                    put("fileId", f.fileId)
+                    put("name", f.name)
+                    put("size", f.size)
+                })
+            }
+            val obj = JSONObject().apply {
+                put("account", auth.account)
+                put("savedAt", System.currentTimeMillis())
+                put("files", arr)
+            }
+            inventoryCacheFile().writeText(obj.toString())
+        }
+    }
+
+    private var inventoryJob: Job? = null
+
+    @Volatile
+    private var cloudBackupCancel = false
+
+    /** 用户点了「后台进行」：备份继续，但进度弹窗先隐藏；再点右上角「云备份」恢复显示 */
+    private val _backupProgressHidden = MutableStateFlow(false)
+    val backupProgressHidden: StateFlow<Boolean> = _backupProgressHidden.asStateFlow()
+
+    fun hideBackupProgress() {
+        if (_opProgress.value.active && _opProgress.value.canCancel) _backupProgressHidden.value = true
+    }
+
+    fun showBackupProgress() {
+        _backupProgressHidden.value = false
+    }
+
+    /**
+     * 启动时检查 139 云盘授权：后台解析有效期，快到期（不足 15 天）会自动续期并保存，
+     * 已失效则标记为过期提示重新授权；网络不通时不误判，等下次使用再试。
+     */
+    fun checkCloudTokenOnStartup() {
+        val auth = _cloudAuth.value ?: return
+        if (cloudCheckRunning) return
+        cloudCheckRunning = true
+        viewModelScope.launch {
+            val client = Cloud139Client(auth.token, onTokenRefreshed = { t, exp ->
+                cloudStore.updateToken(t, exp)
+                _cloudAuth.value = cloudStore.load()
+            })
+            val result = withContext(Dispatchers.IO) { runCatching { client.prepare() } }
+            result.onSuccess {
+                Log.i(TAG, "139 启动检查：授权有效")
+                _cloudExpired.value = false
+            }.onFailure { e ->
+                if (e is Cloud139Client.AuthExpiredException) {
+                    Log.w(TAG, "139 启动检查：授权已过期，需要重新授权", e)
+                    _cloudExpired.value = true
+                } else {
+                    Log.w(TAG, "139 启动检查：暂不可用（${e.message}）")
+                }
+            }
+            cloudCheckRunning = false
+        }
+    }
+
+    /** 校验网页登录抓到的 Authorization（去掉 Basic 前缀的 base64）；成功则保存并回调账号提示 */
+    fun connectCloud139(rawToken: String, onResult: (ok: Boolean, message: String) -> Unit) {
+        viewModelScope.launch {
+            val token = rawToken.trim().removePrefix("Basic ").trim()
+            if (token.isEmpty()) {
+                onResult(false, "授权信息为空")
+                return@launch
+            }
+            val client = Cloud139Client(token)
+            val result = withContext(Dispatchers.IO) { runCatching { client.validate() } }
+            result.onSuccess { account ->
+                val expire = Cloud139Store.parseToken(token)?.second ?: 0L
+                cloudStore.save(token, account, expire)
+                _cloudAuth.value = cloudStore.load()
+                _cloudExpired.value = false
+                inventoryCacheFile().delete()
+                _cloudInventory.value = CloudInventory()
+                onResult(true, "已连接 139 云盘：${Cloud139Store.maskAccount(account)}")
+            }.onFailure { e ->
+                Log.w(TAG, "139 云盘授权校验失败", e)
+                onResult(false, e.message ?: "授权验证失败")
+            }
+        }
+    }
+
+    /** 断开 139 云盘：清除保存的授权与网页登录状态 */
+    fun disconnectCloud139() {
+        cloudStore.clear()
+        _cloudAuth.value = null
+        _cloudExpired.value = false
+        inventoryJob?.cancel()
+        _cloudInventory.value = CloudInventory()
+        inventoryCacheFile().delete()
+        viewModelScope.launch(Dispatchers.Main) {
+            runCatching { android.webkit.CookieManager.getInstance().removeAllCookies(null) }
+            runCatching { android.webkit.WebStorage.getInstance().deleteAllData() }
+        }
+    }
+
+    /** 实时读取云端「藏图备份」里的文件列表（用于展示云端数量/已备份/已下载） */
+    fun refreshCloudInventory() {
+        val auth = _cloudAuth.value
+        if (auth == null) {
+            _cloudInventory.value = CloudInventory()
+            return
+        }
+        inventoryJob?.cancel()
+        _cloudInventory.value = _cloudInventory.value.copy(loading = true, error = null)
+        inventoryJob = viewModelScope.launch {
+            val client = Cloud139Client(auth.token, onTokenRefreshed = { t, exp ->
+                cloudStore.updateToken(t, exp)
+                _cloudAuth.value = cloudStore.load()
+            })
+            val started = System.currentTimeMillis()
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    client.prepare()
+                    cloudBackupManager.listCloudFiles(client)
+                }
+            }
+            result.onSuccess { files ->
+                _cloudExpired.value = false
+                _cloudInventory.value = CloudInventory(loading = false, loaded = true, error = null, files = files)
+                saveInventoryCache(files)
+                Log.i(TAG, "139 云端列表：${files.size} 个文件，耗时 ${System.currentTimeMillis() - started}ms")
+            }.onFailure { e ->
+                if (e is Cloud139Client.AuthExpiredException) _cloudExpired.value = true
+                Log.w(TAG, "读取 139 云端列表失败", e)
+                _cloudInventory.value = _cloudInventory.value.copy(
+                    loading = false,
+                    error = e.message ?: "网络错误",
+                )
+            }
+        }
+    }
+
+    fun canReadHiddenForBackup(): Boolean = privateAlbum.canReadHiddenFiles()
+
+    fun canWriteHiddenForCloud(): Boolean = privateAlbum.canWriteHiddenFiles()
+
+    /** 上传/下载共用：唤醒锁 + 可停止/后台进行 + 进度弹窗；完成后刷新云端列表 */
+    @Volatile
+    private var autoUploadPending = false
+
+    private fun launchCloudTask(
+        title: String,
+        startHidden: Boolean = false,
+        silentAuto: Boolean = false,
+        task: suspend ((Int, Int) -> Unit, () -> Boolean) -> CloudBackupManager.Result,
+    ): Boolean {
+        if (_opProgress.value.active) return false
+        cloudBackupCancel = false
+        _backupProgressHidden.value = startHidden
+        viewModelScope.launch {
+            val pm = app.getSystemService(android.content.Context.POWER_SERVICE) as? android.os.PowerManager
+            val wakeLock = try {
+                pm?.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "cangtu:cloud139_sync")?.also {
+                    it.acquire(60 * 60 * 1000L)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "获取云同步唤醒锁失败", e)
+                null
+            }
+            _opProgress.value = OpProgress(
+                active = true,
+                title = title,
+                done = 0,
+                total = 0,
+                canCancel = true,
+            )
+            val r = try {
+                task(
+                    { done, total -> _opProgress.value = _opProgress.value.copy(done = done, total = total) },
+                    { cloudBackupCancel },
+                )
+            } catch (e: Exception) {
+                Log.w(TAG, "$title 失败", e)
+                CloudBackupManager.Result(0, 0, 0, false, false, "操作失败：${e.message ?: "未知错误"}")
+            } finally {
+                runCatching { if (wakeLock?.isHeld == true) wakeLock.release() }
+                _opProgress.value = OpProgress()
+                _backupProgressHidden.value = false
+            }
+            Log.i(TAG, "$title 结束: ${r.message}")
+            if (r.authExpired) _cloudExpired.value = true
+            // 自动后台上传时，网络不通等“没干活”的静默失败不打扰用户；成功/有失败/授权过期才提示
+            if (!silentAuto || r.authExpired || r.uploaded > 0 || r.failed > 0) {
+                _cloudMessage.value = r.message
+            }
+            if (!r.authExpired && _cloudAuth.value != null) refreshCloudInventory()
+            if (autoUploadPending) {
+                autoUploadPending = false
+                autoUploadAfterHide()
+            }
+        }
+        return true
+    }
+
+    /** 隐藏完成后：如果 139 云盘可用（已连接、未过期、有网络、能读隐藏原图），自动后台上传新隐藏的照片 */
+    private fun autoUploadAfterHide() {
+        if (_cloudAuth.value == null || _cloudExpired.value) return
+        if (!canReadHiddenForBackup()) return
+        if (_opProgress.value.active) {
+            autoUploadPending = true
+            return
+        }
+        if (!isNetworkAvailable()) return
+        Log.i(TAG, "隐藏完成：自动后台上传云端")
+        val started = launchCloudTask(
+            title = "正在自动上传到 139 云盘",
+            startHidden = true,
+            silentAuto = true,
+        ) { onProgress, isCancelled ->
+            cloudBackupManager.backup(onProgress, isCancelled)
+        }
+        if (!started) autoUploadPending = true
+    }
+
+    private fun isNetworkAvailable(): Boolean = try {
+        val cm = app.getSystemService(android.content.Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
+        val net = cm?.activeNetwork
+        val caps = if (net != null) cm.getNetworkCapabilities(net) else null
+        caps?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET) ?: true
+    } catch (_: Exception) {
+        true
+    }
+
+    /** 上传到云端（本地隐私相册 → 139 云盘，只传云端缺失的） */
+    fun startCloudBackup() {
+        if (_cloudAuth.value == null) {
+            _cloudMessage.value = "请先连接 139 云盘"
+            return
+        }
+        launchCloudTask("正在上传到 139 云盘") { onProgress, isCancelled ->
+            cloudBackupManager.backup(onProgress, isCancelled)
+        }
+    }
+
+    /** 从云端下载（139 云盘 → 本地隐私相册，只下本地缺失的） */
+    fun startCloudDownload() {
+        if (_cloudAuth.value == null) {
+            _cloudMessage.value = "请先连接 139 云盘"
+            return
+        }
+        launchCloudTask("正在从 139 云盘下载") { onProgress, isCancelled ->
+            cloudBackupManager.download(onProgress, isCancelled)
+        }
+    }
+
+    fun cancelCloudBackup() {
+        if (_opProgress.value.canCancel) cloudBackupCancel = true
+    }
+
+    fun consumeCloudMessage() {
+        _cloudMessage.value = null
+    }
+
     /** root 是否可用（libsu 探测结果，null 表示还没探测完） */
     private val _rootAvailable = MutableStateFlow<Boolean?>(null)
     val rootAvailable: StateFlow<Boolean?> = _rootAvailable.asStateFlow()
@@ -141,6 +496,10 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
     init {
         // 首次探测会触发 su 授权请求，放后台线程
         viewModelScope.launch(Dispatchers.IO) { _rootAvailable.value = RootHelper.isRootAvailable() }
+        // 先用上次的云端列表占位，进入隐私相册时再实时刷新
+        loadInventoryCache()
+        // 启动时检查 139 云盘授权（快到期自动续期，失效则提示重新授权）
+        checkCloudTokenOnStartup()
     }
 
     /** 不弹 SAF 授权就能直接恢复吗（有 root / Shizuku 已授权，或之前已授权过 Pictures 目录） */
@@ -197,6 +556,8 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
             } finally {
                 _opProgress.value = OpProgress()
             }
+            // 隐藏成功后：139 云盘可用则自动后台上传（不弹进度框，点右上角云备份图标可查看进度）
+            if (r.moved > 0) autoUploadAfterHide()
             onResult(r.moved, r.message, r.needsSafForNomedia)
         }
     }
@@ -249,6 +610,32 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
 
     fun saveSafTree(uri: Uri) = privateAlbum.saveSafTree(uri)
 
+    private val hiddenOriginalCache = java.util.concurrent.ConcurrentHashMap<String, PrivateAlbumManager.HiddenOriginal>()
+    private val hiddenOriginalMutex = Mutex()
+
+    /** 读取隐藏照片原图缓存文件与分辨率（带内存缓存），供隐私相册详情弹窗显示原图 */
+    fun loadHiddenOriginal(item: HiddenPhotoEntity, onResult: (PrivateAlbumManager.HiddenOriginal) -> Unit) {
+        hiddenOriginalCache[item.hiddenPath]?.let {
+            onResult(it)
+            return
+        }
+        viewModelScope.launch {
+            val r = hiddenOriginalMutex.withLock {
+                hiddenOriginalCache[item.hiddenPath] ?: run {
+                    val loaded = try {
+                        privateAlbum.loadHiddenOriginal(item)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "读取隐藏原图失败：${item.displayName}", e)
+                        PrivateAlbumManager.HiddenOriginal(null, null)
+                    }
+                    if (loaded.file != null) hiddenOriginalCache[item.hiddenPath] = loaded
+                    loaded
+                }
+            }
+            onResult(r)
+        }
+    }
+
     /** 给还缺预览图的隐藏照片补生成预览（root 拷贝到缓存后解码缩小），完成后回调补生成数量 */
     fun ensureHiddenPreviews(onDone: (generated: Int) -> Unit) {
         viewModelScope.launch {
@@ -262,8 +649,12 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
         }
     }
 
-    /** 把隐藏的照片恢复到原位置，期间上报进度，完成后回调移动张数与提示文案 */
-    fun restoreHidden(paths: List<String>, onResult: (moved: Int, message: String) -> Unit) {
+    /** 把隐藏的照片恢复到原位置，期间上报进度；deleteCloud=true 时同时删除对应的 139 云端备份 */
+    fun restoreHidden(
+        paths: List<String>,
+        deleteCloud: Boolean = false,
+        onResult: (moved: Int, message: String) -> Unit,
+    ) {
         viewModelScope.launch {
             _opProgress.value = OpProgress(active = true, title = "正在恢复照片", done = 0, total = paths.size)
             val r = try {
@@ -275,11 +666,70 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
             } catch (e: Exception) {
                 Log.w(TAG, "restoreHidden 失败", e)
                 PrivateAlbumManager.OpResult(0, paths.size, "恢复失败：${e.message ?: "未知错误"}")
+            }
+            var msg = r.message
+            try {
+                if (r.moved > 0 && deleteCloud && r.succeededItems.isNotEmpty()) {
+                    val cr = deleteCloudCopiesWithProgress(r.succeededItems)
+                    msg = "${r.message}；${cr.message}"
+                    if (cr.deletedFileIds.isNotEmpty()) removeInventoryFiles(cr.deletedFileIds.toSet())
+                    if (cr.deleted > 0) {
+                        r.succeededItems.map { it.mediaId }.chunked(500).forEach { dao.deleteCloudBackups(it) }
+                    }
+                }
             } finally {
                 _opProgress.value = OpProgress()
             }
             if (r.moved > 0) startAnalysis()   // 恢复的照片重新扫描入库
-            onResult(r.moved, r.message)
+            onResult(r.moved, msg)
+        }
+    }
+
+    /** 从隐私相册永久删除照片，期间上报进度；deleteCloud=true 时同时删除对应的 139 云端备份 */
+    fun deleteHidden(
+        paths: List<String>,
+        deleteCloud: Boolean = false,
+        onResult: (deleted: Int, message: String) -> Unit,
+    ) {
+        if (paths.isEmpty()) return
+        viewModelScope.launch {
+            _opProgress.value = OpProgress(active = true, title = "正在删除照片", done = 0, total = paths.size)
+            val r = try {
+                val set = paths.toSet()
+                val items = dao.getHidden().filter { it.hiddenPath in set }
+                privateAlbum.deleteHidden(items) { done, total ->
+                    _opProgress.value = _opProgress.value.copy(done = done, total = total)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "deleteHidden 失败", e)
+                PrivateAlbumManager.OpResult(0, paths.size, "删除失败：${e.message ?: "未知错误"}")
+            }
+            var msg = r.message
+            try {
+                if (r.moved > 0 && deleteCloud && r.succeededItems.isNotEmpty()) {
+                    val cr = deleteCloudCopiesWithProgress(r.succeededItems)
+                    msg = "${r.message}；${cr.message}"
+                    if (cr.deletedFileIds.isNotEmpty()) removeInventoryFiles(cr.deletedFileIds.toSet())
+                }
+                if (r.succeededItems.isNotEmpty()) {
+                    r.succeededItems.map { it.mediaId }.chunked(500).forEach { dao.deleteCloudBackups(it) }
+                }
+            } finally {
+                _opProgress.value = OpProgress()
+            }
+            onResult(r.moved, msg)
+        }
+    }
+
+    private suspend fun deleteCloudCopiesWithProgress(items: List<HiddenPhotoEntity>): CloudBackupManager.CloudDeleteResult {
+        _opProgress.value = OpProgress(active = true, title = "正在删除云端备份", done = 0, total = items.size)
+        return try {
+            cloudBackupManager.deleteCloudCopies(items) { done, total ->
+                _opProgress.value = _opProgress.value.copy(done = done, total = total)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "deleteCloudCopies 失败", e)
+            CloudBackupManager.CloudDeleteResult(0, items.size, "云端备份删除失败：${e.message ?: "未知错误"}")
         }
     }
 

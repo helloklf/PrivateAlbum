@@ -1,0 +1,521 @@
+package com.cangtu.app.data
+
+import android.content.Context
+import android.util.Log
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.security.MessageDigest
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
+
+/**
+ * 隐私相册 ↔ 139 云盘同步。
+ * 云端目录：我的云盘/藏图备份/<分类>/<原文件名>。
+ *
+ * 是否「已备份 / 已下载」始终以实时拉取的云端文件列表与本地隐私相册对比为准，
+ * 不依赖本地历史记录（避免用户在 139 App 里删除云端文件后本地仍显示已备份）。
+ * cloud_backups 表记录最近一次上传/下载的远端 fileId / remoteName，用于文件和云端条目对应。
+ */
+class CloudBackupManager(
+    private val context: Context,
+    private val dao: PhotoDao,
+    private val privateAlbum: PrivateAlbumManager,
+    private val store: Cloud139Store,
+) {
+
+    data class Result(
+        val uploaded: Int,
+        val skipped: Int,
+        val failed: Int,
+        val cancelled: Boolean,
+        val authExpired: Boolean,
+        val message: String,
+    )
+
+    data class CloudDeleteResult(val deleted: Int, val failed: Int, val message: String, val deletedFileIds: List<String> = emptyList())
+
+    /** 云端「藏图备份/<分类>」下的一个文件 */
+    data class CloudFile(
+        val categoryLabel: String,
+        val fileId: String,
+        val name: String,
+        val size: Long,
+    )
+
+    /**
+     * 读取云端「藏图备份/<分类>/」下的全部文件（目录不存在返回空）。
+     * 只列一次根目录找到「藏图备份」，再列一次它找到各分类目录，最后并行列各分类里的文件，
+     * 避免每个分类都重新翻一遍根目录；分页大小尽量用 500 减少请求次数。
+     */
+    suspend fun listCloudFiles(client: Cloud139Client): List<CloudFile> = withContext(Dispatchers.IO) {
+        val rootFolder = client.listAllFiles("/").firstOrNull { it.isFolder && it.name == ROOT_FOLDER }
+            ?: return@withContext emptyList()
+        val folderByLabel = client.listAllFiles(rootFolder.fileId)
+            .filter { it.isFolder }
+            .associate { it.name to it.fileId }
+        val categories = PhotoCategory.entries.mapNotNull { cat ->
+            folderByLabel[cat.label]?.let { cat to it }
+        }
+        if (categories.isEmpty()) return@withContext emptyList()
+        coroutineScope {
+            categories.map { (cat, folderId) ->
+                async(Dispatchers.IO) {
+                    client.listAllFiles(folderId)
+                        .filter { !it.isFolder }
+                        .map { CloudFile(cat.label, it.fileId, it.name, it.size) }
+                }
+            }.awaitAll().flatten()
+        }
+    }
+
+    // ---------------- 上传到云端（本地 → 云端） ----------------
+
+    suspend fun backup(
+        onProgress: (done: Int, total: Int) -> Unit,
+        isCancelled: () -> Boolean,
+    ): Result = withContext(Dispatchers.IO) {
+        val auth = store.load()
+            ?: return@withContext Result(0, 0, 0, false, false, "请先连接 139 云盘")
+        val items = dao.getHidden()
+        if (items.isEmpty()) {
+            return@withContext Result(0, 0, 0, false, false, "隐私相册里没有可备份的照片")
+        }
+        if (!privateAlbum.canReadHiddenFiles()) {
+            return@withContext Result(0, 0, 0, false, false, "读取隐藏原图需要 root 或授权 Pictures 目录")
+        }
+
+        val client = Cloud139Client(auth.token, onTokenRefreshed = { t, exp -> store.updateToken(t, exp) })
+        try {
+            client.prepare()
+        } catch (e: Cloud139Client.AuthExpiredException) {
+            Log.w(TAG, "139 上传：prepare 授权失效", e)
+            return@withContext Result(0, 0, 0, false, true, "139 云盘授权已过期，请重新连接后再上传")
+        } catch (e: Exception) {
+            return@withContext Result(0, 0, 0, false, false, "连接 139 云盘失败：${e.message ?: "网络错误"}")
+        }
+
+        // 以实时云端列表判断哪些本地照片还没备份
+        val cloudFiles = try {
+            listCloudFiles(client)
+        } catch (e: Cloud139Client.AuthExpiredException) {
+            return@withContext Result(0, 0, 0, false, true, "139 云盘授权已过期，请重新连接后再上传")
+        } catch (e: Exception) {
+            return@withContext Result(0, 0, 0, false, false, "读取云端文件列表失败：${e.message ?: "网络错误"}")
+        }
+        val cloudIds = buildCloudIdentifiers(cloudFiles)
+        val records = dao.getCloudBackups().associateBy { it.mediaId }
+        val pending = items.filter { item ->
+            localKeysOf(item, records[item.mediaId]).none { it in cloudIds }
+        }
+        val skipped = items.size - pending.size
+        if (pending.isEmpty()) {
+            return@withContext Result(0, skipped, 0, false, false, "本地照片已全部在云端")
+        }
+
+        // 顺序解析根目录与各分类目录（云端目录可能已被删光，需要重建）
+        val folderIds = HashMap<String, String>()
+        try {
+            val rootId = client.ensureFolder("/", ROOT_FOLDER)
+            Log.i(TAG, "139 上传：根目录 $ROOT_FOLDER -> $rootId")
+            for (cat in pending.map { it.photoCategory }.distinct()) {
+                folderIds[cat.key] = client.ensureFolder(rootId, cat.label)
+                Log.i(TAG, "139 上传：分类目录 ${cat.label} -> ${folderIds[cat.key]}")
+            }
+        } catch (e: Cloud139Client.AuthExpiredException) {
+            Log.w(TAG, "139 上传：准备目录授权失效", e)
+            return@withContext Result(0, skipped, 0, false, true, "139 云盘授权已过期，请重新连接后再上传")
+        } catch (e: Exception) {
+            return@withContext Result(0, skipped, 0, false, false, "准备云盘目录失败：${e.message ?: "网络错误"}")
+        }
+
+        Log.i(TAG, "139 上传开始：待传 ${pending.size} 张，跳过 $skipped 张")
+        val done = AtomicInteger(0)
+        val uploaded = AtomicInteger(0)
+        val failed = AtomicInteger(0)
+        val cancelled = AtomicBoolean(false)
+        val authExpired = AtomicBoolean(false)
+        val firstError = AtomicReference<String?>(null)
+        val tmpDir = File(context.cacheDir, "cloud139_tmp").apply { mkdirs() }
+        val semaphore = Semaphore(CONCURRENCY)
+        onProgress(0, pending.size)
+
+        coroutineScope {
+            for (item in pending) {
+                launch(Dispatchers.IO) {
+                    semaphore.withPermit {
+                        if (authExpired.get()) return@withPermit
+                        if (isCancelled()) {
+                            cancelled.set(true)
+                            return@withPermit
+                        }
+                        val tmp = File(tmpDir, "${item.mediaId}.tmp")
+                        try {
+                            if (!privateAlbum.exportHiddenToTemp(item, tmp)) {
+                                failed.incrementAndGet()
+                                firstError.compareAndSet(null, "读取「${item.displayName}」失败")
+                                return@withPermit
+                            }
+                            val size = tmp.length()
+                            val sha = sha256File(tmp)
+                            val folderId = folderIds[item.photoCategory.key]
+                                ?: throw Cloud139Client.CloudException("缺少分类目录：${item.photoCategory.label}")
+                            var lastError: Exception? = null
+                            var result: Cloud139Client.UploadResult? = null
+                            for (attempt in 0 until 2) {
+                                if (authExpired.get() || isCancelled()) break
+                                try {
+                                    result = client.uploadFile(folderId, item.displayName, tmp, sha)
+                                    lastError = null
+                                    break
+                                } catch (e: Cloud139Client.AuthExpiredException) {
+                                    throw e
+                                } catch (e: Exception) {
+                                    lastError = e
+                                    if (attempt == 0) delay(800)
+                                }
+                            }
+                            if (result == null) throw lastError ?: Cloud139Client.CloudException("上传失败")
+                            dao.upsertCloudBackup(
+                                CloudBackupEntity(
+                                    mediaId = item.mediaId,
+                                    name = item.displayName,
+                                    size = size,
+                                    sha256 = sha,
+                                    category = item.category,
+                                    remoteFileId = result.fileId,
+                                    remoteName = result.remoteName,
+                                    backedUpAt = System.currentTimeMillis(),
+                                ),
+                            )
+                            uploaded.incrementAndGet()
+                        } catch (e: Cloud139Client.AuthExpiredException) {
+                            authExpired.set(true)
+                            firstError.compareAndSet(null, e.message ?: "139 云盘授权已失效")
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            failed.incrementAndGet()
+                            firstError.compareAndSet(null, e.message ?: "上传失败")
+                            Log.w(TAG, "139 上传失败：${item.displayName}", e)
+                        } finally {
+                            tmp.delete()
+                            val d = done.incrementAndGet()
+                            onProgress(d, pending.size)
+                        }
+                    }
+                }
+            }
+        }
+
+        val wasCancelled = (cancelled.get() || isCancelled()) && !authExpired.get()
+        val message = when {
+            authExpired.get() ->
+                "139 云盘授权已过期，请重新连接后继续（本次已传 ${uploaded.get()} 张）"
+            wasCancelled ->
+                "已停止上传：本次上传 ${uploaded.get()} 张，失败 ${failed.get()} 张"
+            failed.get() > 0 ->
+                "上传完成：成功 ${uploaded.get()} 张，失败 ${failed.get()} 张（${firstError.get() ?: "未知错误"}）"
+            else ->
+                "上传完成：上传 ${uploaded.get()} 张"
+        }
+        Result(uploaded.get(), skipped, failed.get(), wasCancelled, authExpired.get(), message)
+    }
+
+    // ---------------- 从云端下载（云端 → 本地隐私相册） ----------------
+
+    suspend fun download(
+        onProgress: (done: Int, total: Int) -> Unit,
+        isCancelled: () -> Boolean,
+    ): Result = withContext(Dispatchers.IO) {
+        val auth = store.load()
+            ?: return@withContext Result(0, 0, 0, false, false, "请先连接 139 云盘")
+        if (!privateAlbum.canWriteHiddenFiles()) {
+            return@withContext Result(0, 0, 0, false, false, "从云端下载到隐私相册需要 root 权限")
+        }
+        val items = dao.getHidden()
+        val records = dao.getCloudBackups().associateBy { it.mediaId }
+
+        val client = Cloud139Client(auth.token, onTokenRefreshed = { t, exp -> store.updateToken(t, exp) })
+        try {
+            client.prepare()
+        } catch (e: Cloud139Client.AuthExpiredException) {
+            return@withContext Result(0, 0, 0, false, true, "139 云盘授权已过期，请重新连接后再下载")
+        } catch (e: Exception) {
+            return@withContext Result(0, 0, 0, false, false, "连接 139 云盘失败：${e.message ?: "网络错误"}")
+        }
+
+        val cloudFiles = try {
+            listCloudFiles(client)
+        } catch (e: Cloud139Client.AuthExpiredException) {
+            return@withContext Result(0, 0, 0, false, true, "139 云盘授权已过期，请重新连接后再下载")
+        } catch (e: Exception) {
+            return@withContext Result(0, 0, 0, false, false, "读取云端文件列表失败：${e.message ?: "网络错误"}")
+        }
+        if (cloudFiles.isEmpty()) {
+            return@withContext Result(0, 0, 0, false, false, "云端「藏图备份」里没有可下载的照片")
+        }
+        val localIds = buildLocalIdentifiers(items, records)
+        val pending = cloudFiles.filter { cf ->
+            cloudIdentifiersOf(cf).none { it in localIds }
+        }
+        val skipped = cloudFiles.size - pending.size
+        if (pending.isEmpty()) {
+            return@withContext Result(0, skipped, 0, false, false, "云端照片都已下载到本地")
+        }
+
+        Log.i(TAG, "139 下载开始：待下载 ${pending.size} 张，跳过 $skipped 张")
+        val existingMin = items.minOfOrNull { it.mediaId } ?: 0L
+        val nextSyntheticId = AtomicLong(if (existingMin < 0) existingMin - 1 else -1L)
+        val done = AtomicInteger(0)
+        val downloaded = AtomicInteger(0)
+        val failed = AtomicInteger(0)
+        val cancelled = AtomicBoolean(false)
+        val authExpired = AtomicBoolean(false)
+        val firstError = AtomicReference<String?>(null)
+        val tmpDir = File(context.cacheDir, "cloud139_tmp").apply { mkdirs() }
+        val semaphore = Semaphore(CONCURRENCY)
+        onProgress(0, pending.size)
+
+        coroutineScope {
+            for (cf in pending) {
+                launch(Dispatchers.IO) {
+                    semaphore.withPermit {
+                        if (authExpired.get()) return@withPermit
+                        if (isCancelled()) {
+                            cancelled.set(true)
+                            return@withPermit
+                        }
+                        val tmp = File(tmpDir, "dl_${System.nanoTime()}.tmp")
+                        try {
+                            var lastError: Exception? = null
+                            var ok = false
+                            for (attempt in 0 until 2) {
+                                if (authExpired.get() || isCancelled()) break
+                                try {
+                                    client.downloadFile(cf.fileId, tmp)
+                                    ok = true
+                                    lastError = null
+                                    break
+                                } catch (e: Cloud139Client.AuthExpiredException) {
+                                    throw e
+                                } catch (e: Exception) {
+                                    lastError = e
+                                    tmp.delete()
+                                    if (attempt == 0) delay(800)
+                                }
+                            }
+                            if (!ok) throw lastError ?: Cloud139Client.CloudException("下载失败")
+                            val categoryKey = PhotoCategory.entries.firstOrNull { it.label == cf.categoryLabel }?.key
+                                ?: PhotoCategory.OTHER.key
+                            val mediaId = nextSyntheticId.getAndDecrement()
+                            val row = privateAlbum.importHiddenFromTemp(tmp, cf.categoryLabel, cf.name, categoryKey, mediaId)
+                                ?: throw Cloud139Client.CloudException("写入隐私相册失败")
+                            dao.upsertHidden(listOf(row))
+                            dao.upsertCloudBackup(
+                                CloudBackupEntity(
+                                    mediaId = row.mediaId,
+                                    name = row.displayName,
+                                    size = row.size,
+                                    sha256 = "",
+                                    category = row.category,
+                                    remoteFileId = cf.fileId,
+                                    remoteName = cf.name,
+                                    backedUpAt = System.currentTimeMillis(),
+                                ),
+                            )
+                            downloaded.incrementAndGet()
+                        } catch (e: Cloud139Client.AuthExpiredException) {
+                            authExpired.set(true)
+                            firstError.compareAndSet(null, e.message ?: "139 云盘授权已失效")
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            failed.incrementAndGet()
+                            firstError.compareAndSet(null, e.message ?: "下载失败")
+                            Log.w(TAG, "139 下载失败：${cf.name}", e)
+                        } finally {
+                            tmp.delete()
+                            val d = done.incrementAndGet()
+                            onProgress(d, pending.size)
+                        }
+                    }
+                }
+            }
+        }
+
+        val wasCancelled = (cancelled.get() || isCancelled()) && !authExpired.get()
+        val message = when {
+            authExpired.get() ->
+                "139 云盘授权已过期，请重新连接后继续（本次已下载 ${downloaded.get()} 张）"
+            wasCancelled ->
+                "已停止下载：本次下载 ${downloaded.get()} 张，失败 ${failed.get()} 张"
+            failed.get() > 0 ->
+                "下载完成：成功 ${downloaded.get()} 张，失败 ${failed.get()} 张（${firstError.get() ?: "未知错误"}）"
+            else ->
+                "下载完成：下载 ${downloaded.get()} 张"
+        }
+        Result(downloaded.get(), skipped, failed.get(), wasCancelled, authExpired.get(), message)
+    }
+
+    /**
+     * 删除这些本地照片对应的云端备份（移到 139 云盘回收站）。
+     * 优先用本地 cloud_backups 记录里的 remoteFileId 直接删除，不再先整页拉云端列表（省掉几秒）；
+     * 只有没有记录的少数照片才回退到拉列表按名称+大小匹配。
+     */
+    suspend fun deleteCloudCopies(
+        items: List<HiddenPhotoEntity>,
+        onProgress: (done: Int, total: Int) -> Unit = { _, _ -> },
+    ): CloudDeleteResult = withContext(Dispatchers.IO) {
+        if (items.isEmpty()) return@withContext CloudDeleteResult(0, 0, "")
+        val auth = store.load()
+            ?: return@withContext CloudDeleteResult(0, items.size, "未连接 139 云盘，云端备份未删除")
+        val client = Cloud139Client(auth.token, onTokenRefreshed = { t, exp -> store.updateToken(t, exp) })
+        try {
+            client.prepare()
+        } catch (e: Cloud139Client.AuthExpiredException) {
+            return@withContext CloudDeleteResult(0, items.size, "139 云盘授权已过期，云端备份未删除")
+        } catch (e: Exception) {
+            return@withContext CloudDeleteResult(0, items.size, "连接 139 云盘失败，云端备份未删除：${e.message ?: "网络错误"}")
+        }
+        val records = dao.getCloudBackups().associateBy { it.mediaId }
+        val fileIds = LinkedHashSet<String>()
+        val matchedItemIds = ArrayList<Long>()
+        val unresolved = ArrayList<HiddenPhotoEntity>()
+        for (item in items) {
+            val fid = records[item.mediaId]?.remoteFileId?.takeIf { it.isNotBlank() }
+            if (fid != null) {
+                fileIds.add(fid)
+                matchedItemIds.add(item.mediaId)
+            } else {
+                unresolved.add(item)
+            }
+        }
+        if (unresolved.isNotEmpty()) {
+            // 极少数没有本地记录的照片：只能拉一次云端列表按名称+大小匹配
+            val cloudFiles = try {
+                listCloudFiles(client)
+            } catch (e: Cloud139Client.AuthExpiredException) {
+                return@withContext CloudDeleteResult(0, items.size, "139 云盘授权已过期，云端备份未删除")
+            } catch (e: Exception) {
+                if (fileIds.isEmpty()) {
+                    return@withContext CloudDeleteResult(0, items.size, "读取云端文件列表失败，云端备份未删除：${e.message ?: "网络错误"}")
+                }
+                emptyList()
+            }
+            for (item in unresolved) {
+                val keys = localKeysOf(item, records[item.mediaId]).toSet()
+                val matched = cloudFiles.filter { cf -> cloudIdentifiersOf(cf).any { it in keys } }
+                if (matched.isNotEmpty()) {
+                    matchedItemIds.add(item.mediaId)
+                    matched.forEach { fileIds.add(it.fileId) }
+                }
+            }
+        }
+        if (fileIds.isEmpty()) {
+            return@withContext CloudDeleteResult(0, 0, "云端没有对应备份")
+        }
+        var deleted = 0
+        var failed = 0
+        var firstError: String? = null
+        var authExpired = false
+        val deletedIds = ArrayList<String>()
+        val totalFiles = fileIds.size
+        onProgress(0, totalFiles)
+        for (chunk in fileIds.toList().chunked(100)) {
+            try {
+                client.deleteFiles(chunk)
+                deleted += chunk.size
+                deletedIds.addAll(chunk)
+            } catch (e: Cloud139Client.AuthExpiredException) {
+                authExpired = true
+                failed += chunk.size
+                firstError = e.message ?: "139 云盘授权已失效"
+                Log.w(TAG, "139 云端删除授权失效", e)
+                break
+            } catch (e: Exception) {
+                failed += chunk.size
+                firstError = e.message ?: "删除失败"
+                Log.w(TAG, "139 云端删除失败", e)
+            }
+            onProgress(deleted + failed, totalFiles)
+        }
+        if (deleted > 0 && failed == 0 && matchedItemIds.isNotEmpty()) {
+            matchedItemIds.chunked(500).forEach { dao.deleteCloudBackups(it) }
+        }
+        val message = when {
+            authExpired -> "139 云盘授权已过期，云端备份未删除"
+            failed == 0 -> "已同时删除云端备份 $deleted 张"
+            deleted == 0 -> "云端备份删除失败：${firstError ?: "未知错误"}"
+            else -> "云端备份已删除 $deleted 张，$failed 张失败（${firstError ?: "未知错误"}）"
+        }
+        CloudDeleteResult(deleted, failed, message, deletedIds)
+    }
+
+    private fun sha256File(file: File): String {
+        val md = MessageDigest.getInstance("SHA-256")
+        file.inputStream().use { input ->
+            val buf = ByteArray(128 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                md.update(buf, 0, n)
+            }
+        }
+        return md.digest().joinToString("") { String.format(Locale.ROOT, "%02x", it) }
+    }
+
+    companion object {
+        private const val TAG = "CangTu"
+        const val ROOT_FOLDER = "藏图备份"
+        private const val CONCURRENCY = 4
+
+        // ---- 本地照片与云端文件的对应关系（供 UI 计数与上传/下载判断共用） ----
+
+        private fun cloudKey(label: String, name: String, size: Long): String = "n\u0001$label\u0001$name\u0001$size"
+
+        private fun fileKey(fileId: String, size: Long): String = "id\u0001$fileId\u0001$size"
+
+        /** 本地照片对应的云文件标识：分类+显示名+大小、记录里的云端名+大小、记录里的 fileId+大小 */
+        fun localKeysOf(item: HiddenPhotoEntity, record: CloudBackupEntity?): List<String> {
+            val label = item.photoCategory.label
+            val keys = ArrayList<String>(3)
+            keys.add(cloudKey(label, item.displayName, item.size))
+            record?.remoteName?.takeIf { it.isNotBlank() }?.let { rn ->
+                val k = cloudKey(label, rn, item.size)
+                if (k !in keys) keys.add(k)
+            }
+            record?.remoteFileId?.takeIf { it.isNotBlank() }?.let { fid ->
+                val k = fileKey(fid, item.size)
+                if (k !in keys) keys.add(k)
+            }
+            return keys
+        }
+
+        fun cloudIdentifiersOf(cf: CloudFile): List<String> =
+            listOf(cloudKey(cf.categoryLabel, cf.name, cf.size), fileKey(cf.fileId, cf.size))
+
+        fun buildLocalIdentifiers(items: List<HiddenPhotoEntity>, records: Map<Long, CloudBackupEntity>): Set<String> {
+            val set = HashSet<String>(items.size * 2)
+            for (item in items) set.addAll(localKeysOf(item, records[item.mediaId]))
+            return set
+        }
+
+        fun buildCloudIdentifiers(files: List<CloudFile>): Set<String> {
+            val set = HashSet<String>(files.size * 2)
+            for (f in files) set.addAll(cloudIdentifiersOf(f))
+            return set
+        }
+    }
+}

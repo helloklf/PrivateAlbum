@@ -1,5 +1,11 @@
 package com.cangtu.app.ui
 
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -15,16 +21,46 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
 import com.cangtu.app.data.PhotoCategory
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.lazy.grid.LazyGridState
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.material3.Surface
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.drawscope.Fill
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import kotlin.math.abs
 
 /** 每个分组的主题色（用于圆点/强调色） */
 val PhotoCategory.badgeColor: Color
@@ -85,11 +121,17 @@ fun CategoryBadge(category: PhotoCategory, modifier: Modifier = Modifier, large:
 }
 
 /**
- * 隐藏/恢复批量操作的进度对话框：不可取消、不可点外部/返回键关闭，
+ * 隐藏/恢复/云备份等批量操作的进度对话框：不可点外部/返回键关闭，
  * 只在操作完成后由 opProgress.active=false 收起，避免"弹窗先没了、界面干等"。
+ * 云备份（canCancel=true 且提供 onCancel）时底部显示「停止」。
  */
 @Composable
-fun OpProgressDialog(progress: OpProgress) {
+fun OpProgressDialog(
+    progress: OpProgress,
+    onCancel: (() -> Unit)? = null,
+    onBackground: (() -> Unit)? = null,
+) {
+    var stopping by remember(progress.active, progress.canCancel) { mutableStateOf(false) }
     if (!progress.active) return
     val fraction = if (progress.total > 0) {
         (progress.done.toFloat() / progress.total).coerceIn(0f, 1f)
@@ -120,6 +162,389 @@ fun OpProgressDialog(progress: OpProgress) {
                 LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
             }
         },
-        confirmButton = {},
+        confirmButton = {
+            if (progress.canCancel && onCancel != null) {
+                TextButton(
+                    onClick = {
+                        stopping = true
+                        onCancel()
+                    },
+                    enabled = !stopping,
+                ) { Text(if (stopping) "正在停止…" else "停止") }
+            }
+        },
+        dismissButton = {
+            if (progress.canCancel && !stopping && onBackground != null) {
+                TextButton(onClick = onBackground) { Text("后台进行") }
+            }
+        },
     )
+}
+
+/** 波浪线加载动画：两条正弦波浪线水平流动，用于云端统计刷新时提示 */
+@Composable
+fun WaveLoadingIndicator(
+    modifier: Modifier = Modifier,
+    color: Color = MaterialTheme.colorScheme.primary,
+) {
+    val transition = rememberInfiniteTransition(label = "wave")
+    val phase by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(durationMillis = 1100, easing = LinearEasing)),
+        label = "wave_phase",
+    )
+    Canvas(modifier.size(width = 64.dp, height = 16.dp)) {
+        val w = size.width
+        val h = size.height
+        val amp = h * 0.28f
+        val cy = h / 2f
+        val wavelength = w / 1.6f
+        fun drawWave(phaseOffset: Float, alpha: Float, ampScale: Float) {
+            val path = Path()
+            val steps = 48
+            for (i in 0..steps) {
+                val x = w * i / steps
+                val angle = (x / wavelength * 2f + phase + phaseOffset) * (2f * kotlin.math.PI.toFloat())
+                val y = cy + amp * ampScale * kotlin.math.sin(angle)
+                if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+            }
+            drawPath(
+                path = path,
+                color = color.copy(alpha = alpha),
+                style = Stroke(width = 1.8.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
+            )
+        }
+        drawWave(0f, 0.8f, 1f)
+        drawWave(0.45f, 0.35f, 0.65f)
+    }
+}
+
+/** 多选底部操作栏公共外壳：左侧 ☑全选 / 反选（图标与首页一致），右侧由调用方放操作按钮 */
+@Composable
+fun SelectionBarShell(
+    count: Int,
+    totalInView: Int,
+    onSelectAll: () -> Unit,
+    onInvert: () -> Unit,
+    actions: @Composable RowScope.() -> Unit,
+) {
+    val checkState = when {
+        count <= 0 -> CheckState.NONE
+        count >= totalInView -> CheckState.ALL
+        else -> CheckState.PARTIAL
+    }
+    Surface(tonalElevation = 3.dp, shadowElevation = 10.dp) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 6.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .clickable(onClick = onSelectAll)
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                CheckBoxGlyph(state = checkState)
+                Text("全选", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurface)
+            }
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .clickable(onClick = onInvert)
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                InvertGlyph(color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("反选", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Spacer(Modifier.weight(1f))
+            actions()
+        }
+    }
+}
+
+enum class CheckState { NONE, PARTIAL, ALL }
+
+/** 18dp 复选框图形：未选=空心圆角方框，部分选中=实心+横杠，全选=实心+对勾 */
+@Composable
+fun CheckBoxGlyph(state: CheckState) {
+    val primary = MaterialTheme.colorScheme.primary
+    val onPrimary = MaterialTheme.colorScheme.onPrimary
+    when (state) {
+        CheckState.NONE -> Canvas(Modifier.size(18.dp)) {
+            val stroke = 1.7.dp.toPx()
+            drawRoundRect(
+                color = primary.copy(alpha = 0.7f),
+                topLeft = Offset(stroke / 2, stroke / 2),
+                size = Size(size.width - stroke, size.height - stroke),
+                cornerRadius = CornerRadius(4.dp.toPx()),
+                style = Stroke(stroke),
+            )
+        }
+        CheckState.PARTIAL, CheckState.ALL -> Box(
+            modifier = Modifier.size(18.dp).clip(RoundedCornerShape(4.dp)).background(primary),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (state == CheckState.ALL) {
+                Icon(Icons.Filled.Check, contentDescription = null, tint = onPrimary, modifier = Modifier.size(13.dp))
+            } else {
+                Box(Modifier.size(width = 8.dp, height = 2.dp).clip(RoundedCornerShape(1.dp)).background(onPrimary))
+            }
+        }
+    }
+}
+
+/** 18dp 反选图形：左边实心、右边空心的圆角方块 */
+@Composable
+fun InvertGlyph(color: Color) {
+    Canvas(Modifier.size(18.dp)) {
+        val stroke = 1.6.dp.toPx()
+        val radius = CornerRadius(4.dp.toPx())
+        clipRect(right = size.width / 2f) {
+            drawRoundRect(color = color, cornerRadius = radius)
+        }
+        drawRoundRect(
+            color = color,
+            topLeft = Offset(stroke / 2, stroke / 2),
+            size = Size(size.width - stroke, size.height - stroke),
+            cornerRadius = radius,
+            style = Stroke(stroke),
+        )
+    }
+}
+
+/**
+ * 网格横向滑动框选/取消（与首页一致）：
+ * 仅在已有选中项时生效；从未选中格子开始滑=加选，从已选中格子开始滑=取消；垂直滑动仍交给列表滚动。
+ * currentKeys 需与网格 items 顺序一致，key 用 items(key = ...) 里的 key。
+ */
+@Composable
+fun <K> Modifier.gridDragSelect(
+    gridState: LazyGridState,
+    currentKeys: List<K>,
+    selected: Set<K>,
+    onSelectedChange: (Set<K>) -> Unit,
+    requireExistingSelection: Boolean = true,
+): Modifier {
+    val keysState by rememberUpdatedState(currentKeys)
+    val selectedState by rememberUpdatedState(selected)
+    val onChangeState by rememberUpdatedState(onSelectedChange)
+    val horizontalActivate = with(LocalDensity.current) { 22.dp.toPx() }
+    return this.pointerInput(gridState) {
+        val touchSlop = viewConfiguration.touchSlop
+        awaitPointerEventScope {
+            while (true) {
+                val first = awaitPointerEvent(PointerEventPass.Initial)
+                if (first.type != PointerEventType.Press) continue
+                val down = first.changes.firstOrNull() ?: continue
+                val downPos = down.position
+                val anchor = gridItemAt(gridState, downPos) ?: continue
+                val anchorKey = anchor.key ?: continue
+                val anchorIndex = anchor.index
+                val paintAdd = selectedState.none { it == anchorKey }
+                var painting = false
+                var baseSet: Set<K> = emptySet()
+                while (true) {
+                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                    val change = event.changes.firstOrNull() ?: break
+                    if (!change.pressed) break
+                    val pos = change.position
+                    val dx = abs(pos.x - downPos.x)
+                    val dy = abs(pos.y - downPos.y)
+                    if (!painting) {
+                        if (dx >= horizontalActivate && dx > dy) {
+                            if (requireExistingSelection && selectedState.isEmpty()) break
+                            painting = true
+                            baseSet = selectedState
+                        } else if (dy > touchSlop && dy > dx) {
+                            break
+                        } else {
+                            continue
+                        }
+                    }
+                    change.consume()
+                    val item = gridItemAt(gridState, pos) ?: continue
+                    val keys = rectKeys(keysState, anchorIndex, item.index, gridColumns(gridState))
+                    if (keys.isNotEmpty()) {
+                        onChangeState(if (paintAdd) baseSet + keys else baseSet - keys)
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun gridItemAt(state: LazyGridState, pos: Offset) =
+    state.layoutInfo.visibleItemsInfo.firstOrNull { item ->
+        pos.x >= item.offset.x && pos.x < item.offset.x + item.size.width &&
+            pos.y >= item.offset.y && pos.y < item.offset.y + item.size.height
+    }
+
+private fun gridColumns(state: LazyGridState): Int {
+    val visible = state.layoutInfo.visibleItemsInfo
+    if (visible.isEmpty()) return 3
+    var maxInRow = 1
+    visible.groupBy { it.offset.y }.values.forEach { row -> maxInRow = maxOf(maxInRow, row.size) }
+    return maxInRow
+}
+
+private fun <K> rectKeys(keys: List<K>, indexA: Int, indexB: Int, columns: Int): Set<K> {
+    val rowA = indexA / columns
+    val colA = indexA % columns
+    val rowB = indexB / columns
+    val colB = indexB % columns
+    val rowMin = minOf(rowA, rowB)
+    val rowMax = maxOf(rowA, rowB)
+    val colMin = minOf(colA, colB)
+    val colMax = maxOf(colA, colB)
+    val out = HashSet<K>()
+    for (r in rowMin..rowMax) {
+        for (c in colMin..colMax) {
+            val index = r * columns + c
+            if (index in keys.indices) out.add(keys[index])
+        }
+    }
+    return out
+}
+
+/** 隐私相册右上角「云备份」图标：实心云朵 + 镂空向上箭头（与首页实心设置图标风格一致） */
+@Composable
+fun CloudBackupIcon(
+    modifier: Modifier = Modifier,
+    tint: Color = MaterialTheme.colorScheme.onSurfaceVariant,
+    cutoutColor: Color = MaterialTheme.colorScheme.surfaceContainerHigh,
+) {
+    Canvas(modifier.size(24.dp)) {
+        val s = size.width / 24f
+        val cloud = Path().apply {
+            moveTo(7f * s, 19f * s)
+            lineTo(17f * s, 19f * s)
+            cubicTo(19.6f * s, 19f * s, 21.5f * s, 17f * s, 21.5f * s, 14.6f * s)
+            cubicTo(21.5f * s, 12.4f * s, 19.9f * s, 10.6f * s, 17.7f * s, 10.2f * s)
+            cubicTo(17.0f * s, 7.6f * s, 14.7f * s, 5.8f * s, 11.9f * s, 5.8f * s)
+            cubicTo(8.7f * s, 5.8f * s, 6.1f * s, 8.2f * s, 5.8f * s, 11.3f * s)
+            cubicTo(3.9f * s, 11.7f * s, 2.5f * s, 13.3f * s, 2.5f * s, 15.2f * s)
+            cubicTo(2.5f * s, 17.3f * s, 4.3f * s, 19f * s, 7f * s, 19f * s)
+            close()
+        }
+        drawPath(path = cloud, color = tint)
+        val arrowStroke = 2.1f * s
+        drawLine(
+            color = cutoutColor,
+            start = Offset(12f * s, 16.1f * s),
+            end = Offset(12f * s, 10.2f * s),
+            strokeWidth = arrowStroke,
+            cap = StrokeCap.Round,
+        )
+        val arrow = Path().apply {
+            moveTo(9.4f * s, 12.4f * s)
+            lineTo(12f * s, 9.9f * s)
+            lineTo(14.6f * s, 12.4f * s)
+        }
+        drawPath(
+            path = arrow,
+            color = cutoutColor,
+            style = Stroke(width = arrowStroke, cap = StrokeCap.Round, join = StrokeJoin.Round),
+        )
+    }
+}
+
+/** 设置菜单「隐私相册」图标：线性锁（线宽与菜单里 Check/Refresh 图标一致） */
+@Composable
+fun MenuLockIcon(
+    modifier: Modifier = Modifier,
+    tint: Color = LocalContentColor.current,
+) {
+    Canvas(modifier.size(20.dp)) {
+        val s = size.width / 24f
+        val stroke = 2.0f * s
+        val style = Stroke(width = stroke, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        val shackle = Path().apply {
+            moveTo(8.5f * s, 11f * s)
+            lineTo(8.5f * s, 8.5f * s)
+            cubicTo(8.5f * s, 6.6f * s, 10.1f * s, 5f * s, 12f * s, 5f * s)
+            cubicTo(13.9f * s, 5f * s, 15.5f * s, 6.6f * s, 15.5f * s, 8.5f * s)
+            lineTo(15.5f * s, 11f * s)
+        }
+        drawPath(shackle, tint, style = style)
+        drawRoundRect(
+            color = tint,
+            topLeft = Offset(5f * s, 11f * s),
+            size = Size(14f * s, 9f * s),
+            cornerRadius = CornerRadius(2.5f * s),
+            style = style,
+        )
+        drawCircle(color = tint, radius = 1.25f * s, center = Offset(12f * s, 15.3f * s))
+        drawLine(
+            color = tint,
+            start = Offset(12f * s, 16.1f * s),
+            end = Offset(12f * s, 17.2f * s),
+            strokeWidth = 1.6f * s,
+            cap = StrokeCap.Round,
+        )
+    }
+}
+
+/** 设置菜单「回收站」图标：线性垃圾桶（线宽与菜单里 Check/Refresh 图标一致） */
+@Composable
+fun MenuTrashIcon(
+    modifier: Modifier = Modifier,
+    tint: Color = LocalContentColor.current,
+) {
+    Canvas(modifier.size(20.dp)) {
+        val s = size.width / 24f
+        val stroke = 2.0f * s
+        val style = Stroke(width = stroke, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        drawLine(tint, Offset(4.5f * s, 7f * s), Offset(19.5f * s, 7f * s), strokeWidth = stroke, cap = StrokeCap.Round)
+        val handle = Path().apply {
+            moveTo(9.5f * s, 7f * s)
+            lineTo(9.5f * s, 5.6f * s)
+            cubicTo(9.5f * s, 5.1f * s, 9.9f * s, 4.8f * s, 10.4f * s, 4.8f * s)
+            lineTo(13.6f * s, 4.8f * s)
+            cubicTo(14.1f * s, 4.8f * s, 14.5f * s, 5.1f * s, 14.5f * s, 5.6f * s)
+            lineTo(14.5f * s, 7f * s)
+        }
+        drawPath(handle, tint, style = style)
+        val body = Path().apply {
+            moveTo(6.5f * s, 7f * s)
+            lineTo(7.35f * s, 19.1f * s)
+            cubicTo(7.42f * s, 20f * s, 8.15f * s, 20.6f * s, 9f * s, 20.6f * s)
+            lineTo(15f * s, 20.6f * s)
+            cubicTo(15.85f * s, 20.6f * s, 16.58f * s, 20f * s, 16.65f * s, 19.1f * s)
+            lineTo(17.5f * s, 7f * s)
+        }
+        drawPath(body, tint, style = style)
+        drawLine(tint, Offset(10.3f * s, 11f * s), Offset(10.55f * s, 16.8f * s), strokeWidth = 1.6f * s, cap = StrokeCap.Round)
+        drawLine(tint, Offset(13.7f * s, 11f * s), Offset(13.45f * s, 16.8f * s), strokeWidth = 1.6f * s, cap = StrokeCap.Round)
+    }
+}
+
+/** 隐私相册格子右下角的小云朵角标：表示该照片已备份到云端（淡蓝色） */
+@Composable
+fun CloudMarkIcon(
+    modifier: Modifier = Modifier,
+    tint: Color = Color(0xFFA9D3FF),
+) {
+    Canvas(modifier.size(14.dp)) {
+        val s = size.width / 24f
+        val cloud = Path().apply {
+            moveTo(7f * s, 19f * s)
+            lineTo(17f * s, 19f * s)
+            cubicTo(19.6f * s, 19f * s, 21.5f * s, 17f * s, 21.5f * s, 14.6f * s)
+            cubicTo(21.5f * s, 12.4f * s, 19.9f * s, 10.6f * s, 17.7f * s, 10.2f * s)
+            cubicTo(17.0f * s, 7.6f * s, 14.7f * s, 5.8f * s, 11.9f * s, 5.8f * s)
+            cubicTo(8.7f * s, 5.8f * s, 6.1f * s, 8.2f * s, 5.8f * s, 11.3f * s)
+            cubicTo(3.9f * s, 11.7f * s, 2.5f * s, 13.3f * s, 2.5f * s, 15.2f * s)
+            cubicTo(2.5f * s, 17.3f * s, 4.3f * s, 19f * s, 7f * s, 19f * s)
+            close()
+        }
+        drawPath(path = cloud, color = tint)
+    }
 }

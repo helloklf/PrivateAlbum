@@ -41,6 +41,14 @@ class FileMoverService : Binder() {
             reply?.writeInt(if (ok) 1 else 0)
             return true
         }
+        if (code == TRANSACTION_DELETE) {
+            data.enforceInterface(DESCRIPTOR)
+            val path = data.readString()
+            val ok = deleteFile(path)
+            reply?.writeNoException()
+            reply?.writeInt(if (ok) 1 else 0)
+            return true
+        }
         return super.onTransact(code, data, reply, flags)
     }
 
@@ -90,6 +98,17 @@ class FileMoverService : Binder() {
         }
     }
 
+    /** 删除单个隐藏文件；文件存在且删除成功返回 true */
+    private fun deleteFile(path: String?): Boolean {
+        if (path.isNullOrEmpty()) return false
+        return try {
+            val f = File(path)
+            f.exists() && f.delete()
+        } catch (e: Throwable) {
+            false
+        }
+    }
+
     private fun mkdirs(path: String?): Boolean {
         if (path.isNullOrEmpty()) return false
         return try {
@@ -105,6 +124,7 @@ class FileMoverService : Binder() {
         const val TRANSACTION_MOVE_BACK = IBinder.FIRST_CALL_TRANSACTION + 0
         const val TRANSACTION_TOUCH = IBinder.FIRST_CALL_TRANSACTION + 1
         const val TRANSACTION_MKDIRS = IBinder.FIRST_CALL_TRANSACTION + 2
+        const val TRANSACTION_DELETE = IBinder.FIRST_CALL_TRANSACTION + 3
     }
 }
 
@@ -119,6 +139,24 @@ class FileMoverProxy(private val remote: IBinder) {
             data.writeInterfaceToken(FileMoverService.DESCRIPTOR)
             data.writeString(path)
             if (!remote.transact(FileMoverService.TRANSACTION_MKDIRS, data, reply, 0)) return false
+            reply.readException()
+            reply.readInt() != 0
+        } catch (e: Throwable) {
+            false
+        } finally {
+            reply.recycle()
+            data.recycle()
+        }
+    }
+
+    /** 在特权进程里删除单个文件；成功返回 true */
+    fun delete(path: String): Boolean {
+        val data = Parcel.obtain()
+        val reply = Parcel.obtain()
+        return try {
+            data.writeInterfaceToken(FileMoverService.DESCRIPTOR)
+            data.writeString(path)
+            if (!remote.transact(FileMoverService.TRANSACTION_DELETE, data, reply, 0)) return false
             reply.readException()
             reply.readInt() != 0
         } catch (e: Throwable) {

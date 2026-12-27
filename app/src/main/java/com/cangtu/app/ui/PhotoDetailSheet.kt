@@ -447,7 +447,7 @@ private fun sharePhoto(context: Context, uriString: String) {
 }
 
 /** 调起系统设为壁纸界面 */
-private fun setAsWallpaper(context: Context, uriString: String) {
+internal fun setAsWallpaper(context: Context, uriString: String) {
     try {
         val uri = Uri.parse(uriString)
         val intent = Intent(Intent.ACTION_ATTACH_DATA).apply {
