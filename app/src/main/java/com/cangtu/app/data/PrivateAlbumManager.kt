@@ -33,16 +33,20 @@ import kotlin.math.roundToInt
 /**
  * 隐私相册（无 root、无 shell，纯 Android API）：
  *
- * - 隐藏：`MediaStore.createWriteRequest` 拿到系统写授权后，`update(RELATIVE_PATH)` 把照片挪进
- *   `Pictures/.PrivateAlbum/<分类>/`。以 "." 开头的目录媒体库不索引，移动完成后该条记录会自动从
- *   MediaStore 消失（其他 App 的相册/选图器都看不到）。重名我们自己按 "name (1).ext" 顺延，
- *   与 MediaProvider 的自动改名规则一致。
+ * - 隐藏（优先，有 root / Shizuku / 已授权 Pictures 目录时）：先把原图**复制**进
+ *   `Pictures/.PrivateAlbum/<分类>/<sha256>.<ext>`，再由界面用 `MediaStore.createTrashRequest`
+ *   走系统「移入回收站」确认把原图删掉，让系统/云同步看到一次正常的删除，避免小米等系统云相册
+ *   误以为"本地还没同步下来"又把原图拉回来；用户取消回收站确认时回滚已复制的文件。
+ * - 隐藏（兜底，无 root/Shizuku/SAF 时）：`MediaStore.createWriteRequest` 拿到系统写授权后，
+ *   `update(RELATIVE_PATH)` 直接把照片挪进 `Pictures/.PrivateAlbum/<分类>/`。以 "." 开头的目录
+ *   媒体库不索引，移动完成后该条记录会自动从 MediaStore 消失（其他 App 的相册/选图器都看不到）。
+ *   重名我们自己按 "name (1).ext" 顺延，与 MediaProvider 的自动改名规则一致。
  * - 恢复：需要用户一次性用 SAF 授权 `Pictures` 目录（只为读取隐藏目录里的原文件）；
  *   恢复时把文件内容读出来，通过 MediaStore 插回原目录（Pictures/DCIM/Download 等标准相册目录），
  *   再删掉隐藏文件。原目录是根目录自建相册（如 /sdcard/QQ）的，回退恢复到 Pictures/。
  * - 预览图：网格/详情显示 App 私有目录里的 800px 预览（隐藏后 App 无法按路径读隐藏文件）。
  */
-private enum class HideMoveMode { ROOT, SHIZUKU, MEDIASTORE }
+internal enum class HideMoveMode { ROOT, SHIZUKU, MEDIASTORE, SAF }
 
 /** 隐藏一张照片的计划；sha256 / hashName 在并发计算内容哈希后填上 */
 private data class HidePlan(
@@ -75,6 +79,32 @@ class PrivateAlbumManager(
         val needsSafForNomedia: Boolean = false,
         /** 本次操作成功处理的条目（恢复成功/删除成功的原记录），用于同步删除云端备份 */
         val succeededItems: List<HiddenPhotoEntity> = emptyList(),
+    )
+
+    /**
+     * 隐藏第一步（复制到隐私相册）完成、等待系统「移入回收站」确认的会话。
+     * 确认后调用 [approveHideCopy] 落库；取消则调用 [discardHideCopy] 删除本次复制的文件与预览图。
+     */
+    class PendingHideCopy internal constructor(
+        internal val mode: HideMoveMode,
+        internal val rows: List<HiddenPhotoEntity>,
+        internal val copiedPaths: List<String>,
+        internal val copiedSafUris: List<Uri>,
+        internal val previewIds: List<Long>,
+        /** 复制成功 + 被合并的重复照片 id，确认后统一交给系统移入回收站并删除主相册记录 */
+        val trashIds: List<Long>,
+        /** 被合并（同内容已有一份隐藏文件）的张数 */
+        val merged: Int,
+        /** 失败张数（含发起前就已失效跳过的） */
+        val failed: Int,
+        val skippedInvalid: Int,
+    ) {
+        val movedCount: Int get() = rows.size + merged
+    }
+
+    data class HidePrepareResult(
+        val pending: PendingHideCopy?,
+        val error: String? = null,
     )
 
     // ---------------- 预览图 ----------------
@@ -384,7 +414,7 @@ class PrivateAlbumManager(
             val pendingIds = ArrayList<Long>()
             val flushMutex = Mutex()
             val movedSrcPaths = Collections.synchronizedList(ArrayList<String>())
-            // 被合并掉的重复源文件 id，收尾时一并确认媒体库记录已清除
+            // 被合并掉的重复源文件 id：收尾时确认媒体库记录已清除，并从主相册表删除对应分析记录
             val mergedIds = Collections.synchronizedList(ArrayList<Long>())
 
             suspend fun flushPending(force: Boolean) {
@@ -643,6 +673,8 @@ class PrivateAlbumManager(
                     }
                     flushPending(true)
                 }
+                // SAF 只用于新流程 prepareHideCopy，旧 hide() 不会走到这里
+                HideMoveMode.SAF -> {}
             }
 
             if (rows.isNotEmpty() || mergedIds.isNotEmpty()) {
@@ -689,6 +721,9 @@ class PrivateAlbumManager(
                 }
             }
             failed = failedCount.get()
+            // 被合并掉的重复照片源文件已移除，同步从主相册表删掉分析记录，首页列表才会立刻消失
+            val mergedIdList = mergedIds.toList()
+            if (mergedIdList.isNotEmpty()) mergedIdList.chunked(500).forEach { dao.deleteByIds(it) }
         }
         val fileRows = rows.size
         val merged = mergedCount.get()
@@ -704,6 +739,418 @@ class PrivateAlbumManager(
             else -> "已隐藏 $moved 张到隐私相册"
         }
         return OpResult(moved, failed, message, needsSafForNomedia = nomediaFailed > 0)
+    }
+
+    // ---------------- 隐藏（先复制到隐私相册，再由系统移入回收站） ----------------
+
+    /** 是否具备「先复制再走系统回收站」的隐藏能力：有 root / Shizuku / 已授权 Pictures 目录 */
+    fun canCopyThenTrash(): Boolean =
+        RootHelper.peek() == true || ShizukuHelper.canUse() || savedTreeUri() != null
+
+    /**
+     * 隐藏第一步：只把选中的照片**复制**进隐私相册（不删除原图），完成后由调用方请求系统
+     * 「移入回收站」确认。直接移动会被小米等系统的云相册误判为"本地没同步下来"而重新拉回，
+     * 走系统回收站则是一次正常删除，云同步会跟着删。
+     */
+    suspend fun prepareHideCopy(
+        ids: List<Long>,
+        skippedInvalid: Int = 0,
+        onProgress: (done: Int, total: Int) -> Unit = { _, _ -> },
+    ): HidePrepareResult {
+        if (ids.isEmpty()) return HidePrepareResult(null, "没有选中照片")
+        val isVivo = isVivoLike()
+        val hasRoot = RootHelper.peek() == true
+        val hasShizuku = !hasRoot && ShizukuHelper.canUse()
+        // vivo 的媒体服务会改写隐藏目录、遇到同名旧记录还会丢失记录，vivo 上强制用 root/Shizuku
+        if (isVivo && !hasRoot && !hasShizuku) {
+            return HidePrepareResult(null, "vivo 系统需要给藏图 root 或 Shizuku 权限才能安全隐藏照片")
+        }
+        val mode = when {
+            hasRoot -> HideMoveMode.ROOT
+            hasShizuku -> HideMoveMode.SHIZUKU
+            savedTreeUri() != null -> HideMoveMode.SAF
+            else -> return HidePrepareResult(null, "隐藏需要 root、Shizuku 或先授权 Pictures 目录")
+        }
+        android.util.Log.i("CangTu", "prepareHideCopy 开始：${ids.size} 张，方式=$mode，vivo=$isVivo")
+        return withContext(Dispatchers.IO) {
+            val photoMap = dao.getAll().associateBy { it.mediaId }
+            // 隐私相册里已占用的文件名（数据库记录 + 目录里实际残留的文件）：哈希命名后按文件名全局去重
+            val takenNames = HashMap<String, MutableSet<String>>()
+            dao.getHidden().forEach { h ->
+                val rel = h.hiddenPath.removePrefix(ROOT_PREFIX)
+                val dir = rel.substringBeforeLast('/', "")
+                val name = rel.substringAfterLast('/')
+                if (dir.isNotEmpty() && name.isNotEmpty()) takenNames.getOrPut(dir) { HashSet() }.add(name)
+            }
+            collectExistingHiddenNames(takenNames)
+            val existingNames: MutableSet<String> = Collections.synchronizedSet(HashSet())
+            takenNames.values.forEach { existingNames.addAll(it) }
+
+            val now = System.currentTimeMillis()
+            var failed = skippedInvalid
+            val plans = ArrayList<HidePlan>(ids.size)
+            // 第一步：查原信息（顺序、轻量）
+            for (id in ids) {
+                val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+                var relPath = ""
+                var name = ""
+                var size = 0L
+                var dateModified = 0L
+                var mime = ""
+                try {
+                    context.contentResolver.query(
+                        uri,
+                        arrayOf(
+                            MediaStore.MediaColumns.RELATIVE_PATH,
+                            MediaStore.MediaColumns.DISPLAY_NAME,
+                            MediaStore.MediaColumns.SIZE,
+                            MediaStore.MediaColumns.DATE_MODIFIED,
+                            MediaStore.MediaColumns.MIME_TYPE,
+                        ),
+                        null, null, null,
+                    )?.use { c ->
+                        if (c.moveToFirst()) {
+                            relPath = c.getString(0) ?: ""
+                            name = c.getString(1) ?: ""
+                            size = c.getLong(2)
+                            dateModified = c.getLong(3) * 1000L
+                            mime = c.getString(4) ?: ""
+                        }
+                    }
+                } catch (e: Exception) {
+                    android.util.Log.w("CangTu", "prepareHideCopy 查询原信息失败 id=$id: $e")
+                }
+                if (name.isEmpty()) {
+                    android.util.Log.w("CangTu", "prepareHideCopy 原信息为空 id=$id rel=$relPath name=$name")
+                    failed++
+                    continue
+                }
+                val category = photoMap[id]?.effectiveCategory ?: PhotoCategory.OTHER
+                val targetRelNoSlash = "$HIDDEN_ROOT_REL/${category.label}"
+                plans += HidePlan(id, uri, relPath, name, size, dateModified, category, targetRelNoSlash, mime)
+            }
+
+            val total = plans.size
+            val failedCount = AtomicInteger(failed)
+            val finished = AtomicInteger(0)
+            onProgress(0, total)
+            val semaphore = Semaphore(6)
+
+            fun srcPathOf(plan: HidePlan): String = "$ROOT_PREFIX${plan.originalRelPath}${plan.originalName}"
+
+            // 并发生成预览图 + 计算内容哈希与扩展名（隐藏副本按 <sha256>.<扩展名> 命名）
+            if (total > 0) {
+                coroutineScope {
+                    for (plan in plans) {
+                        launch {
+                            semaphore.withPermit {
+                                runCatching { generatePreviewFromUri(plan.id) }
+                                val h = runCatching {
+                                    HashName.hashMedia(context, plan.uri, srcPathOf(plan), plan.originalName, plan.mime)
+                                }.getOrNull()
+                                if (h != null) {
+                                    plan.sha256 = h.sha256
+                                    plan.hashName = HashName.fileName(h.sha256, h.ext)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            val previewIds = plans.map { it.id }
+
+            // 按哈希文件名分组：同一内容只保留一份隐藏文件（已存在的或本批第一张复制成功的），其余原图按重复合并
+            val groups = LinkedHashMap<String, MutableList<HidePlan>>()
+            for (plan in plans) {
+                val hashName = plan.hashName
+                if (plan.sha256 == null || hashName == null) {
+                    failedCount.incrementAndGet()
+                    finished.incrementAndGet()
+                    onProgress(finished.get(), total)
+                    android.util.Log.w("CangTu", "prepareHideCopy 计算哈希失败 id=${plan.id} name=${plan.originalName}")
+                } else {
+                    groups.getOrPut(hashName) { ArrayList() }.add(plan)
+                }
+            }
+
+            val rows = Collections.synchronizedList(ArrayList<HiddenPhotoEntity>())
+            val trashIds = Collections.synchronizedList(ArrayList<Long>())
+            val copiedPaths = Collections.synchronizedList(ArrayList<String>())
+            val copiedSafUris = Collections.synchronizedList(ArrayList<Uri>())
+            val mergedCount = AtomicInteger(0)
+
+            fun hiddenRowOf(plan: HidePlan, actualRel: String, actualName: String) = HiddenPhotoEntity(
+                hiddenPath = "$ROOT_PREFIX$actualRel/$actualName",
+                originalPath = "$ROOT_PREFIX${plan.originalRelPath}${plan.originalName}",
+                // 隐藏文件本身叫 <sha256>.<扩展名>，展示与恢复仍沿用原文件名
+                displayName = plan.originalName,
+                category = plan.category.key,
+                mediaId = plan.id,
+                size = plan.size,
+                dateModified = plan.dateModified,
+                hiddenAt = now,
+            )
+
+            when (mode) {
+                HideMoveMode.ROOT -> {
+                    val dotRoot = "$ROOT_PREFIX$HIDDEN_ROOT_REL"
+                    runCatching {
+                        RootHelper.run(
+                            "mkdir -p ${shQuote(dotRoot)}",
+                            "touch ${shQuote("$dotRoot/.nomedia")}",
+                        )
+                    }
+                    coroutineScope {
+                        for ((hashName, group) in groups) {
+                            launch {
+                                semaphore.withPermit {
+                                    var ownerDone = existingNames.contains(hashName)
+                                    var existing = ownerDone
+                                    for (plan in group) {
+                                        try {
+                                            if (ownerDone || existing) {
+                                                // 同内容隐藏文件已存在：不复制，原图直接交给回收站（合并）
+                                                mergedCount.incrementAndGet()
+                                                trashIds.add(plan.id)
+                                            } else {
+                                                val srcPath = srcPathOf(plan)
+                                                val dstDir = "$ROOT_PREFIX${plan.targetRelNoSlash}"
+                                                val dstPath = "$dstDir/$hashName"
+                                                val res = try {
+                                                    RootHelper.run(
+                                                        "if [ -e ${shQuote(dstPath)} ]; then echo __EXISTS__; " +
+                                                            "elif mkdir -p ${shQuote(dstDir)} && cp ${shQuote(srcPath)} ${shQuote(dstPath)} && chmod 644 ${shQuote(dstPath)}; then echo __COPIED__; fi",
+                                                    )
+                                                } catch (e: Exception) {
+                                                    android.util.Log.w("CangTu", "prepareHideCopy root cp 失败 id=${plan.id}: $e", e)
+                                                    null
+                                                }
+                                                val out = res?.second.orEmpty()
+                                                when {
+                                                    out.contains("__COPIED__") -> {
+                                                        rows += hiddenRowOf(plan, plan.targetRelNoSlash, hashName)
+                                                        copiedPaths += dstPath
+                                                        trashIds += plan.id
+                                                        ownerDone = true
+                                                        existingNames.add(hashName)
+                                                    }
+                                                    out.contains("__EXISTS__") -> {
+                                                        // 目标已有同哈希文件（内容相同）：原图按重复合并
+                                                        existing = true
+                                                        existingNames.add(hashName)
+                                                        mergedCount.incrementAndGet()
+                                                        trashIds += plan.id
+                                                    }
+                                                    else -> {
+                                                        android.util.Log.w("CangTu", "prepareHideCopy root cp 未成功 id=${plan.id} src=$srcPath dst=$dstPath out=$out")
+                                                        failedCount.incrementAndGet()
+                                                    }
+                                                }
+                                            }
+                                        } finally {
+                                            onProgress(finished.incrementAndGet(), total)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                HideMoveMode.SHIZUKU -> {
+                    // 只绑定一次 UserService，顺序复制（特权进程里读原文件、写隐藏目录）
+                    val processedCount = AtomicInteger(0)
+                    val bound = ShizukuHelper.runWithMover(timeoutMs = 20_000) { mover ->
+                        for ((hashName, group) in groups) {
+                            var ownerDone = existingNames.contains(hashName)
+                            var existing = ownerDone
+                            for (plan in group) {
+                                try {
+                                    if (ownerDone || existing) {
+                                        mergedCount.incrementAndGet()
+                                        trashIds += plan.id
+                                    } else {
+                                        val dstDir = "$ROOT_PREFIX${plan.targetRelNoSlash}"
+                                        val dstPath = "$dstDir/$hashName"
+                                        val copied = try {
+                                            mover.copy(srcPathOf(plan), dstPath)
+                                        } catch (_: Exception) {
+                                            false
+                                        }
+                                        if (copied) {
+                                            rows += hiddenRowOf(plan, plan.targetRelNoSlash, hashName)
+                                            copiedPaths += dstPath
+                                            trashIds += plan.id
+                                            ownerDone = true
+                                            existingNames.add(hashName)
+                                        } else {
+                                            failedCount.incrementAndGet()
+                                        }
+                                    }
+                                } finally {
+                                    processedCount.incrementAndGet()
+                                    onProgress(finished.incrementAndGet(), total)
+                                }
+                            }
+                        }
+                        true
+                    }
+                    if (bound != true) {
+                        val remaining = groups.values.sumOf { it.size } - processedCount.get()
+                        if (remaining > 0) {
+                            failedCount.addAndGet(remaining)
+                            finished.addAndGet(remaining)
+                            onProgress(finished.get().coerceAtMost(total), total)
+                        }
+                    }
+                }
+
+                HideMoveMode.SAF -> {
+                    // 没有 root/Shizuku 但已授权 Pictures 目录：通过 SAF 在隐藏目录创建文件并写入原图内容
+                    for ((hashName, group) in groups) {
+                        var ownerDone = existingNames.contains(hashName)
+                        var existing = ownerDone
+                        for (plan in group) {
+                            try {
+                                if (ownerDone || existing) {
+                                    mergedCount.incrementAndGet()
+                                    trashIds += plan.id
+                                } else {
+                                    val written = copyViaSaf(plan.uri, plan.targetRelNoSlash, hashName)
+                                    if (written != null) {
+                                        val (actualRel, actualName, docUri) = written
+                                        rows += hiddenRowOf(plan, actualRel, actualName)
+                                        copiedPaths += "$ROOT_PREFIX$actualRel/$actualName"
+                                        copiedSafUris += docUri
+                                        trashIds += plan.id
+                                        ownerDone = true
+                                        existingNames.add(hashName)
+                                    } else {
+                                        failedCount.incrementAndGet()
+                                    }
+                                }
+                            } finally {
+                                onProgress(finished.incrementAndGet(), total)
+                            }
+                        }
+                    }
+                }
+
+                else -> {}
+            }
+
+            // 补 .nomedia（root/Shizuku/SAF 任一可用即可），失败不阻塞隐藏
+            if (rows.isNotEmpty()) {
+                val roots = rows.map { it.hiddenPath.substringBeforeLast('/').substringBeforeLast('/') }.toSet()
+                runCatching { ensureNomediaInAny(roots) }
+            }
+
+            val failedTotal = failedCount.get()
+            val pending = PendingHideCopy(
+                mode = mode,
+                rows = rows.toList(),
+                copiedPaths = copiedPaths.toList(),
+                copiedSafUris = copiedSafUris.toList(),
+                previewIds = previewIds,
+                trashIds = trashIds.toList(),
+                merged = mergedCount.get(),
+                failed = failedTotal,
+                skippedInvalid = skippedInvalid,
+            )
+            HidePrepareResult(
+                pending = pending,
+                error = if (pending.trashIds.isEmpty()) "隐藏失败：$failedTotal 张照片无法复制到隐私相册" else null,
+            )
+        }
+    }
+
+    /** 隐藏第二步（系统确认把原图移入回收站后）：写入隐私相册记录并从首页照片表删除这些记录 */
+    suspend fun approveHideCopy(pending: PendingHideCopy): OpResult = withContext(Dispatchers.IO) {
+        try {
+            dao.commitHidden(pending.rows, pending.trashIds)
+        } catch (e: Exception) {
+            android.util.Log.w("CangTu", "approveHideCopy 落库失败: $e", e)
+            return@withContext OpResult(0, pending.trashIds.size, "隐藏失败：写入隐私相册记录失败（原图已移入系统回收站）")
+        }
+        if (pending.rows.isNotEmpty()) markDirsReady()
+        val moved = pending.rows.size + pending.merged
+        val failed = pending.failed
+        val mergedNote = if (pending.merged > 0) "（其中 ${pending.merged} 张与已有照片相同，已合并）" else ""
+        val message = when {
+            moved == 0 -> "隐藏失败：$failed 张照片无法复制到隐私相册"
+            failed > 0 -> "已隐藏 $moved 张$mergedNote，$failed 张失败"
+            pending.rows.isEmpty() -> "已合并 $moved 张与隐私相册中相同的照片"
+            pending.merged > 0 -> "已隐藏 $moved 张$mergedNote"
+            else -> "已隐藏 $moved 张到隐私相册（原图已移入系统回收站）"
+        }
+        OpResult(moved, failed, message)
+    }
+
+    /** 隐藏取消/失败回滚：删除本次复制进隐私相册的文件和预览图（原图未动） */
+    suspend fun discardHideCopy(pending: PendingHideCopy) = withContext(Dispatchers.IO) {
+        when (pending.mode) {
+            HideMoveMode.ROOT -> {
+                pending.copiedPaths.chunked(100).forEach { chunk ->
+                    runCatching { RootHelper.run("rm -f " + chunk.joinToString(" ") { shQuote(it) }) }
+                }
+            }
+            HideMoveMode.SHIZUKU -> {
+                if (pending.copiedPaths.isNotEmpty()) {
+                    runCatching {
+                        ShizukuHelper.runWithMover(timeoutMs = 20_000) { mover ->
+                            pending.copiedPaths.forEach { mover.delete(it) }
+                            true
+                        }
+                    }
+                }
+            }
+            HideMoveMode.SAF -> {
+                pending.copiedSafUris.forEach { uri ->
+                    runCatching { DocumentsContract.deleteDocument(context.contentResolver, uri) }
+                }
+            }
+            else -> {}
+        }
+        pending.previewIds.forEach { id -> runCatching { previewFile(id).delete() } }
+    }
+
+    /** 通过已授权的 Pictures 目录（SAF）复制原图为隐藏文件；返回 (相对目录, 实际文件名, 文档 URI) */
+    private fun copyViaSaf(uri: Uri, dirRel: String, hashName: String): Triple<String, String, Uri>? {
+        val tree = savedTreeUri() ?: return null
+        val resolver = context.contentResolver
+        val ext = HashName.extFromName(hashName) ?: "jpg"
+        val mime = MIME_BY_EXT[ext] ?: "image/*"
+        val created: Uri = try {
+            synchronized(safWriteLock) {
+                val dirUri = safEnsureDir(tree, dirRel) ?: return null
+                if (hashName in safChildNames(tree, dirRel)) return null
+                DocumentsContract.createDocument(resolver, dirUri, mime, hashName)
+            }
+        } catch (e: Exception) {
+            android.util.Log.w("CangTu", "copyViaSaf 创建隐藏文件失败：$dirRel/$hashName", e)
+            null
+        } ?: return null
+        val copied = try {
+            val ins = resolver.openInputStream(uri) ?: throw IllegalStateException("无法读取原图")
+            ins.use { input ->
+                resolver.openOutputStream(created, "w")?.use { out -> input.copyTo(out) }
+                    ?: throw IllegalStateException("无法写入隐藏文件")
+            }
+            true
+        } catch (e: Exception) {
+            android.util.Log.w("CangTu", "copyViaSaf 写入隐藏文件失败：$dirRel/$hashName", e)
+            false
+        }
+        if (!copied) {
+            runCatching { DocumentsContract.deleteDocument(resolver, created) }
+            return null
+        }
+        val docId = runCatching { DocumentsContract.getDocumentId(created) }.getOrNull()
+        val actualPath = docId?.removePrefix("primary:")?.takeIf { it.isNotEmpty() && !it.startsWith("raw:") }
+            ?: "$dirRel/$hashName"
+        val actualRel = actualPath.substringBeforeLast('/', dirRel)
+        val actualName = actualPath.substringAfterLast('/')
+        return Triple(actualRel, actualName, created)
     }
 
     /** 查询这些 mediaId 是否仍在 MediaStore 索引里；返回 id → (RELATIVE_PATH, DISPLAY_NAME) */

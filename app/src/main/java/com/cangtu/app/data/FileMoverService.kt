@@ -11,6 +11,7 @@ import java.io.File
  *   transaction MOVE_BACK：入参 (hiddenPath, originalPath) → 返回最终落盘路径或 null。
  *   transaction TOUCH：入参 (path) → 父目录存在时创建空文件（用于写 .nomedia），返回是否成功。
  *   transaction MKDIRS：入参 (path) → 逐级创建目录，返回是否成功。
+ *   transaction COPY：入参 (srcPath, dstPath) → 复制文件（自动建父目录，目标已存在则失败），返回是否成功。
  * 方法体是纯 Kotlin File API，不涉及 shell 命令。
  */
 class FileMoverService : Binder() {
@@ -45,6 +46,15 @@ class FileMoverService : Binder() {
             data.enforceInterface(DESCRIPTOR)
             val path = data.readString()
             val ok = deleteFile(path)
+            reply?.writeNoException()
+            reply?.writeInt(if (ok) 1 else 0)
+            return true
+        }
+        if (code == TRANSACTION_COPY) {
+            data.enforceInterface(DESCRIPTOR)
+            val srcPath = data.readString()
+            val dstPath = data.readString()
+            val ok = copyFile(srcPath, dstPath)
             reply?.writeNoException()
             reply?.writeInt(if (ok) 1 else 0)
             return true
@@ -119,12 +129,33 @@ class FileMoverService : Binder() {
         }
     }
 
+    /** 复制文件到 dstPath（自动创建父目录；目标已存在则失败），失败时清理半成品 */
+    private fun copyFile(srcPath: String?, dstPath: String?): Boolean {
+        if (srcPath.isNullOrEmpty() || dstPath.isNullOrEmpty()) return false
+        return try {
+            val src = File(srcPath)
+            if (!src.isFile) return false
+            val dst = File(dstPath)
+            val dir = dst.parentFile ?: return false
+            if (!dir.exists() && !dir.mkdirs()) return false
+            if (dst.exists()) return false
+            src.inputStream().use { input ->
+                dst.outputStream().use { out -> input.copyTo(out) }
+            }
+            true
+        } catch (e: Throwable) {
+            runCatching { File(dstPath).delete() }
+            false
+        }
+    }
+
     companion object {
         const val DESCRIPTOR = "com.cangtu.app.IFileMover"
         const val TRANSACTION_MOVE_BACK = IBinder.FIRST_CALL_TRANSACTION + 0
         const val TRANSACTION_TOUCH = IBinder.FIRST_CALL_TRANSACTION + 1
         const val TRANSACTION_MKDIRS = IBinder.FIRST_CALL_TRANSACTION + 2
         const val TRANSACTION_DELETE = IBinder.FIRST_CALL_TRANSACTION + 3
+        const val TRANSACTION_COPY = IBinder.FIRST_CALL_TRANSACTION + 4
     }
 }
 
@@ -175,6 +206,25 @@ class FileMoverProxy(private val remote: IBinder) {
             data.writeInterfaceToken(FileMoverService.DESCRIPTOR)
             data.writeString(path)
             if (!remote.transact(FileMoverService.TRANSACTION_TOUCH, data, reply, 0)) return false
+            reply.readException()
+            reply.readInt() != 0
+        } catch (e: Throwable) {
+            false
+        } finally {
+            reply.recycle()
+            data.recycle()
+        }
+    }
+
+    /** 在特权进程里把 srcPath 复制到 dstPath（目标已存在则失败）；成功返回 true */
+    fun copy(srcPath: String, dstPath: String): Boolean {
+        val data = Parcel.obtain()
+        val reply = Parcel.obtain()
+        return try {
+            data.writeInterfaceToken(FileMoverService.DESCRIPTOR)
+            data.writeString(srcPath)
+            data.writeString(dstPath)
+            if (!remote.transact(FileMoverService.TRANSACTION_COPY, data, reply, 0)) return false
             reply.readException()
             reply.readInt() != 0
         } catch (e: Throwable) {

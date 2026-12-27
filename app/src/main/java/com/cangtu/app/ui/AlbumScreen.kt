@@ -44,7 +44,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
@@ -137,6 +136,14 @@ private fun sortAlbumPhotos(items: List<PhotoEntity>, sort: AlbumSort, descendin
     return items.sortedWith(directed.thenBy { it.mediaId })
 }
 
+/** 「回收空间」时展示待清理照片的总大小 */
+private fun formatCleanupSize(bytes: Long): String = when {
+    bytes >= 1024L * 1024L * 1024L -> String.format(Locale.US, "%.2f GB", bytes / 1024f / 1024f / 1024f)
+    bytes >= 1024L * 1024L -> String.format(Locale.US, "%.1f MB", bytes / 1024f / 1024f)
+    bytes >= 1024L -> String.format(Locale.US, "%.0f KB", bytes / 1024f)
+    else -> "$bytes B"
+}
+
 /** Set<Long> 的 rememberSaveable 保存器 */
 private val SelectedIdsSaver = listSaver<Set<Long>, Long>(
     save = { it.toList() },
@@ -176,6 +183,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
     val photos by vm.photos.collectAsStateWithLifecycle()
     val progress by vm.progress.collectAsStateWithLifecycle()
     val opProgress by vm.opProgress.collectAsStateWithLifecycle()
+    val cloudAuth by vm.cloudAuth.collectAsStateWithLifecycle()
 
     var hasFull by remember { mutableStateOf(PermissionUtil.hasFullAccess(context)) }
     var hasPartial by remember { mutableStateOf(PermissionUtil.hasPartialAccess(context)) }
@@ -212,6 +220,9 @@ fun AlbumScreen(vm: AlbumViewModel) {
     // 打开详情时冻结的浏览序列（当前筛选结果的 id 顺序），用于详情弹窗左右横滑切换上一张/下一张
     var detailIds by remember { mutableStateOf<List<Long>>(emptyList()) }
     var showRescanDialog by remember { mutableStateOf(false) }
+    // 「回收空间」比对结果：待清理的照片 id 与总大小（ids 为空表示没有待清理项）
+    var cleanupIds by remember { mutableStateOf<List<Long>>(emptyList()) }
+    var cleanupBytes by remember { mutableStateOf(0L) }
     var showMenu by remember { mutableStateOf(false) }
     // 设置项"精准匹配"：更严格的分组——只有分组匹配度 100% 的照片留在原分组，其余归入"其它"；
     // 纯本地计算已有结果，不重新扫描。持久化保存
@@ -261,7 +272,41 @@ fun AlbumScreen(vm: AlbumViewModel) {
         }
     }
 
+    // 复制阶段完成后，等待系统「移入回收站」确认弹窗返回
+    val trashLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
+        android.util.Log.i("CangTu", "trashLauncher result=${result.resultCode}")
+        if (result.resultCode == Activity.RESULT_OK) {
+            vm.completeHideCopy { moved, msg ->
+                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                if (moved > 0) selectedIds = emptySet()
+            }
+        } else {
+            vm.cancelHideCopy()
+            Toast.makeText(context, "已取消隐藏", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     fun launchHide(ids: List<Long>) {
+        // 推荐流程：先复制到隐私相册，再让原图走系统回收站（正常删除，避免系统云相册误判后把原图拉回来）
+        if (vm.canCopyThenTrashHide()) {
+            vm.prepareHideCopy(
+                ids = ids,
+                onSystemTrashConfirm = { sender, skipped ->
+                    if (skipped > 0) {
+                        Toast.makeText(context, "$skipped 张照片已不存在或无法访问，已跳过，继续隐藏其余照片", Toast.LENGTH_LONG).show()
+                    }
+                    try {
+                        trashLauncher.launch(IntentSenderRequest.Builder(sender).build())
+                    } catch (e: Exception) {
+                        vm.cancelHideCopy()
+                        Toast.makeText(context, "无法打开系统回收站确认弹窗", Toast.LENGTH_SHORT).show()
+                    }
+                },
+                onError = { msg -> Toast.makeText(context, msg, Toast.LENGTH_LONG).show() },
+            )
+            return
+        }
+        // 兜底流程（无 root / Shizuku / SAF）：系统写授权后通过 MediaStore 直接移动
         vm.requestHide(
             ids = ids,
             onSystemConfirm = { sender, validIds, skipped ->
@@ -439,6 +484,59 @@ fun AlbumScreen(vm: AlbumViewModel) {
                                     modifier = Modifier.width(228.dp),
                                 ) {
                                     MenuAction(
+                                        title = "隐私相册",
+                                        subtitle = "查看/恢复隐藏的图片",
+                                        icon = { MenuLockIcon() },
+                                        onClick = {
+                                            showMenu = false
+                                            showPrivateAlbum = true
+                                        },
+                                    )
+                                    HorizontalDivider(
+                                        modifier = Modifier.padding(horizontal = 16.dp),
+                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                                    )
+                                    MenuAction(
+                                        title = "回收站",
+                                        subtitle = "恢复或彻底删除照片",
+                                        icon = { MenuTrashIcon() },
+                                        onClick = {
+                                            showMenu = false
+                                            showRecycleBin = true
+                                        },
+                                    )
+                                    HorizontalDivider(
+                                        modifier = Modifier.padding(horizontal = 16.dp),
+                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                                    )
+                                    MenuAction(
+                                        title = "回收空间",
+                                        subtitle = "删除云盘已有副本的照片",
+                                        icon = { MenuBroomIcon() },
+                                        enabled = !opProgress.active,
+                                        onClick = {
+                                            showMenu = false
+                                            if (cloudAuth == null) {
+                                                Toast.makeText(context, "请先连接中移云盘，才能比对云端副本", Toast.LENGTH_SHORT).show()
+                                            } else {
+                                                vm.scanCloudBackedUpPhotos(photos) { r ->
+                                                    when {
+                                                        r.error != null -> Toast.makeText(context, r.error, Toast.LENGTH_LONG).show()
+                                                        r.ids.isEmpty() -> Toast.makeText(context, "没有找到云盘已有副本的照片", Toast.LENGTH_SHORT).show()
+                                                        else -> {
+                                                            cleanupIds = r.ids
+                                                            cleanupBytes = r.totalBytes
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        },
+                                    )
+                                    HorizontalDivider(
+                                        modifier = Modifier.padding(horizontal = 16.dp),
+                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                                    )
+                                    MenuAction(
                                         title = "精准匹配",
                                         subtitle = "更严格的分组",
                                         icon = {
@@ -459,34 +557,6 @@ fun AlbumScreen(vm: AlbumViewModel) {
                                         modifier = Modifier.padding(horizontal = 16.dp),
                                         color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
                                     )
-                                    MenuAction(
-                                        title = "隐私相册",
-                                        subtitle = "查看/恢复隐藏的图片",
-                                        icon = { MenuLockIcon() },
-                                        onClick = {
-                                            showMenu = false
-                                            showPrivateAlbum = true
-                                        },
-                                    )
-                                    HorizontalDivider(
-                                        modifier = Modifier.padding(horizontal = 16.dp),
-                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
-                                    )
-                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                                        MenuAction(
-                                            title = "回收站",
-                                            subtitle = "恢复或彻底删除照片",
-                                            icon = { MenuTrashIcon() },
-                                            onClick = {
-                                                showMenu = false
-                                                showRecycleBin = true
-                                            },
-                                        )
-                                        HorizontalDivider(
-                                            modifier = Modifier.padding(horizontal = 16.dp),
-                                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
-                                        )
-                                    }
                                     MenuAction(
                                         title = if (progress.isBusy) "正在分析…" else "重新分析",
                                         subtitle = if (progress.isBusy) "识别进行中，请稍候" else "重新识别全部照片",
@@ -666,6 +736,30 @@ fun AlbumScreen(vm: AlbumViewModel) {
                 }) { Text("重新分析") }
             },
             dismissButton = { TextButton(onClick = { showRescanDialog = false }) { Text("取消") } },
+        )
+    }
+
+    if (cleanupIds.isNotEmpty()) {
+        val n = cleanupIds.size
+        AlertDialog(
+            onDismissRequest = { cleanupIds = emptyList() },
+            title = { Text("回收空间？") },
+            text = {
+                Text(
+                    "找到 $n 张照片在云盘里有相同内容（哈希一致）的副本，共 ${formatCleanupSize(cleanupBytes)}。" +
+                        if (canTrash) "清理后会移入系统回收站（清空回收站后释放空间），云端副本不受影响。"
+                        else "当前系统不支持回收站，照片将永久删除，云端副本不受影响。",
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val ids = cleanupIds
+                    cleanupIds = emptyList()
+                    // 复用现有删除流程：Android 11+ 走系统移入回收站确认弹窗，完成后清理本地分析记录
+                    startDelete(ids)
+                }) { Text(if (canTrash) "移入回收站" else "删除", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { cleanupIds = emptyList() }) { Text("取消") } },
         )
     }
 

@@ -157,22 +157,33 @@ fun OpProgressDialog(
         title = { Text(progress.title) },
         text = {
             Column(Modifier.fillMaxWidth()) {
-                Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
+                if (progress.indeterminate) {
+                    // 总量未知（例如正在获取云端文件列表）：不显示 "0 / 0 张 0%"，走不定态进度条
                     Text(
-                        text = "${progress.done} / ${progress.total} 张",
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                    Text(
-                        text = "${(fraction * 100).toInt()}%",
+                        text = "请稍候…",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    Spacer(Modifier.height(12.dp))
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                } else {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "${progress.done} / ${progress.total} 张",
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        Text(
+                            text = "${(fraction * 100).toInt()}%",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
                 }
-                Spacer(Modifier.height(12.dp))
-                LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
             }
         },
         confirmButton = {
@@ -690,6 +701,33 @@ fun MenuTrashIcon(
         drawPath(body, tint, style = style)
         drawLine(tint, Offset(10.3f * s, 11f * s), Offset(10.55f * s, 16.8f * s), strokeWidth = 1.6f * s, cap = StrokeCap.Round)
         drawLine(tint, Offset(13.7f * s, 11f * s), Offset(13.45f * s, 16.8f * s), strokeWidth = 1.6f * s, cap = StrokeCap.Round)
+    }
+}
+
+/** 设置菜单「回收空间」图标：斜放的扫把（线宽与菜单里其它线性图标一致） */
+@Composable
+fun MenuBroomIcon(
+    modifier: Modifier = Modifier,
+    tint: Color = LocalContentColor.current,
+) {
+    Canvas(modifier.size(20.dp)) {
+        val s = size.width / 24f
+        val stroke = 2.0f * s
+        val style = Stroke(width = stroke, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        // 手柄：右上 → 左下，末端落在扫把头绑扎边中点
+        drawLine(tint, Offset(19.5f * s, 4.5f * s), Offset(12.8f * s, 11.2f * s), strokeWidth = stroke, cap = StrokeCap.Round)
+        // 扫把头：从绑扎处向下左方展开的梯形
+        val head = Path().apply {
+            moveTo(11.3f * s, 9.7f * s)
+            lineTo(14.3f * s, 12.7f * s)
+            lineTo(10.2f * s, 20.8f * s)
+            lineTo(3.6f * s, 14.2f * s)
+            close()
+        }
+        drawPath(head, tint, style = style)
+        // 扫把毛内部的两根分缝短线
+        drawLine(tint, Offset(10.3f * s, 11.3f * s), Offset(7.2f * s, 16.2f * s), strokeWidth = 1.4f * s, cap = StrokeCap.Round)
+        drawLine(tint, Offset(12.2f * s, 13.2f * s), Offset(9.1f * s, 18.1f * s), strokeWidth = 1.4f * s, cap = StrokeCap.Round)
     }
 }
 

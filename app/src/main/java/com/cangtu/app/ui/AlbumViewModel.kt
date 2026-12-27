@@ -67,6 +67,8 @@ data class OpProgress(
     val done: Int = 0,
     val total: Int = 0,
     val canCancel: Boolean = false,
+    /** 总量未知（如正在拉取云端列表）：进度条走不定态动画，不显示 "0 / 0 张 0%" */
+    val indeterminate: Boolean = false,
 )
 
 class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
@@ -838,6 +840,123 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
             // 隐藏成功后：中移云盘可用则自动后台上传（不弹进度框，点右上角云备份图标可查看进度）
             if (r.moved > 0) autoUploadAfterHide()
             onResult(r.moved, r.message, r.needsSafForNomedia)
+        }
+    }
+
+    /** 本机是否具备「先复制到隐私相册、再把原图走系统回收站」的隐藏能力（root / Shizuku / 已授权 Pictures 目录） */
+    fun canCopyThenTrashHide(): Boolean = privateAlbum.canCopyThenTrash()
+
+    /** 复制阶段完成、等待系统「移入回收站」确认的隐藏会话（确认/取消前暂存内存） */
+    @Volatile
+    private var pendingCopyHide: PrivateAlbumManager.PendingHideCopy? = null
+
+    /**
+     * 隐藏（推荐流程）：先把照片复制进隐私相册，再请求系统 `createTrashRequest` 把原图移入回收站。
+     * 直接移动文件可能被小米等系统的云相册误判为"本地没同步下来"而把原图拉回来，走系统回收站才是正常删除。
+     * 复制期间通过 opProgress 上报进度；复制完成后回传系统回收站确认的 IntentSender，
+     * 用户确认后调 [completeHideCopy]，取消则调 [cancelHideCopy] 回滚已复制的文件。
+     */
+    fun prepareHideCopy(
+        ids: List<Long>,
+        onSystemTrashConfirm: (IntentSender, skipped: Int) -> Unit,
+        onError: (String) -> Unit,
+    ) {
+        if (ids.isEmpty()) return
+        viewModelScope.launch {
+            val existing = withContext(Dispatchers.IO) { queryExistingMediaIds(ids) }
+            val valid = ids.filter { it in existing }
+            val skipped = ids.size - valid.size
+            if (valid.isEmpty()) {
+                onError("$skipped 张照片已不存在或无法访问")
+                return@launch
+            }
+            _opProgress.value = OpProgress(active = true, title = "正在复制到隐私相册", done = 0, total = valid.size)
+            val prep = try {
+                privateAlbum.prepareHideCopy(valid, skipped) { done, total ->
+                    _opProgress.value = _opProgress.value.copy(done = done, total = total)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "prepareHideCopy 失败", e)
+                PrivateAlbumManager.HidePrepareResult(null, "隐藏失败：${e.message ?: "未知错误"}")
+            } finally {
+                _opProgress.value = OpProgress()
+            }
+            val pending = prep.pending
+            if (pending == null) {
+                onError(prep.error ?: "隐藏失败")
+                return@launch
+            }
+            if (pending.trashIds.isEmpty()) {
+                runCatching { privateAlbum.discardHideCopy(pending) }
+                onError(prep.error ?: "隐藏失败：照片无法复制到隐私相册")
+                return@launch
+            }
+            try {
+                val uris = pending.trashIds.map {
+                    ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, it)
+                }
+                val pi = MediaStore.createTrashRequest(app.contentResolver, uris, true)
+                pendingCopyHide = pending
+                Log.i(TAG, "prepareHideCopy ids=${pending.trashIds} 等待系统移入回收站确认")
+                onSystemTrashConfirm(pi.intentSender, skipped)
+            } catch (e: Exception) {
+                Log.w(TAG, "createTrashRequest 失败", e)
+                pendingCopyHide = null
+                runCatching { privateAlbum.discardHideCopy(pending) }
+                onError("无法打开系统回收站确认弹窗：${e.message ?: "未知错误"}")
+            }
+        }
+    }
+
+    /** 用户在系统「移入回收站」弹窗点了确认：把已复制的照片写入隐私相册并清理首页照片记录 */
+    fun completeHideCopy(onResult: (moved: Int, message: String) -> Unit) {
+        val pending = pendingCopyHide
+        if (pending == null) {
+            onResult(0, "隐藏失败：会话已失效")
+            return
+        }
+        pendingCopyHide = null
+        viewModelScope.launch {
+            val r = try {
+                privateAlbum.approveHideCopy(pending)
+            } catch (e: Exception) {
+                Log.w(TAG, "approveHideCopy 失败", e)
+                PrivateAlbumManager.OpResult(0, pending.trashIds.size, "隐藏失败：${e.message ?: "未知错误"}")
+            }
+            if (r.moved > 0) autoUploadAfterHide()
+            onResult(r.moved, r.message)
+        }
+    }
+
+    /** 用户在系统「移入回收站」弹窗点了取消：删除本次复制进隐私相册的文件与预览图 */
+    fun cancelHideCopy() {
+        val pending = pendingCopyHide ?: return
+        pendingCopyHide = null
+        viewModelScope.launch {
+            runCatching { privateAlbum.discardHideCopy(pending) }
+            Log.i(TAG, "cancelHideCopy 已回滚 ${pending.rows.size} 张复制文件")
+        }
+    }
+
+    /**
+     * 首页「回收空间」：拉取云端实时文件列表，按 SHA-256 哈希找出云盘已有副本的本地照片。
+     * 期间通过 opProgress 上报进度，完成后回调比对结果（ids 为空且 error 为空表示没有可清理的照片）。
+     */
+    fun scanCloudBackedUpPhotos(photos: List<PhotoEntity>, onResult: (CloudBackupManager.LocalCloudCopyResult) -> Unit) {
+        viewModelScope.launch {
+            // 先拉云端文件列表（耗时不定，走不定态进度条），拿到列表算哈希时再切到确定进度
+            _opProgress.value = OpProgress(active = true, title = "正在获取云端文件列表", indeterminate = true)
+            val r = try {
+                cloudBackupManager.findLocalPhotosWithCloudCopy(photos) { done, total ->
+                    _opProgress.value = OpProgress(active = true, title = "正在比对云端副本", done = done, total = total)
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "比对云端副本失败", e)
+                CloudBackupManager.LocalCloudCopyResult(emptyList(), 0, "比对失败：${e.message ?: "未知错误"}")
+            } finally {
+                _opProgress.value = OpProgress()
+            }
+            onResult(r)
         }
     }
 
