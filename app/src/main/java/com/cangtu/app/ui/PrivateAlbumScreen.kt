@@ -110,7 +110,6 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
-import coil.compose.SubcomposeAsyncImage
 import coil.request.ImageRequest
 import com.cangtu.app.data.Cloud139Store
 import com.cangtu.app.data.CloudBackupManager
@@ -2044,7 +2043,6 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                                         .data(cf.thumbnailUrl)
                                         .memoryCacheKey("cloud-thumb-${cf.fileId}")
                                         .diskCacheKey("cloud-thumb-${cf.fileId}")
-                                        .crossfade(true)
                                         .build(),
                                     contentDescription = cf.name,
                                     contentScale = ContentScale.Fit,
@@ -2517,9 +2515,12 @@ private fun CloudCell(
             .background(MaterialTheme.colorScheme.surfaceVariant)
             .clickable(onClick = onClick),
     ) {
+        // 占位图标始终垫在底层，图片加载完成后直接盖住它：
+        // 不用 SubcomposeAsyncImage 的 loading 插槽，少一层子组合，磁盘缓存命中时也不会先闪一下占位再淡入
+        CloudCellPlaceholder()
         if (localPreviewFile != null && localPreviewFile.length() > 0) {
             // 本地隐私相册里已有这张：直接显示本地预览图，不请求云端缩略图
-            SubcomposeAsyncImage(
+            AsyncImage(
                 model = ImageRequest.Builder(context)
                     .data(localPreviewFile)
                     .memoryCacheKey("hidden-${cf.fileId}-${localPreviewFile.lastModified()}")
@@ -2527,26 +2528,19 @@ private fun CloudCell(
                 contentDescription = cf.name,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),
-                loading = { CloudCellPlaceholder() },
-                error = { CloudCellPlaceholder() },
             )
         } else if (cf.thumbnailUrl.isNotBlank()) {
-            SubcomposeAsyncImage(
+            AsyncImage(
                 model = ImageRequest.Builder(context)
                     .data(cf.thumbnailUrl)
                     // 缩略图直链是临时签名、刷新后会变；按 fileId 固定缓存 key，链接刷新后仍能命中缓存
                     .memoryCacheKey("cloud-thumb-${cf.fileId}")
                     .diskCacheKey("cloud-thumb-${cf.fileId}")
-                    .crossfade(true)
                     .build(),
                 contentDescription = cf.name,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),
-                loading = { CloudCellPlaceholder() },
-                error = { CloudCellPlaceholder() },
             )
-        } else {
-            CloudCellPlaceholder()
         }
         CategoryBadge(category, modifier = Modifier.align(Alignment.TopStart).padding(4.dp))
         if (downloaded) {

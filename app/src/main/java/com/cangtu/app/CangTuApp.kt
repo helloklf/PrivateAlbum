@@ -4,11 +4,13 @@ import android.app.Application
 import androidx.room.Room
 import coil.ImageLoader
 import coil.ImageLoaderFactory
+import coil.disk.DiskCache
 import com.cangtu.app.analysis.AnalysisManager
 import com.cangtu.app.analysis.PhotoAnalyzer
 import com.cangtu.app.data.AppDatabase
 import com.cangtu.app.data.ShizukuHelper
 import com.cangtu.app.ui.MediaThumbFetcher
+import java.io.File
 
 class CangTuApp : Application(), ImageLoaderFactory {
 
@@ -31,9 +33,24 @@ class CangTuApp : Application(), ImageLoaderFactory {
         ShizukuHelper.init(this)
     }
 
-    /** 全局 Coil ImageLoader：注册 MediaStore 缩略图 Fetcher，网格滚动时不再解原图 */
+    /**
+     * 全局 Coil ImageLoader：注册 MediaStore 缩略图 Fetcher，网格滚动时不再解原图。
+     *
+     * 云端缩略图直链是临时签名、响应头通常不允许缓存，但 fileId 对应的缩略图内容不会变，
+     * 所以忽略服务端缓存头，完全按请求里指定的 fileId 磁盘缓存 key 读写，避免每次滚动都重新下载/校验。
+     * 磁盘缓存上限比 Coil 默认的 250MB 放宽，让整本云端相册的缩略图都能留在本地。
+     */
     override fun newImageLoader(): ImageLoader = ImageLoader.Builder(this)
         .components { add(MediaThumbFetcher.Factory()) }
+        .respectCacheHeaders(false)
+        .diskCache {
+            DiskCache.Builder()
+                .directory(File(cacheDir, "image_cache"))
+                .maxSizePercent(0.03)
+                .minimumMaxSizeBytes(64L * 1024 * 1024)
+                .maximumMaxSizeBytes(1024L * 1024 * 1024)
+                .build()
+        }
         .crossfade(false)
         .build()
 }
