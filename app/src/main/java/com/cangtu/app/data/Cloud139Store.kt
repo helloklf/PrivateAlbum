@@ -4,7 +4,7 @@ import android.content.Context
 import android.util.Base64
 
 /**
- * 139 云盘授权信息存储。Authorization 是账号登录票据（base64 的 pc:账号:token|...），
+ * 中移云盘授权信息存储。Authorization 是账号登录票据（base64 的 pc:账号:token|...），
  * 保存在 App 私有 SharedPreferences 中。
  */
 class Cloud139Store(context: Context) {
@@ -61,7 +61,7 @@ class Cloud139Store(context: Context) {
 
         /**
          * 解析 token（base64 的 "pc:账号:token|...|过期毫秒"），返回 (账号, 过期毫秒)，过期时间未知为 0。
-         * 与 AList 139 驱动 refreshToken() 中的解析方式一致。
+         * 与 AList 中移云盘驱动 refreshToken() 中的解析方式一致。
          */
         fun parseToken(token: String): Pair<String, Long>? {
             val decoded = runCatching {

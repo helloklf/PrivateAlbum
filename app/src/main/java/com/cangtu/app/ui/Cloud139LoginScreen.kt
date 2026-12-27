@@ -140,7 +140,7 @@ private const val FIT_JS = """
 """
 
 /**
- * 139 云盘登录页（全屏 WebView）：用户在网页里登录后，抓取 Authorization 并校验，
+ * 中移云盘登录页（全屏 WebView）：用户在网页里登录后，抓取 Authorization 并校验，
  * 成功后回调 [onConnected]（由 ViewModel 保存授权）。
  */
 @SuppressLint("SetJavaScriptEnabled")
@@ -150,7 +150,7 @@ fun Cloud139LoginDialog(
     onConnected: (message: String) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    var status by remember { mutableStateOf("请在下方登录 139 云盘；登录后进入任意文件夹，藏图会自动获取授权") }
+    var status by remember { mutableStateOf("请在下方登录中移云盘；登录后进入任意文件夹，藏图会自动获取授权") }
     var validating by remember { mutableStateOf(false) }
     var lastTried by remember { mutableStateOf<String?>(null) }
     val intercepted = remember { AtomicReference<String?>(null) }
@@ -162,14 +162,14 @@ fun Cloud139LoginDialog(
         validating = true
         lastTried = token
         status = "已获取登录信息，正在验证…"
-        Log.i("CangTu", "139 登录：捕获到授权信息（长度 ${token.length}），开始校验")
+        Log.i("CangTu", "中移云盘登录：捕获到授权信息（长度 ${token.length}），开始校验")
         vm.connectCloud139(token) { ok, msg ->
             validating = false
             if (ok) {
-                Log.i("CangTu", "139 登录：校验成功 $msg")
+                Log.i("CangTu", "中移云盘登录：校验成功 $msg")
                 onConnected(msg)
             } else {
-                Log.w("CangTu", "139 登录：校验失败 $msg")
+                Log.w("CangTu", "中移云盘登录：校验失败 $msg")
                 status = "尚未登录成功：请在网页里完成登录（登录后进入任意文件夹）"
             }
         }
@@ -196,7 +196,7 @@ fun Cloud139LoginDialog(
                 ) {
                     Column(Modifier.weight(1f)) {
                         Text(
-                            "登录 139 云盘",
+                            "登录中移云盘",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.SemiBold,
                         )
@@ -247,7 +247,7 @@ fun Cloud139LoginDialog(
                                     view: WebView?,
                                     request: WebResourceRequest?,
                                 ): WebResourceResponse? {
-                                    // 兜底：从发往 139 域名的请求头里直接拿 Authorization
+                                    // 兜底：从发往中移云盘域名的请求头里直接拿 Authorization
                                     try {
                                         val url = request?.url?.toString() ?: return null
                                         if (url.contains("139.com") || url.contains("10086.cn")) {
@@ -265,7 +265,7 @@ fun Cloud139LoginDialog(
                             webChromeClient = object : WebChromeClient() {
                                 override fun onConsoleMessage(message: android.webkit.ConsoleMessage?): Boolean {
                                     if (message != null && message.message().startsWith("CANGTU")) {
-                                        Log.i("CangTu", "139 网页: " + message.message())
+                                        Log.i("CangTu", "中移云盘网页: " + message.message())
                                     }
                                     return true
                                 }
@@ -309,7 +309,7 @@ fun Cloud139LoginDialog(
                     if (!cookies.isNullOrBlank()) parseCookieAuth(cookies)?.let { c -> tryCandidate(c) }
                 }
             } catch (e: Exception) {
-                Log.w("CangTu", "139 登录轮询异常", e)
+                Log.w("CangTu", "中移云盘登录轮询异常", e)
             }
             delay(800)
         }
@@ -351,7 +351,7 @@ private fun parseCookieAuth(cookies: String): String? {
 
 /**
  * 把各种写法（"Basic xxxx"、URL 编码的 cookie 值、纯 base64、原始 "pc:账号:token..."）
- * 统一成 139 云盘接口需要的 base64 token（不带 "Basic " 前缀）。不是有效票据返回 null。
+ * 统一成中移云盘接口需要的 base64 token（不带 "Basic " 前缀）。不是有效票据返回 null。
  */
 private fun normalizeAuthToken(raw: String?): String? {
     if (raw.isNullOrBlank()) return null

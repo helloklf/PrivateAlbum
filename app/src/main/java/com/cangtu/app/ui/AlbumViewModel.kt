@@ -45,7 +45,7 @@ import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 
-/** 139 云端「藏图备份」实时文件列表的加载状态（展示云端数量/已备份/已下载用） */
+/** 中移云盘「藏图备份」实时文件列表的加载状态（展示云端数量/已备份/已下载用） */
 data class CloudInventory(
     val loading: Boolean = false,
     val loaded: Boolean = false,
@@ -162,7 +162,7 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
 
     private val privateAlbum = PrivateAlbumManager(app, dao)
 
-    // ---------------- 139 云盘备份 ----------------
+    // ---------------- 中移云盘备份 ----------------
 
     private val cloudStore = Cloud139Store(app)
     private val cloudBackupManager = CloudBackupManager(app, dao, privateAlbum, cloudStore)
@@ -170,7 +170,7 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
     private val _cloudAuth = MutableStateFlow(cloudStore.load())
     val cloudAuth: StateFlow<Cloud139Store.Auth?> = _cloudAuth.asStateFlow()
 
-    /** 139 云盘授权是否已失效/过期（启动检查或备份时发现，需要用户重新授权） */
+    /** 中移云盘授权是否已失效/过期（启动检查或备份时发现，需要用户重新授权） */
     private val _cloudExpired = MutableStateFlow(
         cloudStore.load()?.let { auth ->
             val expire = Cloud139Store.parseToken(auth.token)?.second ?: 0L
@@ -282,7 +282,7 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
     }
 
     /**
-     * 启动时检查 139 云盘授权：后台解析有效期，快到期（不足 15 天）会自动续期并保存，
+     * 启动时检查中移云盘授权：后台解析有效期，快到期（不足 15 天）会自动续期并保存，
      * 已失效则标记为过期提示重新授权；网络不通时不误判，等下次使用再试。
      */
     fun checkCloudTokenOnStartup() {
@@ -296,14 +296,14 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
             })
             val result = withContext(Dispatchers.IO) { runCatching { client.prepare() } }
             result.onSuccess {
-                Log.i(TAG, "139 启动检查：授权有效")
+                Log.i(TAG, "中移云盘启动检查：授权有效")
                 _cloudExpired.value = false
             }.onFailure { e ->
                 if (e is Cloud139Client.AuthExpiredException) {
-                    Log.w(TAG, "139 启动检查：授权已过期，需要重新授权", e)
+                    Log.w(TAG, "中移云盘启动检查：授权已过期，需要重新授权", e)
                     _cloudExpired.value = true
                 } else {
-                    Log.w(TAG, "139 启动检查：暂不可用（${e.message}）")
+                    Log.w(TAG, "中移云盘启动检查：暂不可用（${e.message}）")
                 }
             }
             cloudCheckRunning = false
@@ -327,15 +327,15 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
                 _cloudExpired.value = false
                 inventoryCacheFile().delete()
                 _cloudInventory.value = CloudInventory()
-                onResult(true, "已连接 139 云盘：${Cloud139Store.maskAccount(account)}")
+                onResult(true, "已连接中移云盘：${Cloud139Store.maskAccount(account)}")
             }.onFailure { e ->
-                Log.w(TAG, "139 云盘授权校验失败", e)
+                Log.w(TAG, "中移云盘授权校验失败", e)
                 onResult(false, e.message ?: "授权验证失败")
             }
         }
     }
 
-    /** 断开 139 云盘：清除保存的授权与网页登录状态 */
+    /** 断开中移云盘：清除保存的授权与网页登录状态 */
     fun disconnectCloud139() {
         cloudStore.clear()
         _cloudAuth.value = null
@@ -374,7 +374,7 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
                 _cloudExpired.value = false
                 _cloudInventory.value = CloudInventory(loading = false, loaded = true, error = null, files = files)
                 saveInventoryCache(files)
-                Log.i(TAG, "139 云端列表：${files.size} 个文件，耗时 ${System.currentTimeMillis() - started}ms")
+                Log.i(TAG, "中移云盘列表：${files.size} 个文件，耗时 ${System.currentTimeMillis() - started}ms")
                 try {
                     // 云端已不存在的「从云端下载」照片：本地静默移入回收站
                     trashCloudOriginalsMissing(files)
@@ -383,7 +383,7 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
                 }
             }.onFailure { e ->
                 if (e is Cloud139Client.AuthExpiredException) _cloudExpired.value = true
-                Log.w(TAG, "读取 139 云端列表失败", e)
+                Log.w(TAG, "读取中移云盘列表失败", e)
                 _cloudInventory.value = _cloudInventory.value.copy(
                     loading = false,
                     error = e.message ?: "网络错误",
@@ -439,7 +439,7 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
         }
     }
 
-    fun canReadHiddenForBackup(): Boolean = privateAlbum.canReadHiddenFiles()
+    fun canAccessHiddenForCloud(): Boolean = privateAlbum.canAccessHiddenFiles()
 
     fun isPicturesTree(uri: Uri): Boolean = privateAlbum.isPicturesTree(uri)
 
@@ -455,8 +455,6 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
         Log.i(TAG, "点云备份：尝试请求 root 结果=$ok")
         ok
     }
-
-    fun canWriteHiddenForCloud(): Boolean = privateAlbum.canWriteHiddenFiles()
 
     /** 上传/下载共用：唤醒锁 + 可停止/后台进行 + 进度弹窗；完成后刷新云端列表 */
     @Volatile
@@ -522,7 +520,7 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
     private enum class UploadTrigger { MANUAL, AUTO_PERMISSION, AUTO_AFTER_HIDE }
 
     /**
-     * 上传到云端（本地隐私相册 → 139 云盘）的唯一入口。
+     * 上传到云端（本地隐私相册 → 中移云盘）的唯一入口。
      * 手动上传、隐藏后自动上传、授权后自动续传共用同一套逻辑，只用参数区分：
      * - 手动：云端列表未就绪时提示；上传全部缺失项（含上传过但云端已删的）；
      * - 自动：静默检查网络/权限、跳过「上传过但云端已删」的照片，失败不打扰用户。
@@ -530,7 +528,7 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
     private fun startUpload(trigger: UploadTrigger) {
         val manual = trigger == UploadTrigger.MANUAL
         if (_cloudAuth.value == null) {
-            if (manual) _cloudMessage.value = "请先连接 139 云盘"
+            if (manual) _cloudMessage.value = "请先连接中移云盘"
             return
         }
         if (!manual && _cloudExpired.value) return
@@ -544,7 +542,7 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
             return
         }
         if (!manual) {
-            if (!canReadHiddenForBackup()) return
+            if (!canAccessHiddenForCloud()) return
             // 已有上传/下载任务在跑：不新开任务，等当前任务结束后由主任务统一补传新增照片
             if (cloudTaskLock.get()) {
                 autoUploadPending = true
@@ -552,9 +550,9 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
             }
             if (!isNetworkAvailable()) return
         }
-        // 沿用已加载好的云端列表，不再重复请求 139；未加载时让 backup 自己拉取
+        // 沿用已加载好的云端列表，不再重复请求中移云盘；未加载时让 backup 自己拉取
         val snapshot = inv.files.takeIf { inv.loaded && !inv.loading && inv.error == null }
-        val title = if (manual) "正在上传到 139 云盘" else "正在自动上传到 139 云盘"
+        val title = if (manual) "正在上传到中移云盘" else "正在自动上传到中移云盘"
         Log.i(TAG, "$title：skipCloudDeleted=${!manual}")
         val started = launchCloudTask(
             title = title,
@@ -610,7 +608,7 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
             val wasCancelled = (cancelledTotal || isCancelled()) && !authExpiredTotal
             val message = when {
                 authExpiredTotal ->
-                    "139 云盘授权已过期，请重新连接后继续（本次已传 $uploadedTotal 张）"
+                    "中移云盘授权已过期，请重新连接后继续（本次已传 $uploadedTotal 张）"
                 wasCancelled ->
                     "已停止上传：本次上传 $uploadedTotal 张，失败 $failedTotal 张"
                 failedTotal > 0 ->
@@ -640,7 +638,7 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
         startUpload(UploadTrigger.AUTO_PERMISSION)
     }
 
-    /** 隐藏完成后：如果 139 云盘可用（已连接、未过期、有网络、能读隐藏原图），自动后台上传新隐藏的照片 */
+    /** 隐藏完成后：如果中移云盘可用（已连接、未过期、有网络、能读隐藏原图），自动后台上传新隐藏的照片 */
     private fun autoUploadAfterHide() {
         Log.i(TAG, "隐藏完成：自动后台上传云端")
         startUpload(UploadTrigger.AUTO_AFTER_HIDE)
@@ -655,7 +653,7 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
         true
     }
 
-    /** 上传到云端（本地隐私相册 → 139 云盘，只传云端缺失的）。沿用云备份面板已加载的云端列表，不再重复拉取 */
+    /** 上传到云端（本地隐私相册 → 中移云盘，只传云端缺失的）。沿用云备份面板已加载的云端列表，不再重复拉取 */
     fun startCloudBackup() = startUpload(UploadTrigger.MANUAL)
 
     private val inventoryPatchLock = Any()
@@ -671,10 +669,10 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
         }
     }
 
-    /** 从云端下载（139 云盘 → 本地隐私相册，只下本地缺失的）。沿用云备份面板已加载的云端列表，不再重复拉取 */
+    /** 从云端下载（中移云盘 → 本地隐私相册，只下本地缺失的）。沿用云备份面板已加载的云端列表，不再重复拉取 */
     fun startCloudDownload() {
         if (_cloudAuth.value == null) {
-            _cloudMessage.value = "请先连接 139 云盘"
+            _cloudMessage.value = "请先连接中移云盘"
             return
         }
         val inv = _cloudInventory.value
@@ -687,7 +685,7 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
             return
         }
         val snapshot = inv.files.takeIf { inv.error == null }
-        val started = launchCloudTask("正在从 139 云盘下载") { onProgress, isCancelled ->
+        val started = launchCloudTask("正在从中移云盘下载") { onProgress, isCancelled ->
             cloudBackupManager.download(onProgress, isCancelled, snapshot)
         }
         if (!started) _cloudMessage.value = "已有云同步任务正在进行，请稍候"
@@ -710,7 +708,7 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) { _rootAvailable.value = RootHelper.isRootAvailable() }
         // 先用上次的云端列表占位，进入隐私相册时再实时刷新
         loadInventoryCache()
-        // 启动时检查 139 云盘授权（快到期自动续期，失效则提示重新授权）
+        // 启动时检查中移云盘授权（快到期自动续期，失效则提示重新授权）
         checkCloudTokenOnStartup()
     }
 
@@ -837,7 +835,7 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
             } finally {
                 _opProgress.value = OpProgress()
             }
-            // 隐藏成功后：139 云盘可用则自动后台上传（不弹进度框，点右上角云备份图标可查看进度）
+            // 隐藏成功后：中移云盘可用则自动后台上传（不弹进度框，点右上角云备份图标可查看进度）
             if (r.moved > 0) autoUploadAfterHide()
             onResult(r.moved, r.message, r.needsSafForNomedia)
         }
@@ -974,14 +972,14 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
         }
     }
 
-    /** 云端浏览详情「下载」：把单张云端照片下载并导入本地隐私相册（需要 root） */
+    /** 云端浏览详情「下载」：把单张云端照片下载并导入本地隐私相册（root 或已授权 Pictures 目录） */
     fun downloadCloudPhoto(cf: CloudBackupManager.CloudFile, onResult: (ok: Boolean, message: String) -> Unit) {
         viewModelScope.launch {
             val (ok, message) = withContext(Dispatchers.IO) {
-                if (!privateAlbum.canWriteHiddenFiles()) {
-                    return@withContext false to "下载到隐私相册需要 root 权限"
+                if (!privateAlbum.canAccessHiddenFiles()) {
+                    return@withContext false to "云备份需要 root 或授权 Pictures 目录（用于读写隐藏原图）"
                 }
-                val auth = _cloudAuth.value ?: return@withContext false to "请先连接 139 云盘"
+                val auth = _cloudAuth.value ?: return@withContext false to "请先连接中移云盘"
                 val tmpDir = File(app.cacheDir, "cloud139_tmp").apply { mkdirs() }
                 val tmp = File(tmpDir, "single_dl_${System.nanoTime()}.tmp")
                 try {
@@ -1024,7 +1022,7 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
                 } catch (e: Cloud139Client.AuthExpiredException) {
                     _cloudExpired.value = true
                     Log.w(TAG, "云端下载单张：授权已失效", e)
-                    false to "139 云盘授权已过期，请重新授权"
+                    false to "中移云盘授权已过期，请重新授权"
                 } catch (e: Exception) {
                     Log.w(TAG, "云端下载单张失败：${cf.name}", e)
                     false to "下载失败：${e.message ?: "未知错误"}"
@@ -1036,11 +1034,11 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
         }
     }
 
-    /** 云端浏览详情「删除」：把该文件从 139 云盘移到回收站；来源云端的本地副本跟随移入隐私相册回收站 */
+    /** 云端浏览详情「删除」：把该文件从中移云盘移到回收站；来源云端的本地副本跟随移入隐私相册回收站 */
     fun deleteCloudPhoto(cf: CloudBackupManager.CloudFile, onResult: (ok: Boolean, message: String) -> Unit) {
         viewModelScope.launch {
             val (ok, message) = withContext(Dispatchers.IO) {
-                val auth = _cloudAuth.value ?: return@withContext false to "请先连接 139 云盘"
+                val auth = _cloudAuth.value ?: return@withContext false to "请先连接中移云盘"
                 val client = Cloud139Client(auth.token, onTokenRefreshed = { t, exp ->
                     cloudStore.updateToken(t, exp)
                     _cloudAuth.value = cloudStore.load()
@@ -1048,11 +1046,11 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
                 try {
                     client.prepare()
                     client.deleteFiles(listOf(cf.fileId))
-                    true to "已从云端删除（可在 139 云盘回收站恢复）"
+                    true to "已从云端删除（可在中移云盘回收站恢复）"
                 } catch (e: Cloud139Client.AuthExpiredException) {
                     _cloudExpired.value = true
                     Log.w(TAG, "云端单张删除：授权已失效", e)
-                    false to "139 云盘授权已过期，请重新授权"
+                    false to "中移云盘授权已过期，请重新授权"
                 } catch (e: Exception) {
                     Log.w(TAG, "云端单张删除失败：${cf.name}", e)
                     false to "删除失败：${e.message ?: "未知错误"}"
@@ -1087,7 +1085,7 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
         }
     }
 
-    /** 把隐藏的照片恢复到原位置，期间上报进度；deleteCloud=true 时同时删除对应的 139 云端备份 */
+    /** 把隐藏的照片恢复到原位置，期间上报进度；deleteCloud=true 时同时删除对应的中移云盘备份 */
     fun restoreHidden(
         paths: List<String>,
         deleteCloud: Boolean = false,
@@ -1122,7 +1120,7 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
         }
     }
 
-    /** 从隐私相册永久删除照片，期间上报进度；deleteCloud=true 时同时删除对应的 139 云端备份 */
+    /** 从隐私相册永久删除照片，期间上报进度；deleteCloud=true 时同时删除对应的中移云盘备份 */
     fun deleteHidden(
         paths: List<String>,
         deleteCloud: Boolean = false,

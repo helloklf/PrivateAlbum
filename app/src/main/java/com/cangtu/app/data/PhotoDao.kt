@@ -73,7 +73,7 @@ interface PhotoDao {
     @Query("DELETE FROM hidden_photos WHERE hiddenPath IN (:paths)")
     suspend fun deleteHidden(paths: List<String>)
 
-    // ---- 139 云盘备份记录 ----
+    // ---- 中移云盘备份记录 ----
 
     @Query("SELECT * FROM cloud_backups")
     fun observeCloudBackups(): Flow<List<CloudBackupEntity>>

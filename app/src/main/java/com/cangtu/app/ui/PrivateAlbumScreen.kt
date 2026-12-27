@@ -125,13 +125,15 @@ private val HiddenPathsSaver = listSaver<Set<String>, String>(
 
 private enum class HiddenConfirmAction { RESTORE, DELETE }
 
-/** 隐私相册右上角过滤条件：本地 4 项 + 云端浏览 */
-private enum class HiddenFilter(val label: String, val description: String) {
+/** 隐私相册右上角过滤条件：本地 4 项 + 云端浏览 3 项 */
+private enum class HiddenFilter(val label: String, val description: String, val isCloud: Boolean = false) {
     ALL("全部", "所有隐私照片"),
     BACKED_UP("已备份", "已上传云端的"),
     NOT_BACKED_UP("未备份", "从未上传云端的"),
     CLOUD_DELETED("已从云端删除", "上传过，但云端已删的"),
-    CLOUD_PHOTOS("云端照片", "显示云盘中的内容"),
+    CLOUD_ALL("全部", "云盘上的照片", isCloud = true),
+    CLOUD_DOWNLOADED("已下载", "已下载到本地的", isCloud = true),
+    CLOUD_NOT_DOWNLOADED("未下载", "未下载到本地的", isCloud = true),
 }
 
 private val LOCAL_FILTERS = listOf(
@@ -139,6 +141,12 @@ private val LOCAL_FILTERS = listOf(
     HiddenFilter.BACKED_UP,
     HiddenFilter.NOT_BACKED_UP,
     HiddenFilter.CLOUD_DELETED,
+)
+
+private val CLOUD_FILTERS = listOf(
+    HiddenFilter.CLOUD_ALL,
+    HiddenFilter.CLOUD_DOWNLOADED,
+    HiddenFilter.CLOUD_NOT_DOWNLOADED,
 )
 
 // 「同时删除云端备份」上次选择（删除、恢复各存一份）
@@ -236,7 +244,7 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
         }
     }
 
-    /** 授权完成后：已连接 139 云盘就自动上传；未连接则打开云备份面板去连接 */
+    /** 授权完成后：已连接中移云盘就自动上传；未连接则打开云备份面板去连接 */
     fun onCloudReadPermissionGranted() {
         cloudReadTick++
         if (cloudAuth != null && !cloudExpired) {
@@ -252,7 +260,7 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
      */
     fun openCloudWithReadPermission() {
         if (checkingCloudPermission) return
-        if (vm.canReadHiddenForBackup()) {
+        if (vm.canAccessHiddenForCloud()) {
             cloudReadTick++
             openCloudSheetWithCheck()
             return
@@ -347,7 +355,7 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                 it.hiddenPath !in backedUpPaths && it.hiddenPath !in cloudDeletedPaths
             }
             HiddenFilter.CLOUD_DELETED -> items.filter { it.hiddenPath in cloudDeletedPaths }
-            HiddenFilter.CLOUD_PHOTOS -> emptyList()
+            HiddenFilter.CLOUD_ALL, HiddenFilter.CLOUD_DOWNLOADED, HiddenFilter.CLOUD_NOT_DOWNLOADED -> emptyList()
         }
     }
     val counts = remember(statusItems) { PhotoCategory.entries.associateWith { c -> statusItems.count { it.photoCategory == c } } }
@@ -357,7 +365,7 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
         if (selectedTab == 0) statusItems else statusItems.filter { it.photoCategory == PhotoCategory.entries[selectedTab - 1] }
     }
     // 是否已具备读取隐藏原图的权限（root 或已授权 Pictures 目录）；云备份面板里的文案/按钮随授权结果刷新
-    val canReadHidden = remember(cloudReadTick) { vm.canReadHiddenForBackup() }
+    val canAccessHidden = remember(cloudReadTick) { vm.canAccessHiddenForCloud() }
 
     /** 关闭详情弹窗：如果刚看的照片已经滚出可见区域，把网格滚到它所在的位置（与首页详情一致） */
     fun closeDetailAndSyncScroll() {
@@ -541,14 +549,34 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
             cf to (PhotoCategory.entries.firstOrNull { it.label == cf.categoryLabel } ?: PhotoCategory.OTHER)
         }
     }
-    val cloudCounts = remember(cloudItemsWithCategory) {
-        PhotoCategory.entries.associateWith { c -> cloudItemsWithCategory.count { it.second == c } }
+    // 云端浏览：先按「全部 / 已下载 / 未下载」过滤，再按分类胶囊过滤
+    val cloudFilterItems = remember(cloudItemsWithCategory, hiddenFilter, localIdentifiers, cloudInventory.loaded) {
+        when (hiddenFilter) {
+            HiddenFilter.CLOUD_DOWNLOADED -> if (cloudInventory.loaded) {
+                cloudItemsWithCategory.filter { (cf, _) ->
+                    CloudBackupManager.cloudIdentifiersOf(cf).any { it in localIdentifiers }
+                }
+            } else {
+                emptyList()
+            }
+            HiddenFilter.CLOUD_NOT_DOWNLOADED -> if (cloudInventory.loaded) {
+                cloudItemsWithCategory.filter { (cf, _) ->
+                    CloudBackupManager.cloudIdentifiersOf(cf).none { it in localIdentifiers }
+                }
+            } else {
+                emptyList()
+            }
+            else -> cloudItemsWithCategory
+        }
     }
-    val cloudFiltered = remember(cloudItemsWithCategory, cloudSelectedTab) {
+    val cloudCounts = remember(cloudFilterItems) {
+        PhotoCategory.entries.associateWith { c -> cloudFilterItems.count { it.second == c } }
+    }
+    val cloudFiltered = remember(cloudFilterItems, cloudSelectedTab) {
         if (cloudSelectedTab == 0) {
-            cloudItemsWithCategory
+            cloudFilterItems
         } else {
-            cloudItemsWithCategory.filter { it.second == PhotoCategory.entries.getOrNull(cloudSelectedTab - 1) }
+            cloudFilterItems.filter { it.second == PhotoCategory.entries.getOrNull(cloudSelectedTab - 1) }
         }
     }
     val pendingUpload = (items.size - backedUpCount).coerceAtLeast(0)
@@ -562,7 +590,7 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
     // 授权完成后：等云端列表就绪，有待备份照片就直接开始自动上传；全部已备份/未连接则打开云备份面板
     LaunchedEffect(
         autoUploadAfterPermission,
-        canReadHidden,
+        canAccessHidden,
         cloudAuth,
         cloudExpired,
         cloudInventory.loaded,
@@ -570,7 +598,7 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
         cloudInventory.error,
         pendingUpload,
     ) {
-        if (!autoUploadAfterPermission || !canReadHidden) return@LaunchedEffect
+        if (!autoUploadAfterPermission || !canAccessHidden) return@LaunchedEffect
         if (cloudAuth == null || cloudExpired) {
             autoUploadAfterPermission = false
             openCloudSheetWithCheck()
@@ -709,7 +737,7 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                                     hiddenFilterName = option.name
                                     showFilterMenu = false
                                     selectedPaths = emptySet()
-                                    if (option == HiddenFilter.CLOUD_PHOTOS && cloudAuth != null && !cloudInventory.loading) {
+                                    if (option.isCloud && cloudAuth != null && !cloudInventory.loading) {
                                         vm.refreshCloudInventory()
                                     }
                                 }
@@ -734,13 +762,26 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                                     color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
                                 )
                                 FilterSectionHeader("云端")
-                                FilterOptionItem(
-                                    label = HiddenFilter.CLOUD_PHOTOS.label,
-                                    description = HiddenFilter.CLOUD_PHOTOS.description,
-                                    selected = hiddenFilter == HiddenFilter.CLOUD_PHOTOS,
-                                    count = if (cloudInventory.loaded) cloudInventory.files.size else 0,
-                                    onClick = { selectFilter(HiddenFilter.CLOUD_PHOTOS) },
-                                )
+                                CLOUD_FILTERS.forEachIndexed { index, option ->
+                                    val count = when (option) {
+                                        HiddenFilter.CLOUD_DOWNLOADED -> if (cloudInventory.loaded) downloadedCount else 0
+                                        HiddenFilter.CLOUD_NOT_DOWNLOADED -> if (cloudInventory.loaded) pendingDownload else 0
+                                        else -> if (cloudInventory.loaded) cloudCount else 0
+                                    }
+                                    FilterOptionItem(
+                                        label = option.label,
+                                        description = option.description,
+                                        selected = option == hiddenFilter,
+                                        count = count,
+                                        onClick = { selectFilter(option) },
+                                    )
+                                    if (index < CLOUD_FILTERS.lastIndex) {
+                                        HorizontalDivider(
+                                            modifier = Modifier.padding(horizontal = 16.dp),
+                                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                                        )
+                                    }
+                                }
                             }
                         }
                         FilledTonalIconButton(
@@ -798,10 +839,10 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
         },
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding)) {
-            if (hiddenFilter == HiddenFilter.CLOUD_PHOTOS) {
+            if (hiddenFilter.isCloud) {
                 when {
-                    cloudAuth == null -> CloudMessage("请先点击右上角云备份按钮连接 139 云盘")
-                    cloudExpired -> CloudMessage("139 云盘授权已过期，请重新授权", actionLabel = "重新授权") {
+                    cloudAuth == null -> CloudMessage("请先点击右上角云备份按钮连接中移云盘")
+                    cloudExpired -> CloudMessage("中移云盘授权已过期，请重新授权", actionLabel = "重新授权") {
                         showCloudSheet = true
                     }
                     !cloudInventory.loaded -> {
@@ -816,13 +857,13 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                     cloudInventory.files.isEmpty() -> CloudMessage("云端「藏图备份」里还没有照片")
                     else -> {
                         CategoryTabs(
-                            total = cloudInventory.files.size,
+                            total = cloudFilterItems.size,
                             counts = cloudCounts,
                             selected = cloudSelectedTab,
                             onSelect = { cloudSelectedTab = it },
                         )
                         if (cloudFiltered.isEmpty()) {
-                            CloudMessage("这个分组里没有云端照片")
+                            CloudMessage("这个分组里没有云盘照片")
                         } else {
                             LazyVerticalGrid(
                                 columns = GridCells.Adaptive(minSize = 112.dp),
@@ -1004,7 +1045,7 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
             title = { Text("删除云端照片？") },
             text = {
                 Text(
-                    "会把它从 139 云盘移到回收站，可在 139 云盘回收站里恢复。如果本地有从这张云端照片下载的副本，本地副本也会随之移入隐私相册回收站。",
+                    "会把它从中移云盘移到回收站，可在中移云盘回收站里恢复。如果本地有从这张云端照片下载的副本，本地副本也会随之移入隐私相册回收站。",
                     style = MaterialTheme.typography.bodyMedium,
                 )
             },
@@ -1108,7 +1149,7 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
         )
     }
 
-    // ---------------- 139 云盘备份 ----------------
+    // ---------------- 中移云盘备份 ----------------
 
     // 每次打开云备份面板都实时读取云端文件列表，计数以云端真实内容为准
     LaunchedEffect(showCloudSheet) {
@@ -1125,7 +1166,7 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        "139 云盘备份",
+                        "中移云盘备份",
                         style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier.weight(1f),
@@ -1143,7 +1184,7 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                         TextButton(
                             onClick = {
                                 vm.disconnectCloud139()
-                                Toast.makeText(context, "已断开 139 云盘", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(context, "已断开中移云盘", Toast.LENGTH_SHORT).show()
                             },
                             enabled = !anyOpActive,
                             contentPadding = compact,
@@ -1154,7 +1195,7 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                 val auth = cloudAuth
                 if (auth == null) {
                     Text(
-                        "连接 139 云盘后，可以把隐私相册里的原图备份到云端「藏图备份」目录（按分类存放，原文件名不变）。换机或手机丢失时，直接在 139 云盘 App 的「我的云盘 / 藏图备份」里取回。",
+                        "连接中移云盘后，可以把隐私相册里的原图备份到云端「藏图备份」目录（按分类存放，原文件名不变）。换机或手机丢失时，直接在中移云盘 App 的「我的云盘 / 藏图备份」里取回。",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -1165,7 +1206,7 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                             showCloudLogin = true
                         },
                         modifier = Modifier.fillMaxWidth().height(46.dp),
-                    ) { Text("连接 139 云盘") }
+                    ) { Text("连接中移云盘") }
                 } else {
                     Text(
                         "已连接：${Cloud139Store.maskAccount(auth.account)}" + if (cloudExpired) "（授权已过期）" else "",
@@ -1175,7 +1216,7 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                     )
                     if (cloudExpired) {
                         Text(
-                            "授权已过期，请点下方「重新授权」重新登录 139 云盘",
+                            "授权已过期，请点下方「重新授权」重新登录中移云盘",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.error,
                         )
@@ -1241,14 +1282,14 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    if (!canReadHidden) {
+                    if (!canAccessHidden) {
                         Spacer(Modifier.height(6.dp))
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
-                                "上传需要 root 或授权 Pictures 目录（用于读取隐藏原图）",
+                                "上传和下载都需要 root 或授权 Pictures 目录（用于读写隐藏原图）",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.error,
                                 modifier = Modifier.weight(1f),
@@ -1258,14 +1299,6 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                             ) { Text("授权目录") }
                         }
-                    }
-                    if (pendingDownload > 0 && !vm.canWriteHiddenForCloud()) {
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            "下载到隐私相册需要 root 权限",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error,
-                        )
                     }
                     Spacer(Modifier.height(16.dp))
                     Row(
@@ -1278,7 +1311,7 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                                 vm.startCloudBackup()
                             },
                             enabled = cloudInventory.loaded && !cloudInventory.loading && pendingUpload > 0 &&
-                                !anyOpActive && !cloudExpired && canReadHidden,
+                                !anyOpActive && !cloudExpired && canAccessHidden,
                             modifier = Modifier.weight(1f).height(46.dp),
                         ) { Text("上传到云端") }
                         OutlinedButton(
@@ -1287,7 +1320,7 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                                 vm.startCloudDownload()
                             },
                             enabled = cloudInventory.loaded && !cloudInventory.loading && pendingDownload > 0 &&
-                                !anyOpActive && !cloudExpired && vm.canWriteHiddenForCloud(),
+                                !anyOpActive && !cloudExpired && canAccessHidden,
                             modifier = Modifier.weight(1f).height(46.dp),
                         ) { Text("从云端下载") }
                     }

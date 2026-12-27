@@ -22,9 +22,9 @@ import java.util.concurrent.TimeUnit
 import kotlin.random.Random
 
 /**
- * 139 云盘（新个人云）API 客户端。
+ * 中移云盘（新个人云）API 客户端。
  *
- * 非官方接口：参考开源项目 AList/OpenList 的 drivers/139 驱动（Go）移植而来，仅用于个人账号备份。
+ * 非官方接口：参考开源项目 AList/OpenList 的 drivers/中移云盘驱动（Go）移植而来，仅用于个人账号备份。
  * - 认证：Authorization: Basic <base64("pc:账号:token|...|过期毫秒")>
  * - 签名：Mcloud-Sign = "{ts},{rand},{calSign(body, ts, rand)}"
  * - 上传：/file/create 申请上传地址 → PUT 分片到预签名直链 → /file/complete
@@ -49,19 +49,19 @@ class Cloud139Client(
         val expire = parsed?.second ?: 0L
         if (expire > 0) {
             val left = expire - System.currentTimeMillis()
-            if (left < 0) throw AuthExpiredException("139 云盘授权已过期")
+            if (left < 0) throw AuthExpiredException("中移云盘授权已过期")
             if (left < REFRESH_BEFORE_MS) {
-                Log.i(TAG, "139 token 剩余不足 15 天，尝试自动续期")
+                Log.i(TAG, "中移云盘 token 剩余不足 15 天，尝试自动续期")
                 runCatching { refreshToken() }
-                    .onSuccess { Log.i(TAG, "139 token 续期成功") }
-                    .onFailure { Log.w(TAG, "139 云盘 token 续期失败，继续使用旧 token", it) }
+                    .onSuccess { Log.i(TAG, "中移云盘 token 续期成功") }
+                    .onFailure { Log.w(TAG, "中移云盘 token 续期失败，继续使用旧 token", it) }
             }
         }
-        if (account.isEmpty()) throw AuthExpiredException("139 云盘授权信息无效")
-        Log.i(TAG, "139 prepare: account=${Cloud139Store.maskAccount(account)}, expireLeftMin=${if (expire > 0) (expire - System.currentTimeMillis()) / 60000 else -1}")
+        if (account.isEmpty()) throw AuthExpiredException("中移云盘授权信息无效")
+        Log.i(TAG, "中移云盘 prepare: account=${Cloud139Store.maskAccount(account)}, expireLeftMin=${if (expire > 0) (expire - System.currentTimeMillis()) / 60000 else -1}")
         personalHost = ""
         ensurePersonalHost()
-        Log.i(TAG, "139 prepare: personalHost=$personalHost")
+        Log.i(TAG, "中移云盘 prepare: personalHost=$personalHost")
         account
     }
 
@@ -122,7 +122,7 @@ class Cloud139Client(
         return null
     }
 
-    /** 139 接口可能返回 "nextPageCursor": null，Android 的 optString 会变成字符串 "null"，
+    /** 中移云盘接口可能返回 "nextPageCursor": null，Android 的 optString 会变成字符串 "null"，
      *  再拿去请求下一页会报「游标已过期」，这里统一当空处理 */
     private fun nextCursor(data: JSONObject): String =
         if (data.isNull("nextPageCursor")) "" else data.optString("nextPageCursor").takeIf { it != "null" }.orEmpty()
@@ -187,7 +187,7 @@ class Cloud139Client(
                 throw e
             } catch (e: CloudException) {
                 if (pageSize > 100) {
-                    Log.w(TAG, "139 列表 pageSize=$pageSize 不被接受，回退 100：${e.message}")
+                    Log.w(TAG, "中移云盘列表 pageSize=$pageSize 不被接受，回退 100：${e.message}")
                     pageSize = 100
                     listFiles(parentId, 100, cursor)
                 } else {
@@ -224,7 +224,7 @@ class Cloud139Client(
             JSONObject().apply { put("fileId", fileId) },
             needData = true,
         ) ?: throw CloudException("获取下载地址失败")
-        Log.i(TAG, "139 getDownloadUrl fields: " + data.keys().asSequence().joinToString { k ->
+        Log.i(TAG, "中移云盘 getDownloadUrl fields: " + data.keys().asSequence().joinToString { k ->
             "$k=" + if (data.isNull(k)) "null" else "set"
         })
         // optString 对 JSON null 会返回字符串 "null"，这里必须当空处理，否则会拿 "null" 当 URL
@@ -296,7 +296,7 @@ class Cloud139Client(
         if (returnedParts == null || returnedParts.length() == 0) {
             // 秒传命中：无需上传文件内容
             if (createResp.optBoolean("rapidUpload")) return@withContext UploadResult(fileId, remoteName)
-            throw CloudException("139 云盘未返回上传地址")
+            throw CloudException("中移云盘未返回上传地址")
         }
 
         val uploadUrls = HashMap<Int, String>()
@@ -398,7 +398,7 @@ class Cloud139Client(
         }
     }
 
-    /** 批量删除云端文件（移到 139 云盘回收站，可在 139 App 回收站恢复） */
+    /** 批量删除云端文件（移到中移云盘回收站，可在中移云盘 App 回收站恢复） */
     suspend fun deleteFiles(fileIds: List<String>): Unit = withContext(Dispatchers.IO) {
         if (fileIds.isEmpty()) return@withContext
         personalPost(
@@ -432,14 +432,14 @@ class Cloud139Client(
         )
         val text = executeSigned(ROUTE_URL, body, headers)
         val obj = runCatching { JSONObject(text) }.getOrElse {
-            throw CloudException("139 云盘线路接口返回异常：${text.take(120)}")
+            throw CloudException("中移云盘线路接口返回异常：${text.take(120)}")
         }
         if (!obj.optBoolean("success", false)) {
             val message = obj.optString("message")
             val code = obj.optString("code")
-            Log.w(TAG, "139 线路失败 code=$code message=$message body=${text.take(300)}")
-            if (looksLikeAuthError(code, message)) throw AuthExpiredException(message.ifBlank { "139 云盘授权已失效" })
-            throw CloudException(message.ifBlank { "获取 139 云盘线路失败（$code）" }, code)
+            Log.w(TAG, "中移云盘线路失败 code=$code message=$message body=${text.take(300)}")
+            if (looksLikeAuthError(code, message)) throw AuthExpiredException(message.ifBlank { "中移云盘授权已失效" })
+            throw CloudException(message.ifBlank { "获取中移云盘线路失败（$code）" }, code)
         }
         val list = obj.optJSONObject("data")?.optJSONArray("routePolicyList") ?: JSONArray()
         for (i in 0 until list.length()) {
@@ -452,7 +452,7 @@ class Cloud139Client(
                 }
             }
         }
-        throw CloudException("未找到 139 云盘个人云地址")
+        throw CloudException("未找到中移云盘个人云地址")
     }
 
     private fun commonHeaders(): Map<String, String> = linkedMapOf(
@@ -495,12 +495,12 @@ class Cloud139Client(
         http.newCall(builder.build()).execute().use { resp ->
             val text = resp.body?.string().orEmpty()
             if (resp.code == 401 || resp.code == 403) {
-                Log.w(TAG, "139 请求 HTTP ${resp.code}: $url")
-                throw AuthExpiredException("139 云盘授权已失效（HTTP ${resp.code}）")
+                Log.w(TAG, "中移云盘请求 HTTP ${resp.code}: $url")
+                throw AuthExpiredException("中移云盘授权已失效（HTTP ${resp.code}）")
             }
             if (!resp.isSuccessful) {
-                Log.w(TAG, "139 请求失败 HTTP ${resp.code}: $url body=${text.take(200)}")
-                throw CloudException("139 云盘请求失败：HTTP ${resp.code}")
+                Log.w(TAG, "中移云盘请求失败 HTTP ${resp.code}: $url body=${text.take(200)}")
+                throw CloudException("中移云盘请求失败：HTTP ${resp.code}")
             }
             return text
         }
@@ -508,14 +508,14 @@ class Cloud139Client(
 
     private fun parseResp(text: String, needData: Boolean): JSONObject? {
         val obj = runCatching { JSONObject(text) }.getOrElse {
-            throw CloudException("139 云盘返回异常：${text.take(120)}")
+            throw CloudException("中移云盘返回异常：${text.take(120)}")
         }
         if (!obj.optBoolean("success", false)) {
             val message = obj.optString("message")
             val code = obj.optString("code")
-            Log.w(TAG, "139 业务失败 code=$code message=$message body=${text.take(300)}")
-            if (looksLikeAuthError(code, message)) throw AuthExpiredException(message.ifBlank { "139 云盘授权已失效" })
-            throw CloudException(message.ifBlank { "139 云盘操作失败（$code）" }, code)
+            Log.w(TAG, "中移云盘业务失败 code=$code message=$message body=${text.take(300)}")
+            if (looksLikeAuthError(code, message)) throw AuthExpiredException(message.ifBlank { "中移云盘授权已失效" })
+            throw CloudException(message.ifBlank { "中移云盘操作失败（$code）" }, code)
         }
         return if (needData) obj.optJSONObject("data") else null
     }
@@ -584,7 +584,7 @@ class Cloud139Client(
             return sb.toString()
         }
 
-        /** 139 云盘请求签名：md5( md5(base64(sort(encodeURIComponent(body)))) + md5("ts:rand") ) 转大写 */
+        /** 中移云盘请求签名：md5( md5(base64(sort(encodeURIComponent(body)))) + md5("ts:rand") ) 转大写 */
         fun calSign(body: String, ts: String, randStr: String): String {
             val encoded = encodeURIComponent(body)
             val sorted = encoded.toCharArray().sorted().joinToString("")
@@ -602,7 +602,7 @@ class Cloud139Client(
 }
 
 /**
- * 判断 139 返回的业务错误是否属于授权/登录失效。
+ * 判断中移云盘返回的业务错误是否属于授权/登录失效。
  * 注意不能直接做子串匹配数字：例如业务错误码 04010327（文件内容摘要值不匹配）里含有 "401"，
  * 会被误判成授权过期，导致上传中断并让用户以为授权失效。
  */

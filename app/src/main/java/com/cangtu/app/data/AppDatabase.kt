@@ -22,7 +22,7 @@ abstract class AppDatabase : RoomDatabase() {
             }
         }
 
-        /** v11 -> v12：新增 139 云盘备份记录表（不清空已有数据） */
+        /** v11 -> v12：新增中移云盘备份记录表（不清空已有数据） */
         val MIGRATION_11_12 = object : Migration(11, 12) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL(

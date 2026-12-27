@@ -64,6 +64,9 @@ class PrivateAlbumManager(
     private val context: Context,
     private val dao: PhotoDao,
 ) {
+    /** SAF 创建隐藏文件时串行化目录创建/重名检查 */
+    private val safWriteLock = Any()
+
     data class OpResult(
         val moved: Int,
         val failed: Int,
@@ -980,15 +983,13 @@ class PrivateAlbumManager(
 
     // ---------------- 云备份读取隐藏原图 ----------------
 
-    /** 当前是否有办法读取隐藏原图（用于云备份）：有 root 或已授权 SAF 的 Pictures 目录 */
-    fun canReadHiddenFiles(): Boolean = hasSafTree() || RootHelper.peek() == true
-
-    /** 是否能往隐私相册目录写文件（从云端下载到隐私相册需要 root；不触发 su 探测） */
-    fun canWriteHiddenFiles(): Boolean = RootHelper.peek() == true
+    /** 是否有权限读写隐藏原图（云备份上传/下载共用）：有 root 或已授权 Pictures 目录（SAF） */
+    fun canAccessHiddenFiles(): Boolean = hasSafTree() || RootHelper.peek() == true
 
     /**
-     * 把从云端下载的临时文件导入隐私相册（需要 root）：
-     * 复制到 Pictures/.PrivateAlbum/<分类>/<文件名>，重名自动加序号，生成预览图，返回新记录。
+     * 把从云端下载的临时文件导入隐私相册：
+     * Pictures/.PrivateAlbum/<分类>/<文件名>，重名自动加序号，生成预览图，返回新记录。
+     * 有 root 时直接 cp；没有 root 但已授权 Pictures 目录时通过 SAF 创建文档并写入，不需要 root。
      * 新记录使用负数合成 mediaId（云端照片没有本地 MediaStore id），元数据用负数避开已有 id。
      */
     suspend fun importHiddenFromTemp(
@@ -998,7 +999,7 @@ class PrivateAlbumManager(
         categoryKey: String,
         mediaId: Long,
     ): HiddenPhotoEntity? = withContext(Dispatchers.IO) {
-        if (!(RootHelper.peek() == true || RootHelper.isRootAvailable())) return@withContext null
+        if (RootHelper.peek() != true && !RootHelper.isRootAvailable() && !hasSafTree()) return@withContext null
         if (!temp.exists() || temp.length() <= 0) return@withContext null
         val safeLabel = categoryLabel.substringAfterLast('/').substringAfterLast('\\')
         if (safeLabel.isEmpty() || safeLabel == "." || safeLabel == "..") return@withContext null
@@ -1006,6 +1007,34 @@ class PrivateAlbumManager(
         if (name.isEmpty() || name == "." || name == "..") return@withContext null
         val size = temp.length()
         val dirRel = "$HIDDEN_ROOT_REL/$safeLabel"
+        val written = (if (RootHelper.peek() == true || RootHelper.isRootAvailable()) {
+            importHiddenViaRoot(temp, dirRel, name)
+        } else {
+            importHiddenViaSaf(temp, dirRel, name)
+        }) ?: return@withContext null
+        val (actualRel, actualName) = written
+        // 预览图（供隐私相册网格显示）
+        try {
+            if (!previewFile(mediaId).exists()) savePreviewFromStream(temp.inputStream(), previewFile(mediaId))
+        } catch (_: Exception) {
+        }
+        val now = System.currentTimeMillis()
+        HiddenPhotoEntity(
+            hiddenPath = "$ROOT_PREFIX$actualRel/$actualName",
+            originalPath = "${ROOT_PREFIX}Pictures/$actualName",
+            displayName = actualName,
+            category = categoryKey,
+            mediaId = mediaId,
+            size = size,
+            dateModified = now,
+            hiddenAt = now,
+            source = HiddenPhotoEntity.SOURCE_CLOUD,
+        )
+    }
+
+    /** root 写入：cp 到隐藏目录并放开读权限；返回 (相对目录, 实际文件名) */
+    private fun importHiddenViaRoot(temp: File, dirRel: String, fileName: String): Pair<String, String>? {
+        var name = fileName
         val dirAbs = "$ROOT_PREFIX$dirRel"
         RootHelper.run("mkdir -p ${shQuote(dirAbs)}")
         var dstAbs = "$dirAbs/$name"
@@ -1026,24 +1055,133 @@ class PrivateAlbumManager(
         val res = RootHelper.run(
             "cp ${shQuote(temp.absolutePath)} ${shQuote(dstAbs)} && chmod 644 ${shQuote(dstAbs)} && echo __COPIED__",
         )
-        if (res == null || !res.first || !res.second.contains("__COPIED__") || !rootExists(dstAbs)) return@withContext null
-        // 预览图（供隐私相册网格显示）
+        if (res == null || !res.first || !res.second.contains("__COPIED__") || !rootExists(dstAbs)) return null
+        return dirRel to name
+    }
+
+    /** 无 root 时通过已授权的 Pictures 目录（SAF）创建隐藏文件并写入内容 */
+    private fun importHiddenViaSaf(temp: File, dirRel: String, fileName: String): Pair<String, String>? {
+        val tree = savedTreeUri() ?: return null
+        val resolver = context.contentResolver
+        var name = fileName
+        val created: Uri = try {
+            synchronized(safWriteLock) {
+                val dirUri = safEnsureDir(tree, dirRel)
+                if (dirUri == null) {
+                    null
+                } else {
+                    val existing = safChildNames(tree, dirRel)
+                    if (name in existing) {
+                        val (base, ext) = splitNameExt(name)
+                        var i = 1
+                        while (true) {
+                            val cand = "$base ($i)$ext"
+                            if (cand !in existing) {
+                                name = cand
+                                break
+                            }
+                            i++
+                        }
+                    }
+                    DocumentsContract.createDocument(resolver, dirUri, mimeForImport(name, temp), name)
+                }
+            }
+        } catch (e: Exception) {
+            android.util.Log.w("CangTu", "SAF 创建隐藏文件失败：$dirRel/$name", e)
+            null
+        } ?: return null
+        val copied = try {
+            resolver.openOutputStream(created, "w")?.use { out ->
+                temp.inputStream().use { input -> input.copyTo(out) }
+            }
+            true
+        } catch (e: Exception) {
+            android.util.Log.w("CangTu", "SAF 写入隐藏文件失败：$dirRel/$name", e)
+            false
+        }
+        if (!copied) {
+            runCatching { DocumentsContract.deleteDocument(resolver, created) }
+            return null
+        }
+        // 从返回的文档 id 取 SAF 实际使用的目录和文件名（重名时可能被自动改名）
+        val docId = runCatching { DocumentsContract.getDocumentId(created) }.getOrNull()
+        val actualPath = docId?.removePrefix("primary:")?.takeIf { it.isNotEmpty() && !it.startsWith("raw:") }
+            ?: "$dirRel/$name"
+        val actualRel = actualPath.substringBeforeLast('/', dirRel)
+        val actualName = actualPath.substringAfterLast('/')
+        return actualRel to actualName
+    }
+
+    /** SAF 下确保目录存在（从 Pictures 根逐级创建），返回目录文档 URI */
+    private fun safEnsureDir(tree: Uri, relDir: String): Uri? {
+        val resolver = context.contentResolver
+        val segments = relDir.split('/').filter { it.isNotEmpty() }
+        if (segments.isEmpty()) return null
+        val rootId = DocumentsContract.getTreeDocumentId(tree)
+        if (!rootId.equals("primary:${segments.first()}", ignoreCase = true)) return null
+        var curRel = segments.first()
+        var curUri = DocumentsContract.buildDocumentUriUsingTree(tree, "primary:$curRel")
+        if (!safDocExists(curUri)) return null
+        for (seg in segments.drop(1)) {
+            val nextRel = "$curRel/$seg"
+            val existing = DocumentsContract.buildDocumentUriUsingTree(tree, "primary:$nextRel")
+            if (safDocExists(existing)) {
+                curRel = nextRel
+                curUri = existing
+                continue
+            }
+            val made = DocumentsContract.createDocument(
+                resolver,
+                curUri,
+                DocumentsContract.Document.MIME_TYPE_DIR,
+                seg,
+            ) ?: return null
+            curRel = DocumentsContract.getDocumentId(made).removePrefix("primary:")
+            curUri = made
+        }
+        return curUri
+    }
+
+    private fun safDocExists(uri: Uri): Boolean = try {
+        context.contentResolver.query(
+            uri,
+            arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID),
+            null, null, null,
+        )?.use { it.moveToFirst() } ?: false
+    } catch (_: Exception) {
+        false
+    }
+
+    private fun safChildNames(tree: Uri, relDir: String): Set<String> {
+        val out = HashSet<String>()
         try {
-            if (!previewFile(mediaId).exists()) savePreviewFromStream(temp.inputStream(), previewFile(mediaId))
+            val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(tree, "primary:$relDir")
+            context.contentResolver.query(
+                childrenUri,
+                arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME),
+                null, null, null,
+            )?.use { c ->
+                val idx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                while (c.moveToNext()) {
+                    if (idx >= 0) c.getString(idx)?.let { out += it }
+                }
+            }
         } catch (_: Exception) {
         }
-        val now = System.currentTimeMillis()
-        HiddenPhotoEntity(
-            hiddenPath = "$ROOT_PREFIX$dirRel/$name",
-            originalPath = "${ROOT_PREFIX}Pictures/$name",
-            displayName = name,
-            category = categoryKey,
-            mediaId = mediaId,
-            size = size,
-            dateModified = now,
-            hiddenAt = now,
-            source = HiddenPhotoEntity.SOURCE_CLOUD,
-        )
+        return out
+    }
+
+    private fun mimeForImport(name: String, temp: File): String {
+        val ext = name.substringAfterLast('.', "").lowercase()
+        MIME_BY_EXT[ext]?.let { return it }
+        return try {
+            val header = ByteArray(16)
+            val n = temp.inputStream().use { it.read(header) }
+            val hExt = if (n > 0) HashName.extFromHeader(header.copyOf(n)) else null
+            MIME_BY_EXT[hExt] ?: "image/*"
+        } catch (_: Exception) {
+            "image/*"
+        }
     }
 
     data class HiddenOriginal(val file: File?, val resolution: Pair<Int, Int>?)
