@@ -132,7 +132,47 @@ class Cloud139Client(
         findChildFolder(parentId, name)
     }
 
-    data class CloudFileInfo(val fileId: String, val name: String, val size: Long, val isFolder: Boolean)
+    data class CloudFileInfo(
+        val fileId: String,
+        val name: String,
+        val size: Long,
+        val isFolder: Boolean,
+        val thumbnailUrl: String = "",
+    )
+
+    /** 从 /file/list 返回的条目里取缩略图直链（优先 Large，其次 Small，再任意一个） */
+    private fun pickThumbnailUrl(item: JSONObject): String {
+        fun clean(raw: String?): String {
+            val u = raw?.trim().orEmpty()
+            return if (u.isNotEmpty() && u != "null" && u.startsWith("http")) u else ""
+        }
+        val byStyle = HashMap<String, String>()
+        // thumbnailUrls: [{"style":"Small","url":"..."},{"style":"Large","url":"..."}]
+        val arr = item.optJSONArray("thumbnailUrls")
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val style = o.optString("style")
+                val url = clean(if (o.isNull("url")) "" else o.optString("url"))
+                if (url.isNotEmpty()) byStyle[style] = url
+            }
+        }
+        // 兼容 thumbnailUrls 为 {"Large":"...","Small":"..."} 对象的情况
+        val obj = item.optJSONObject("thumbnailUrls")
+        if (obj != null) {
+            for (k in obj.keys()) {
+                val url = clean(if (obj.isNull(k)) "" else obj.optString(k))
+                if (url.isNotEmpty()) byStyle[k] = url
+            }
+        }
+        // 兼容直接挂在条目上的字段
+        for (k in listOf("thumbnailUrl", "largeThumbnailUrl", "smallThumbnailUrl")) {
+            val url = clean(if (item.isNull(k)) "" else item.optString(k))
+            if (url.isNotEmpty()) byStyle.putIfAbsent(k, url)
+        }
+        return byStyle["Large"] ?: byStyle["large"] ?: byStyle["Small"] ?: byStyle["small"]
+            ?: byStyle.values.firstOrNull().orEmpty()
+    }
 
     /** 分页列出 parentId 下的全部文件/文件夹（先尝试大页减少请求数，服务端不接受时退回 100） */
     suspend fun listAllFiles(parentId: String): List<CloudFileInfo> = withContext(Dispatchers.IO) {
@@ -160,12 +200,14 @@ class Cloud139Client(
                 val id = it.optString("fileId")
                 val name = it.optString("name")
                 if (id.isEmpty() || name.isEmpty()) continue
+                val isFolder = it.optString("type") == "folder"
                 out.add(
                     CloudFileInfo(
                         fileId = id,
                         name = name,
                         size = it.optLong("size", 0L),
-                        isFolder = it.optString("type") == "folder",
+                        isFolder = isFolder,
+                        thumbnailUrl = if (isFolder) "" else pickThumbnailUrl(it),
                     ),
                 )
             }

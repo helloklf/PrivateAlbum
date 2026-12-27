@@ -1,6 +1,7 @@
 package com.cangtu.app.ui
 
 import android.content.Context
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -44,6 +45,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
@@ -56,6 +58,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -101,12 +104,15 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
+import coil.compose.SubcomposeAsyncImage
 import coil.request.ImageRequest
 import com.cangtu.app.data.Cloud139Store
 import com.cangtu.app.data.CloudBackupManager
 import com.cangtu.app.data.HiddenPhotoEntity
 import com.cangtu.app.data.PhotoCategory
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -119,13 +125,21 @@ private val HiddenPathsSaver = listSaver<Set<String>, String>(
 
 private enum class HiddenConfirmAction { RESTORE, DELETE }
 
-/** 隐私相册右上角过滤条件：全部 / 已备份 / 未备份 / 已从云端删除 */
+/** 隐私相册右上角过滤条件：本地 4 项 + 云端浏览 */
 private enum class HiddenFilter(val label: String, val description: String) {
     ALL("全部", "所有隐私照片"),
     BACKED_UP("已备份", "已上传云端的"),
     NOT_BACKED_UP("未备份", "从未上传云端的"),
     CLOUD_DELETED("已从云端删除", "上传过，但云端已删的"),
+    CLOUD_PHOTOS("云端照片", "显示云盘中的内容"),
 }
+
+private val LOCAL_FILTERS = listOf(
+    HiddenFilter.ALL,
+    HiddenFilter.BACKED_UP,
+    HiddenFilter.NOT_BACKED_UP,
+    HiddenFilter.CLOUD_DELETED,
+)
 
 // 「同时删除云端备份」上次选择（删除、恢复各存一份）
 private const val KEY_DELETE_CLOUD_ON_DELETE = "privacy_delete_cloud_on_delete"
@@ -153,6 +167,10 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
     var showFilterMenu by remember { mutableStateOf(false) }
     var hiddenFilterName by rememberSaveable { mutableStateOf(HiddenFilter.ALL.name) }
     val hiddenFilter = HiddenFilter.entries.firstOrNull { it.name == hiddenFilterName } ?: HiddenFilter.ALL
+    var cloudSelectedTab by rememberSaveable { mutableStateOf(0) }
+    var cloudDetailKey by rememberSaveable { mutableStateOf<String?>(null) }
+    var cloudDeleteTarget by remember { mutableStateOf<CloudBackupManager.CloudFile?>(null) }
+    var cloudDeleting by remember { mutableStateOf(false) }
 
     // 备份进度弹窗显示期间保持屏幕常亮（点「后台进行」后交给唤醒锁，不再强制亮屏）
     val keepScreenOn = opProgress.active && opProgress.canCancel && !backupProgressHidden
@@ -282,6 +300,7 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                 it.hiddenPath !in backedUpPaths && it.hiddenPath !in cloudDeletedPaths
             }
             HiddenFilter.CLOUD_DELETED -> items.filter { it.hiddenPath in cloudDeletedPaths }
+            HiddenFilter.CLOUD_PHOTOS -> emptyList()
         }
     }
     val counts = remember(statusItems) { PhotoCategory.entries.associateWith { c -> statusItems.count { it.photoCategory == c } } }
@@ -426,6 +445,22 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
         }
     }
     val cloudDeletedUploadedCount = cloudDeletedPaths.size
+    // 云端浏览：云端文件 → (文件, 分类)
+    val cloudItemsWithCategory = remember(cloudInventory.files) {
+        cloudInventory.files.map { cf ->
+            cf to (PhotoCategory.entries.firstOrNull { it.label == cf.categoryLabel } ?: PhotoCategory.OTHER)
+        }
+    }
+    val cloudCounts = remember(cloudItemsWithCategory) {
+        PhotoCategory.entries.associateWith { c -> cloudItemsWithCategory.count { it.second == c } }
+    }
+    val cloudFiltered = remember(cloudItemsWithCategory, cloudSelectedTab) {
+        if (cloudSelectedTab == 0) {
+            cloudItemsWithCategory
+        } else {
+            cloudItemsWithCategory.filter { it.second == PhotoCategory.entries.getOrNull(cloudSelectedTab - 1) }
+        }
+    }
     val pendingUpload = (items.size - backedUpCount).coerceAtLeast(0)
     val pendingDownload = (cloudCount - downloadedCount).coerceAtLeast(0)
     val lastBackupAt = remember(items, backupById) {
@@ -444,14 +479,39 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                             style = MaterialTheme.typography.titleLarge,
                             fontWeight = FontWeight.Bold,
                         )
-                        Text(
-                            if (inSelection) "点按照片继续选择 · 横向滑动框选 / 取消"
-                            else "共${items.size}张，已上传${backedUpCount}张",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                        if (inSelection) {
+                            Text(
+                                "点按照片继续选择 · 横向滑动框选 / 取消",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        } else {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                val uploadFraction = if (items.isEmpty()) 0f else backedUpCount.toFloat() / items.size
+                                LinearProgressIndicator(
+                                    progress = { uploadFraction.coerceIn(0f, 1f) },
+                                    modifier = Modifier
+                                        .width(40.dp)
+                                        .height(4.dp)
+                                        .clip(RoundedCornerShape(50)),
+                                    color = MaterialTheme.colorScheme.primary,
+                                    trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
+                                    drawStopIndicator = {},
+                                )
+                                Text(
+                                    "已上传${backedUpCount}/${items.size}张",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
                     }
                 },
                 navigationIcon = {
@@ -497,75 +557,42 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                                 shadowElevation = 10.dp,
                                 modifier = Modifier.width(256.dp),
                             ) {
-                                HiddenFilter.entries.forEachIndexed { index, option ->
-                                    val selected = option == hiddenFilter
-                                    DropdownMenuItem(
-                                        leadingIcon = {
-                                            Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) {
-                                                if (selected) {
-                                                    Icon(
-                                                        Icons.Filled.Check,
-                                                        contentDescription = null,
-                                                        tint = MaterialTheme.colorScheme.primary,
-                                                        modifier = Modifier.size(20.dp),
-                                                    )
-                                                }
-                                            }
-                                        },
-                                        text = {
-                                            Column {
-                                                Text(
-                                                    option.label,
-                                                    style = MaterialTheme.typography.bodyLarge,
-                                                    fontWeight = FontWeight.Medium,
-                                                    color = if (selected) {
-                                                        MaterialTheme.colorScheme.primary
-                                                    } else {
-                                                        MaterialTheme.colorScheme.onSurface
-                                                    },
-                                                )
-                                                Text(
-                                                    option.description,
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                )
-                                            }
-                                        },
-                                        trailingIcon = {
-                                            Surface(
-                                                shape = RoundedCornerShape(50),
-                                                color = if (selected) {
-                                                    MaterialTheme.colorScheme.primaryContainer
-                                                } else {
-                                                    MaterialTheme.colorScheme.surfaceContainerHighest
-                                                },
-                                            ) {
-                                                Text(
-                                                    "${filterCounts[option] ?: 0}",
-                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 1.dp),
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = if (selected) {
-                                                        MaterialTheme.colorScheme.onPrimaryContainer
-                                                    } else {
-                                                        MaterialTheme.colorScheme.onSurfaceVariant
-                                                    },
-                                                )
-                                            }
-                                        },
-                                        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 4.dp),
-                                        onClick = {
-                                            hiddenFilterName = option.name
-                                            showFilterMenu = false
-                                            selectedPaths = emptySet()
-                                        },
+                                fun selectFilter(option: HiddenFilter) {
+                                    hiddenFilterName = option.name
+                                    showFilterMenu = false
+                                    selectedPaths = emptySet()
+                                    if (option == HiddenFilter.CLOUD_PHOTOS && cloudAuth != null && !cloudInventory.loading) {
+                                        vm.refreshCloudInventory()
+                                    }
+                                }
+                                FilterSectionHeader("本地")
+                                LOCAL_FILTERS.forEachIndexed { index, option ->
+                                    FilterOptionItem(
+                                        label = option.label,
+                                        description = option.description,
+                                        selected = option == hiddenFilter,
+                                        count = filterCounts[option] ?: 0,
+                                        onClick = { selectFilter(option) },
                                     )
-                                    if (index < HiddenFilter.entries.lastIndex) {
+                                    if (index < LOCAL_FILTERS.lastIndex) {
                                         HorizontalDivider(
                                             modifier = Modifier.padding(horizontal = 16.dp),
                                             color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
                                         )
                                     }
                                 }
+                                HorizontalDivider(
+                                    modifier = Modifier.padding(vertical = 4.dp),
+                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
+                                )
+                                FilterSectionHeader("云端")
+                                FilterOptionItem(
+                                    label = HiddenFilter.CLOUD_PHOTOS.label,
+                                    description = HiddenFilter.CLOUD_PHOTOS.description,
+                                    selected = hiddenFilter == HiddenFilter.CLOUD_PHOTOS,
+                                    count = if (cloudInventory.loaded) cloudInventory.files.size else 0,
+                                    onClick = { selectFilter(HiddenFilter.CLOUD_PHOTOS) },
+                                )
                             }
                         }
                         FilledTonalIconButton(
@@ -614,7 +641,53 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
         },
     ) { padding ->
         Column(Modifier.fillMaxSize().padding(padding)) {
-            if (items.isEmpty()) {
+            if (hiddenFilter == HiddenFilter.CLOUD_PHOTOS) {
+                when {
+                    cloudAuth == null -> CloudMessage("请先点击右上角云备份按钮连接 139 云盘")
+                    cloudExpired -> CloudMessage("139 云盘授权已过期，请重新授权", actionLabel = "重新授权") {
+                        showCloudSheet = true
+                    }
+                    !cloudInventory.loaded -> {
+                        if (cloudInventory.error != null && !cloudInventory.loading) {
+                            CloudMessage("云端读取失败：${cloudInventory.error}", actionLabel = "重试") {
+                                vm.refreshCloudInventory()
+                            }
+                        } else {
+                            CloudMessage("云端照片加载中…")
+                        }
+                    }
+                    cloudInventory.files.isEmpty() -> CloudMessage("云端「藏图备份」里还没有照片")
+                    else -> {
+                        CategoryTabs(
+                            total = cloudInventory.files.size,
+                            counts = cloudCounts,
+                            selected = cloudSelectedTab,
+                            onSelect = { cloudSelectedTab = it },
+                        )
+                        if (cloudFiltered.isEmpty()) {
+                            CloudMessage("这个分组里没有云端照片")
+                        } else {
+                            LazyVerticalGrid(
+                                columns = GridCells.Adaptive(minSize = 112.dp),
+                                modifier = Modifier.fillMaxSize(),
+                                contentPadding = PaddingValues(4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                items(cloudFiltered, key = { it.first.fileId }) { (cf, cat) ->
+                                    CloudCell(
+                                        cf = cf,
+                                        category = cat,
+                                        downloaded = CloudBackupManager.cloudIdentifiersOf(cf)
+                                            .any { it in localIdentifiers },
+                                        onClick = { cloudDetailKey = cf.fileId },
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (items.isEmpty()) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -759,6 +832,36 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
             },
             dismissButton = {
                 TextButton(onClick = { confirmAction = null }, enabled = !restoring) { Text("取消") }
+            },
+        )
+    }
+
+    cloudDeleteTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { if (!cloudDeleting) cloudDeleteTarget = null },
+            title = { Text("删除云端照片？") },
+            text = {
+                Text(
+                    "会把它从 139 云盘移到回收站，可在 139 云盘回收站里恢复。如果本地有从这张云端照片下载的副本，本地副本也会随之移入隐私相册回收站。",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        cloudDeleting = true
+                        vm.deleteCloudPhoto(target) { ok, msg ->
+                            cloudDeleting = false
+                            cloudDeleteTarget = null
+                            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                            if (ok && cloudDetailKey == target.fileId) cloudDetailKey = null
+                        }
+                    },
+                    enabled = !cloudDeleting,
+                ) { Text("删除", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { cloudDeleteTarget = null }, enabled = !cloudDeleting) { Text("取消") }
             },
         )
     }
@@ -1262,6 +1365,302 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
             }
         }
     }
+
+    // ---------------- 云端照片详情 ----------------
+    val cloudDetail = cloudDetailKey?.let { key ->
+        cloudFiltered.firstOrNull { it.first.fileId == key }?.first
+            ?: cloudInventory.files.firstOrNull { it.fileId == key }
+    }
+    if (cloudDetail != null) {
+        val cloudPagerList = if (cloudFiltered.any { it.first.fileId == cloudDetail.fileId }) {
+            cloudFiltered.map { it.first }
+        } else {
+            listOf(cloudDetail)
+        }
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        val initialPage = remember(cloudDetail.fileId) {
+            cloudPagerList.indexOfFirst { it.fileId == cloudDetail.fileId }.coerceAtLeast(0)
+        }
+        val pagerState = rememberPagerState(initialPage = initialPage) { cloudPagerList.size }
+        val pagerFling = PagerDefaults.flingBehavior(
+            state = pagerState,
+            pagerSnapDistance = PagerSnapDistance.atMost(1),
+        )
+        LaunchedEffect(pagerState, cloudPagerList.size) {
+            snapshotFlow { pagerState.settledPage }.collect { page ->
+                cloudPagerList.getOrNull(page)?.let { cloudDetailKey = it.fileId }
+            }
+        }
+        val currentCloud = cloudPagerList.getOrNull(pagerState.currentPage)
+        // 各页原图加载后解析出的分辨率，显示在左上角（与本地详情一致）
+        val resolutionMap = remember { mutableStateMapOf<String, Pair<Int, Int>>() }
+        val currentResolution = currentCloud?.let { resolutionMap[it.fileId] }
+        ModalBottomSheet(
+            onDismissRequest = { cloudDetailKey = null },
+            sheetState = sheetState,
+            dragHandle = {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 12.dp, bottom = 8.dp),
+                ) {
+                    Text(
+                        text = currentResolution?.let { (w, h) -> "$w × $h" } ?: "",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .align(Alignment.CenterStart)
+                            .padding(start = 20.dp),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .size(width = 32.dp, height = 4.dp)
+                            .clip(RoundedCornerShape(50))
+                            .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)),
+                    )
+                    if (cloudPagerList.size > 1) {
+                        Text(
+                            "${pagerState.currentPage + 1} / ${cloudPagerList.size}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier
+                                .align(Alignment.CenterEnd)
+                                .padding(end = 20.dp),
+                        )
+                    }
+                }
+            },
+        ) {
+            HorizontalPager(
+                state = pagerState,
+                flingBehavior = pagerFling,
+                modifier = Modifier.fillMaxWidth().fillMaxHeight(0.90f),
+            ) { page ->
+                val cf = cloudPagerList.getOrNull(page) ?: return@HorizontalPager
+                var originalFile by remember(cf.fileId) { mutableStateOf<File?>(null) }
+                var loadState by remember(cf.fileId) { mutableStateOf(0) } // 0 加载中 1 成功 2 失败
+                var retryTick by remember(cf.fileId) { mutableStateOf(0) }
+                LaunchedEffect(cf.fileId, retryTick) {
+                    loadState = 0
+                    vm.loadCloudOriginal(cf) { f ->
+                        originalFile = f
+                        loadState = if (f != null) 1 else 2
+                    }
+                }
+                LaunchedEffect(originalFile) {
+                    val f = originalFile ?: return@LaunchedEffect
+                    if (cf.fileId in resolutionMap) return@LaunchedEffect
+                    val size = withContext(Dispatchers.IO) {
+                        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                        runCatching { BitmapFactory.decodeFile(f.absolutePath, opts) }
+                        if (opts.outWidth > 0 && opts.outHeight > 0) opts.outWidth to opts.outHeight else null
+                    }
+                    if (size != null) resolutionMap[cf.fileId] = size
+                }
+                val cat = PhotoCategory.entries.firstOrNull { it.label == cf.categoryLabel } ?: PhotoCategory.OTHER
+                Column(Modifier.fillMaxSize().padding(horizontal = 20.dp).padding(bottom = 20.dp)) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                            .padding(vertical = 8.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (originalFile != null) {
+                            AsyncImage(
+                                model = ImageRequest.Builder(context)
+                                    .data(originalFile)
+                                    .memoryCacheKey("cloud-original-${cf.fileId}")
+                                    .build(),
+                                contentDescription = cf.name,
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        } else {
+                            if (cf.thumbnailUrl.isNotBlank()) {
+                                AsyncImage(
+                                    model = ImageRequest.Builder(context)
+                                        .data(cf.thumbnailUrl)
+                                        .memoryCacheKey("cloud-thumb-${cf.fileId}")
+                                        .diskCacheKey("cloud-thumb-${cf.fileId}")
+                                        .crossfade(true)
+                                        .build(),
+                                    contentDescription = cf.name,
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier.fillMaxSize(),
+                                )
+                            }
+                            if (loadState == 2) {
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    modifier = Modifier
+                                        .align(Alignment.BottomCenter)
+                                        .padding(16.dp),
+                                ) {
+                                    Text(
+                                        "原图加载失败",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                    TextButton(onClick = { retryTick++ }) { Text("重试") }
+                                }
+                            } else {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier
+                                        .align(Alignment.BottomCenter)
+                                        .padding(12.dp),
+                                ) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(16.dp),
+                                        strokeWidth = 2.dp,
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+                                    Text(
+                                        "正在加载原图…",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        CategoryBadge(cat, large = true)
+                        Text(
+                            cf.name,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        "云端位置：我的云盘 / 藏图备份 / ${cf.categoryLabel} / ${cf.name}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        minLines = 2,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        "大小：${formatCloudSize(cf.size)}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    val downloaded = CloudBackupManager.cloudIdentifiersOf(cf).any { it in localIdentifiers }
+                    var downloading by remember(cf.fileId) { mutableStateOf(false) }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val btnPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
+                        FilledTonalButton(
+                            onClick = {
+                                val f = originalFile
+                                if (f == null) {
+                                    Toast.makeText(context, "原图加载中，请稍候", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    try {
+                                        val uri = FileProvider.getUriForFile(
+                                            context,
+                                            context.packageName + ".fileprovider",
+                                            f,
+                                        )
+                                        setAsWallpaper(context, uri.toString())
+                                    } catch (e: Exception) {
+                                        Toast.makeText(
+                                            context,
+                                            "无法设为壁纸：${e.message ?: "未知错误"}",
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                    }
+                                }
+                            },
+                            contentPadding = btnPadding,
+                            modifier = Modifier.height(36.dp),
+                        ) {
+                            Text("设为壁纸", style = MaterialTheme.typography.labelLarge)
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        OutlinedButton(
+                            onClick = {
+                                val f = originalFile
+                                if (f == null) {
+                                    Toast.makeText(context, "原图加载中，请稍候", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    try {
+                                        val uri = FileProvider.getUriForFile(
+                                            context,
+                                            context.packageName + ".fileprovider",
+                                            f,
+                                        )
+                                        sharePhoto(context, uri.toString())
+                                    } catch (e: Exception) {
+                                        Toast.makeText(
+                                            context,
+                                            "无法分享：${e.message ?: "未知错误"}",
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                    }
+                                }
+                            },
+                            contentPadding = btnPadding,
+                            modifier = Modifier.height(36.dp),
+                        ) {
+                            Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("分享", style = MaterialTheme.typography.labelLarge)
+                        }
+                        Spacer(Modifier.weight(1f))
+                        TextButton(
+                            onClick = {
+                                downloading = true
+                                vm.downloadCloudPhoto(cf) { _, msg ->
+                                    downloading = false
+                                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                }
+                            },
+                            enabled = !downloaded && !downloading,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            modifier = Modifier.height(36.dp),
+                        ) {
+                            Text(
+                                when {
+                                    downloaded -> "已下载"
+                                    downloading -> "下载中…"
+                                    else -> "下载"
+                                },
+                                style = MaterialTheme.typography.labelLarge,
+                            )
+                        }
+                        TextButton(
+                            onClick = { cloudDeleteTarget = cf },
+                            enabled = !cloudDeleting,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                            modifier = Modifier.height(36.dp),
+                        ) {
+                            Icon(Icons.Filled.Delete, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("删除", style = MaterialTheme.typography.labelLarge)
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable
@@ -1354,4 +1753,167 @@ private fun PrivateCell(
             }
         }
     }
+}
+
+@Composable
+private fun FilterSectionHeader(title: String) {
+    Text(
+        title,
+        style = MaterialTheme.typography.labelMedium,
+        fontWeight = FontWeight.SemiBold,
+        color = MaterialTheme.colorScheme.primary,
+        modifier = Modifier.padding(start = 18.dp, end = 18.dp, top = 8.dp, bottom = 2.dp),
+    )
+}
+
+@Composable
+private fun FilterOptionItem(
+    label: String,
+    description: String,
+    selected: Boolean,
+    count: Int,
+    onClick: () -> Unit,
+) {
+    DropdownMenuItem(
+        leadingIcon = {
+            Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) {
+                if (selected) {
+                    Icon(
+                        Icons.Filled.Check,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
+        },
+        text = {
+            Column {
+                Text(
+                    label,
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = FontWeight.Medium,
+                    color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                    description,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        },
+        trailingIcon = {
+            Surface(
+                shape = RoundedCornerShape(50),
+                color = if (selected) {
+                    MaterialTheme.colorScheme.primaryContainer
+                } else {
+                    MaterialTheme.colorScheme.surfaceContainerHighest
+                },
+            ) {
+                Text(
+                    "$count",
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 1.dp),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (selected) {
+                        MaterialTheme.colorScheme.onPrimaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                )
+            }
+        },
+        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 4.dp),
+        onClick = onClick,
+    )
+}
+
+@Composable
+private fun CloudMessage(
+    text: String,
+    actionLabel: String? = null,
+    onAction: (() -> Unit)? = null,
+) {
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(
+                text,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.padding(horizontal = 32.dp),
+            )
+            if (actionLabel != null && onAction != null) {
+                Spacer(Modifier.height(6.dp))
+                TextButton(onClick = onAction) { Text(actionLabel) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CloudCell(
+    cf: CloudBackupManager.CloudFile,
+    category: PhotoCategory,
+    downloaded: Boolean,
+    onClick: () -> Unit,
+) {
+    val context = LocalContext.current
+    Box(
+        modifier = Modifier
+            .aspectRatio(1f)
+            .clip(RoundedCornerShape(10.dp))
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .clickable(onClick = onClick),
+    ) {
+        if (cf.thumbnailUrl.isNotBlank()) {
+            SubcomposeAsyncImage(
+                model = ImageRequest.Builder(context)
+                    .data(cf.thumbnailUrl)
+                    // 缩略图直链是临时签名、刷新后会变；按 fileId 固定缓存 key，链接刷新后仍能命中缓存
+                    .memoryCacheKey("cloud-thumb-${cf.fileId}")
+                    .diskCacheKey("cloud-thumb-${cf.fileId}")
+                    .crossfade(true)
+                    .build(),
+                contentDescription = cf.name,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+                loading = { CloudCellPlaceholder() },
+                error = { CloudCellPlaceholder() },
+            )
+        } else {
+            CloudCellPlaceholder()
+        }
+        CategoryBadge(category, modifier = Modifier.align(Alignment.TopStart).padding(4.dp))
+        if (downloaded) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(6.dp)
+                    .size(22.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.32f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                CloudMarkIcon(modifier = Modifier.size(14.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun CloudCellPlaceholder() {
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+        CloudBackupIcon(
+            modifier = Modifier.size(28.dp),
+            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
+            cutoutColor = MaterialTheme.colorScheme.surfaceVariant,
+        )
+    }
+}
+
+private fun formatCloudSize(bytes: Long): String = when {
+    bytes >= 1024L * 1024L -> String.format(Locale.US, "%.1f MB", bytes / 1024f / 1024f)
+    bytes >= 1024L -> String.format(Locale.US, "%.0f KB", bytes / 1024f)
+    else -> "$bytes B"
 }

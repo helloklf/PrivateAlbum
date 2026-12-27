@@ -1021,7 +1021,7 @@ class PrivateAlbumManager(
 
     /**
      * 详情弹窗显示原图用：把隐藏照片原图取到本地缓存文件（cacheDir/hidden_detail/<mediaId>.img），
-     * 同时解析原图宽高。复用已有缓存，最多保留最近 24 张；读取方式走 exportHiddenToTemp（直接/SAF/root）。
+     * 同时解析原图宽高。复用已有缓存，不限制缓存数量；读取方式走 exportHiddenToTemp（直接/SAF/root）。
      */
     suspend fun loadHiddenOriginal(item: HiddenPhotoEntity): HiddenOriginal = withContext(Dispatchers.IO) {
         val dir = File(context.cacheDir, "hidden_detail").apply { mkdirs() }
@@ -1033,10 +1033,6 @@ class PrivateAlbumManager(
             val ok = runCatching { exportHiddenToTemp(item, dst) }.getOrDefault(false)
             if (ok && dst.exists() && dst.length() > 0) {
                 dst.setLastModified(System.currentTimeMillis())
-                runCatching {
-                    val files = dir.listFiles()?.filter { it.isFile }?.sortedByDescending { it.lastModified() } ?: emptyList()
-                    files.drop(24).forEach { it.delete() }
-                }
                 dst
             } else {
                 dst.delete()

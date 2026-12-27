@@ -19,6 +19,7 @@ import com.cangtu.app.data.Cloud139Store
 import com.cangtu.app.data.CloudBackupEntity
 import com.cangtu.app.data.CloudBackupManager
 import com.cangtu.app.data.HiddenPhotoEntity
+import com.cangtu.app.data.HashName
 import com.cangtu.app.data.PhotoEntity
 import com.cangtu.app.data.PrivateAlbumManager
 import com.cangtu.app.data.RootHelper
@@ -214,6 +215,7 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
                         fileId = o.optString("fileId"),
                         name = o.optString("name"),
                         size = o.optLong("size"),
+                        thumbnailUrl = o.optString("thumbnailUrl"),
                     ),
                 )
             }
@@ -242,6 +244,7 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
                     put("fileId", f.fileId)
                     put("name", f.name)
                     put("size", f.size)
+                    put("thumbnailUrl", f.thumbnailUrl)
                 })
             }
             val obj = JSONObject().apply {
@@ -774,6 +777,163 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
                 }
             }
             onResult(r)
+        }
+    }
+
+    /** 云端浏览详情用：按需下载云端原图到本地缓存，返回缓存文件；不限制缓存数量（系统可自动清理 cacheDir） */
+    private val cloudOriginalCache = HashMap<String, File>()
+    private val cloudOriginalMutex = Mutex()
+
+    fun loadCloudOriginal(cf: CloudBackupManager.CloudFile, onResult: (File?) -> Unit) {
+        cloudOriginalCache[cf.fileId]?.takeIf { it.exists() }?.let {
+            onResult(it)
+            return
+        }
+        viewModelScope.launch {
+            val file = cloudOriginalMutex.withLock {
+                cloudOriginalCache[cf.fileId]?.takeIf { it.exists() } ?: run {
+                    val loaded = withContext(Dispatchers.IO) {
+                        val dir = File(app.cacheDir, "cloud139_view").apply { mkdirs() }
+                        val dst = File(dir, "${cf.fileId}.img")
+                        if (dst.exists() && dst.length() > 0 && (cf.size <= 0 || dst.length() == cf.size)) {
+                            dst.setLastModified(System.currentTimeMillis())
+                            dst
+                        } else {
+                            val auth = _cloudAuth.value
+                            if (auth == null) {
+                                null
+                            } else {
+                                val client = Cloud139Client(auth.token, onTokenRefreshed = { t, exp ->
+                                    cloudStore.updateToken(t, exp)
+                                    _cloudAuth.value = cloudStore.load()
+                                })
+                                val ok = try {
+                                    client.prepare()
+                                    client.downloadFile(cf.fileId, dst)
+                                    true
+                                } catch (e: Cloud139Client.AuthExpiredException) {
+                                    _cloudExpired.value = true
+                                    Log.w(TAG, "读取云端原图：授权已失效", e)
+                                    false
+                                } catch (e: Exception) {
+                                    Log.w(TAG, "读取云端原图失败：${cf.name}", e)
+                                    false
+                                }
+                                if (ok && dst.exists() && dst.length() > 0) {
+                                    dst.setLastModified(System.currentTimeMillis())
+                                    dst
+                                } else {
+                                    dst.delete()
+                                    null
+                                }
+                            }
+                        }
+                    }
+                    if (loaded != null) cloudOriginalCache[cf.fileId] = loaded
+                    loaded
+                }
+            }
+            onResult(file)
+        }
+    }
+
+    /** 云端浏览详情「下载」：把单张云端照片下载并导入本地隐私相册（需要 root） */
+    fun downloadCloudPhoto(cf: CloudBackupManager.CloudFile, onResult: (ok: Boolean, message: String) -> Unit) {
+        viewModelScope.launch {
+            val (ok, message) = withContext(Dispatchers.IO) {
+                if (!privateAlbum.canWriteHiddenFiles()) {
+                    return@withContext false to "下载到隐私相册需要 root 权限"
+                }
+                val auth = _cloudAuth.value ?: return@withContext false to "请先连接 139 云盘"
+                val tmpDir = File(app.cacheDir, "cloud139_tmp").apply { mkdirs() }
+                val tmp = File(tmpDir, "single_dl_${System.nanoTime()}.tmp")
+                try {
+                    val cached = cloudOriginalCache[cf.fileId]?.takeIf {
+                        it.exists() && it.length() > 0 && (cf.size <= 0 || it.length() == cf.size)
+                    }
+                    if (cached != null) {
+                        cached.copyTo(tmp, overwrite = true)
+                    } else {
+                        val client = Cloud139Client(auth.token, onTokenRefreshed = { t, exp ->
+                            cloudStore.updateToken(t, exp)
+                            _cloudAuth.value = cloudStore.load()
+                        })
+                        client.prepare()
+                        client.downloadFile(cf.fileId, tmp)
+                    }
+                    val items = dao.getHidden()
+                    val existingMin = items.minOfOrNull { it.mediaId } ?: 0L
+                    val mediaId = if (existingMin < 0) existingMin - 1 else -1L
+                    val categoryKey = PhotoCategory.entries.firstOrNull { it.label == cf.categoryLabel }?.key
+                        ?: PhotoCategory.OTHER.key
+                    val row = privateAlbum.importHiddenFromTemp(tmp, cf.categoryLabel, cf.name, categoryKey, mediaId)
+                        ?: return@withContext false to "写入隐私相册失败"
+                    dao.upsertHidden(listOf(row))
+                    val sha = HashName.shaFromName(cf.name)
+                        ?: runCatching { HashName.sha256File(tmp) }.getOrDefault("")
+                    dao.upsertCloudBackup(
+                        CloudBackupEntity(
+                            mediaId = row.mediaId,
+                            name = row.displayName,
+                            size = row.size,
+                            sha256 = sha,
+                            category = row.category,
+                            remoteFileId = cf.fileId,
+                            remoteName = cf.name,
+                            backedUpAt = System.currentTimeMillis(),
+                        ),
+                    )
+                    true to "已下载到隐私相册"
+                } catch (e: Cloud139Client.AuthExpiredException) {
+                    _cloudExpired.value = true
+                    Log.w(TAG, "云端下载单张：授权已失效", e)
+                    false to "139 云盘授权已过期，请重新授权"
+                } catch (e: Exception) {
+                    Log.w(TAG, "云端下载单张失败：${cf.name}", e)
+                    false to "下载失败：${e.message ?: "未知错误"}"
+                } finally {
+                    tmp.delete()
+                }
+            }
+            onResult(ok, message)
+        }
+    }
+
+    /** 云端浏览详情「删除」：把该文件从 139 云盘移到回收站；来源云端的本地副本跟随移入隐私相册回收站 */
+    fun deleteCloudPhoto(cf: CloudBackupManager.CloudFile, onResult: (ok: Boolean, message: String) -> Unit) {
+        viewModelScope.launch {
+            val (ok, message) = withContext(Dispatchers.IO) {
+                val auth = _cloudAuth.value ?: return@withContext false to "请先连接 139 云盘"
+                val client = Cloud139Client(auth.token, onTokenRefreshed = { t, exp ->
+                    cloudStore.updateToken(t, exp)
+                    _cloudAuth.value = cloudStore.load()
+                })
+                try {
+                    client.prepare()
+                    client.deleteFiles(listOf(cf.fileId))
+                    true to "已从云端删除（可在 139 云盘回收站恢复）"
+                } catch (e: Cloud139Client.AuthExpiredException) {
+                    _cloudExpired.value = true
+                    Log.w(TAG, "云端单张删除：授权已失效", e)
+                    false to "139 云盘授权已过期，请重新授权"
+                } catch (e: Exception) {
+                    Log.w(TAG, "云端单张删除失败：${cf.name}", e)
+                    false to "删除失败：${e.message ?: "未知错误"}"
+                }
+            }
+            if (ok) {
+                withContext(Dispatchers.IO) {
+                    try {
+                        cloudOriginalCache.remove(cf.fileId)?.delete()
+                        removeInventoryFiles(setOf(cf.fileId))
+                        // 云端文件没了：来源「云端下载」的本地照片按既有规则静默移入回收站
+                        trashCloudOriginalsMissing(_cloudInventory.value.files)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "云端删除后同步本地状态失败", e)
+                    }
+                }
+            }
+            onResult(ok, message)
         }
     }
 

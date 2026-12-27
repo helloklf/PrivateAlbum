@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
     <cache-path name="hidden_detail" path="hidden_detail/" />
+    <cache-path name="cloud139_view" path="cloud139_view/" />
 </paths>

@@ -52,6 +52,7 @@ class CloudBackupManager(
         val fileId: String,
         val name: String,
         val size: Long,
+        val thumbnailUrl: String = "",
     )
 
     /**
@@ -74,7 +75,7 @@ class CloudBackupManager(
                 async(Dispatchers.IO) {
                     client.listAllFiles(folderId)
                         .filter { !it.isFolder }
-                        .map { CloudFile(cat.label, it.fileId, it.name, it.size) }
+                        .map { CloudFile(cat.label, it.fileId, it.name, it.size, it.thumbnailUrl) }
                 }
             }.awaitAll().flatten()
         }
