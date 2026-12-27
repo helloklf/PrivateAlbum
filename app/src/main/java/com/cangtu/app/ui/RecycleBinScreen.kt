@@ -170,7 +170,7 @@ fun RecycleBinScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                     Column {
                         Text("回收站", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
                         Text(
-                            text = "藏图删掉的照片先放这里 · 30 天内可恢复，超期系统自动清理",
+                            text = "30 天内可恢复，超期系统自动清理",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,
@@ -234,7 +234,7 @@ fun RecycleBinScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                         Text("回收站是空的", style = MaterialTheme.typography.titleMedium)
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            "在藏图里删除的照片会先移到这里，30 天内可以恢复；超过 30 天由系统自动清理。",
+                            "30 天内可以恢复；超过 30 天由系统自动清理。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             textAlign = TextAlign.Center,
