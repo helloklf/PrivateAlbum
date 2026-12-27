@@ -77,7 +77,9 @@ import coil.request.ImageRequest
 import com.cangtu.app.data.ImageObfuscator
 import com.cangtu.app.data.PhotoCategory
 import com.cangtu.app.data.PhotoEntity
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -115,35 +117,25 @@ fun PhotoDetailSheet(
         }
     }
 
-    // 解混淆切换：对当前显示的原图做一次「解混淆」变换（原图→混淆，混淆图→还原）
+    // 混淆/解混淆菜单：对当前显示的原图做一次指定方向的变换，处理后可下载保存到相册
     val scope = rememberCoroutineScope()
-    val deobfActive = remember { mutableStateMapOf<Long, Boolean>() }
-    val deobfBusy = remember { mutableStateMapOf<Long, Boolean>() }
-    val deobfFiles = remember { mutableStateMapOf<Long, File>() }
-    fun toggleDeobfuscate(photo: PhotoEntity) {
-        val key = photo.mediaId
-        if (deobfBusy[key] == true) return
-        if (deobfActive[key] == true) {
-            deobfActive[key] = false
-            return
-        }
-        deobfActive[key] = true
-        if (deobfFiles[key]?.exists() == true) return
-        deobfBusy[key] = true
+    val preview = rememberObfuscatePreviewState()
+    fun selectObfuscate(photo: PhotoEntity, mode: ObfuscateMode) {
+        val key = photo.mediaId.toString()
+        if (preview.isBusy(key) || preview.modeOf(key) == mode) return
+        preview.setMode(key, mode)
+        if (preview.hasCached(key, mode)) return
+        preview.setBusy(key, true)
         scope.launch {
             val dir = File(context.cacheDir, "obfuscated").apply { mkdirs() }
-            val out = File(dir, "view_gallery_${key}_dec.jpg")
-            val ok = createDeobfuscatedFile(
-                { ImageObfuscator.decodeBitmap(context, Uri.parse(photo.uri)) },
-                out,
-            )
-            if (ok) {
-                deobfFiles[key] = out
-            } else {
-                deobfActive[key] = false
-                Toast.makeText(context, "解混淆失败，图片可能无法读取", Toast.LENGTH_SHORT).show()
+            val out = File(dir, "view_gallery_${photo.mediaId}_${mode.fileSuffix}.jpg")
+            val uri = Uri.parse(photo.uri)
+            val ok = preview.transformAndStore(key, mode, out) {
+                ImageObfuscator.decodeBitmap(context, uri)
             }
-            deobfBusy[key] = false
+            if (!ok) {
+                Toast.makeText(context, "${mode.label}失败，图片可能无法读取", Toast.LENGTH_SHORT).show()
+            }
         }
     }
 
@@ -160,33 +152,22 @@ fun PhotoDetailSheet(
                     .padding(top = 6.dp, bottom = 4.dp),
             ) {
                 val currentPhoto = photos.getOrNull(pagerState.currentPage)
-                val active = currentPhoto != null && deobfActive[currentPhoto.mediaId] == true
-                val busy = currentPhoto != null && deobfBusy[currentPhoto.mediaId] == true
+                val currentKey = currentPhoto?.mediaId?.toString()
+                val activeMode = currentKey?.let { preview.modeOf(it) }
+                val busy = currentKey != null && preview.isBusy(currentKey)
                 Row(
                     modifier = Modifier
                         .align(Alignment.CenterStart)
                         .padding(start = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    IconButton(
-                        onClick = { currentPhoto?.let { toggleDeobfuscate(it) } },
-                        enabled = currentPhoto != null && !busy,
-                        modifier = Modifier.size(32.dp),
-                    ) {
-                        if (busy) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp,
-                                color = MaterialTheme.colorScheme.primary,
-                            )
-                        } else {
-                            MaskIcon(
-                                modifier = Modifier.size(20.dp),
-                                tint = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                cutoutColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                            )
-                        }
-                    }
+                    ObfuscateMenuButton(
+                        activeMode = activeMode,
+                        busy = busy,
+                        enabled = currentPhoto != null,
+                        onSelect = { mode -> currentPhoto?.let { selectObfuscate(it, mode) } },
+                        onShowOriginal = { currentKey?.let { preview.showOriginal(it) } },
+                    )
                     if (currentPhoto != null && currentPhoto.width > 0 && currentPhoto.height > 0) {
                         Text(
                             "${currentPhoto.width} × ${currentPhoto.height}",
@@ -251,6 +232,18 @@ fun PhotoDetailSheet(
             val photoUri = remember(photo.uri) { Uri.parse(photo.uri) }
             var fullPath by remember(photoUri) { mutableStateOf<String?>(null) }
             LaunchedEffect(photoUri) { fullPath = mediaFullPath(context, photoUri) }
+            // 异步检查 EXIF：如果是 App 自己生成的混淆图，自动解混淆显示
+            val autoKey = photo.mediaId.toString()
+            LaunchedEffect(photoUri) {
+                if (preview.hasAutoChecked(autoKey)) return@LaunchedEffect
+                val marked = withContext(Dispatchers.IO) {
+                    ImageObfuscator.isObfuscatedImage(context, photoUri)
+                }
+                preview.markAutoChecked(autoKey)
+                if (marked && preview.modeOf(autoKey) == null) {
+                    selectObfuscate(photo, ObfuscateMode.DEOBFUSCATE)
+                }
+            }
 
             if (isLandscape) {
                 // 横屏：左侧照片，右侧信息 + 操作按钮（可上下滚动）
@@ -260,10 +253,13 @@ fun PhotoDetailSheet(
                         .padding(horizontal = 20.dp)
                         .padding(bottom = 10.dp),
                 ) {
+                    val pageKey = photo.mediaId.toString()
+                    val pageMode = preview.modeOf(pageKey)
                     PhotoImageBox(
                         photo = photo,
                         context = context,
-                        overrideFile = if (deobfActive[photo.mediaId] == true) deobfFiles[photo.mediaId] else null,
+                        overrideFile = preview.transformedFile(pageKey),
+                        overrideMode = pageMode,
                         modifier = Modifier
                             .weight(1.15f)
                             .fillMaxHeight()
@@ -282,8 +278,8 @@ fun PhotoDetailSheet(
                             fullPath = fullPath,
                             onSetLabel = onSetLabel,
                             onDelete = onDelete,
-                            deobfActive = deobfActive[photo.mediaId] == true,
-                            deobfFile = deobfFiles[photo.mediaId],
+                            activeMode = pageMode,
+                            transformedFile = preview.transformedFile(pageKey),
                         )
                         Spacer(Modifier.height(4.dp))
                     }
@@ -296,10 +292,13 @@ fun PhotoDetailSheet(
                         .padding(horizontal = 20.dp)
                         .padding(bottom = 14.dp),
                 ) {
+                    val pageKey = photo.mediaId.toString()
+                    val pageMode = preview.modeOf(pageKey)
                     PhotoImageBox(
                         photo = photo,
                         context = context,
-                        overrideFile = if (deobfActive[photo.mediaId] == true) deobfFiles[photo.mediaId] else null,
+                        overrideFile = preview.transformedFile(pageKey),
+                        overrideMode = pageMode,
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(1f)
@@ -312,8 +311,8 @@ fun PhotoDetailSheet(
                         fullPath = fullPath,
                         onSetLabel = onSetLabel,
                         onDelete = onDelete,
-                        deobfActive = deobfActive[photo.mediaId] == true,
-                        deobfFile = deobfFiles[photo.mediaId],
+                        activeMode = pageMode,
+                        transformedFile = preview.transformedFile(pageKey),
                     )
                 }
             }
@@ -323,7 +322,13 @@ fun PhotoDetailSheet(
 }
 
 @Composable
-private fun PhotoImageBox(photo: PhotoEntity, context: Context, modifier: Modifier, overrideFile: File? = null) {
+private fun PhotoImageBox(
+    photo: PhotoEntity,
+    context: Context,
+    modifier: Modifier,
+    overrideFile: File? = null,
+    overrideMode: ObfuscateMode? = null,
+) {
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(14.dp))
@@ -332,7 +337,7 @@ private fun PhotoImageBox(photo: PhotoEntity, context: Context, modifier: Modifi
         val model = if (overrideFile != null) {
             ImageRequest.Builder(context)
                 .data(overrideFile)
-                .memoryCacheKey("gallery-deobf-${photo.mediaId}-${overrideFile.lastModified()}")
+                .memoryCacheKey("gallery-transform-${photo.mediaId}-${overrideFile.absolutePath}-${overrideFile.lastModified()}")
                 .build()
         } else {
             ImageRequest.Builder(context).data(photo.uri).crossfade(true).build()
@@ -343,6 +348,16 @@ private fun PhotoImageBox(photo: PhotoEntity, context: Context, modifier: Modifi
             contentScale = ContentScale.Fit,
             modifier = Modifier.fillMaxSize(),
         )
+        if (overrideFile != null && overrideMode != null) {
+            SaveToGalleryButton(
+                file = overrideFile,
+                displayName = photo.displayName,
+                mode = overrideMode,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(10.dp),
+            )
+        }
     }
 }
 
@@ -354,8 +369,8 @@ private fun PhotoPageInfo(
     fullPath: String?,
     onSetLabel: (mediaId: Long, label: PhotoCategory?) -> Unit,
     onDelete: (PhotoEntity) -> Unit,
-    deobfActive: Boolean = false,
-    deobfFile: File? = null,
+    activeMode: ObfuscateMode? = null,
+    transformedFile: File? = null,
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -445,10 +460,10 @@ private fun PhotoPageInfo(
         val btnPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp)
         FilledTonalButton(
             onClick = {
-                // 左上角已切到「解混淆」时，用解混淆后的图片设为壁纸
+                // 左上角已选混淆/解混淆时，用处理后的图片设为壁纸
                 when {
-                    deobfActive && deobfFile != null -> setFileAsWallpaper(context, deobfFile)
-                    deobfActive -> Toast.makeText(context, "解混淆处理中，请稍候", Toast.LENGTH_SHORT).show()
+                    activeMode != null && transformedFile != null -> setFileAsWallpaper(context, transformedFile)
+                    activeMode != null -> Toast.makeText(context, "${activeMode.label}处理中，请稍候", Toast.LENGTH_SHORT).show()
                     else -> setAsWallpaper(context, photo.uri)
                 }
             },

@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.util.Log
 import java.io.File
 import java.io.InputStream
 import kotlin.math.abs
@@ -21,6 +22,10 @@ import kotlin.math.sqrt
  * 与网页版「混淆 / 解混淆」按钮完全一致，可互相还原。
  */
 object ImageObfuscator {
+
+    /** 混淆输出的元数据标记：写入 JPEG COM 注释段，便于 App 下次打开时自动识别并解混淆 */
+    const val OBFUSCATE_META_PREFIX = "cangtu:obfuscated:"
+    const val OBFUSCATE_META_DESC = "${OBFUSCATE_META_PREFIX}xfq-v1"
 
     private const val MAX_PIXELS = 8_000_000L
     private const val MAX_SIDE = 4000
@@ -209,17 +214,110 @@ object ImageObfuscator {
         } ?: return false
         try {
             val transformed = transformBitmap(src, decode)
-            return try {
+            val saved = try {
                 saveJpeg(transformed, outFile)
             } finally {
                 transformed.recycle()
             }
+            // 只有混淆输出才写入标记；解混淆输出不写，避免被再次自动解混淆
+            if (saved && !decode) writeObfuscateMetadata(outFile)
+            return saved
         } catch (_: Throwable) {
             return false
         } finally {
             src.recycle()
         }
     }
+
+    /**
+     * 在混淆后的 JPEG 紧跟 SOI 插入 COM（0xFFFE）注释段写入标记；
+     * 写入失败不影响图片本身。只写自己的标记，不复制原图任何 EXIF/定位信息。
+     */
+    private fun writeObfuscateMetadata(file: File) {
+        val tmp = File(file.parentFile, file.name + ".com.tmp")
+        try {
+            var valid = false
+            file.inputStream().use { input ->
+                val soi = ByteArray(2)
+                if (input.read(soi) == 2 && soi[0] == 0xFF.toByte() && soi[1] == 0xD8.toByte()) {
+                    valid = true
+                    val payload = OBFUSCATE_META_DESC.toByteArray(Charsets.US_ASCII)
+                    val segLen = payload.size + 2
+                    tmp.outputStream().use { out ->
+                        out.write(soi)
+                        out.write(0xFF)
+                        out.write(0xFE)
+                        out.write((segLen shr 8) and 0xFF)
+                        out.write(segLen and 0xFF)
+                        out.write(payload)
+                        input.copyTo(out)
+                    }
+                }
+            }
+            if (valid) {
+                if (!tmp.renameTo(file)) {
+                    tmp.copyTo(file, overwrite = true)
+                    tmp.delete()
+                }
+            } else {
+                tmp.delete()
+            }
+        } catch (e: Throwable) {
+            tmp.delete()
+            Log.w("CangTu", "写入混淆元数据失败: ${file.name}", e)
+        }
+    }
+
+    /** 扫描 JPEG 头部各段，判断是否存在我们的 COM 混淆标记 */
+    private fun hasObfuscateCom(input: InputStream): Boolean {
+        if (input.read() != 0xFF || input.read() != 0xD8) return false
+        while (true) {
+            var b = input.read()
+            if (b == -1 || b != 0xFF) return false
+            while (b == 0xFF) b = input.read()
+            if (b == -1) return false
+            val marker = b
+            if (marker == 0xDA || marker == 0xD9) return false // SOS / EOI，图像数据开始
+            if (marker == 0x01 || marker in 0xD0..0xD7) continue // 无长度字段的独立标记
+            val hi = input.read()
+            val lo = input.read()
+            if (hi == -1 || lo == -1) return false
+            val len = (hi shl 8) or lo
+            if (len < 2) return false
+            var remaining = len - 2
+            if (marker == 0xFE && remaining > 0) {
+                val take = minOf(remaining, 128)
+                val buf = ByteArray(take)
+                var read = 0
+                while (read < take) {
+                    val n = input.read(buf, read, take - read)
+                    if (n < 0) break
+                    read += n
+                }
+                remaining -= read
+                if (String(buf, 0, read, Charsets.US_ASCII).startsWith(OBFUSCATE_META_PREFIX)) return true
+            }
+            while (remaining > 0) {
+                val skipped = input.skip(remaining.toLong())
+                if (skipped <= 0) {
+                    if (input.read() == -1) return false
+                    remaining--
+                } else {
+                    remaining -= skipped.toInt()
+                }
+            }
+        }
+    }
+
+    /** 读取文件 JPEG COM 注释段判断是否为 App 混淆生成的图片 */
+    fun isObfuscatedFile(file: File): Boolean = runCatching {
+        file.inputStream().buffered().use { hasObfuscateCom(it) }
+    }.getOrDefault(false)
+
+    /** 读取 ContentResolver 图片流 JPEG COM 注释段判断是否为 App 混淆生成的图片 */
+    fun isObfuscatedImage(context: Context, uri: Uri): Boolean = runCatching {
+        context.contentResolver.openInputStream(uri)?.use { hasObfuscateCom(it) } ?: false
+    }.getOrDefault(false)
 
     /** 混淆图片并保存（分享用） */
     fun obfuscateToFile(load: () -> Bitmap?, outFile: File): Boolean =

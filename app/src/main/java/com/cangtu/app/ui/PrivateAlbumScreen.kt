@@ -35,6 +35,7 @@ import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -91,6 +92,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.core.content.FileProvider
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
@@ -99,6 +104,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -209,6 +215,8 @@ private const val KEY_CLOUD_SORT_DESC = "privacy_cloud_sort_desc"
 @Composable
 fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
     val context = LocalContext.current
+    val configuration = LocalConfiguration.current
+    val isLandscape = configuration.screenWidthDp > configuration.screenHeightDp
     val items by vm.hiddenPhotos.collectAsStateWithLifecycle()
     val opProgress by vm.opProgress.collectAsStateWithLifecycle()
     val cloudProgress by vm.cloudProgress.collectAsStateWithLifecycle()
@@ -1537,49 +1545,41 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
         }
         // 当前页原图分辨率（左上角显示）；各页加载原图后写入这个 map
         val resolutionMap = remember { mutableStateMapOf<String, Pair<Int, Int>>() }
-        // 解混淆切换：显示原图 vs 对原图做一次「解混淆」后的结果
-        val deobfActive = remember { mutableStateMapOf<String, Boolean>() }
-        val deobfBusy = remember { mutableStateMapOf<String, Boolean>() }
-        val deobfFiles = remember { mutableStateMapOf<String, File>() }
-        fun toggleDeobfuscate(item: HiddenPhotoEntity) {
+        // 混淆/解混淆菜单：对当前显示的原图做一次指定方向的变换，处理后可下载保存到相册
+        val preview = rememberObfuscatePreviewState()
+        fun selectObfuscate(item: HiddenPhotoEntity, mode: ObfuscateMode) {
             val key = item.hiddenPath
-            if (deobfBusy[key] == true) return
-            if (deobfActive[key] == true) {
-                deobfActive[key] = false
-                return
-            }
-            deobfActive[key] = true
-            if (deobfFiles[key]?.exists() == true) return
-            deobfBusy[key] = true
+            if (preview.isBusy(key) || preview.modeOf(key) == mode) return
+            preview.setMode(key, mode)
+            if (preview.hasCached(key, mode)) return
+            preview.setBusy(key, true)
             vm.loadHiddenOriginal(item) { res ->
                 val f = res.file
                 if (f == null) {
-                    deobfActive[key] = false
-                    deobfBusy[key] = false
-                    Toast.makeText(context, "原图加载失败，无法解混淆", Toast.LENGTH_SHORT).show()
+                    preview.clearActiveIf(key, mode)
+                    preview.setBusy(key, false)
+                    Toast.makeText(context, "原图加载失败，无法${mode.label}", Toast.LENGTH_SHORT).show()
                     return@loadHiddenOriginal
                 }
                 scope.launch {
                     val dir = File(context.cacheDir, "obfuscated").apply { mkdirs() }
-                    val out = File(dir, "view_${item.mediaId}_dec.jpg")
-                    val ok = createDeobfuscatedFile({ ImageObfuscator.decodeBitmap(f) }, out)
-                    if (ok) {
-                        deobfFiles[key] = out
-                    } else {
-                        deobfActive[key] = false
-                        Toast.makeText(context, "解混淆失败，原图可能无法读取", Toast.LENGTH_SHORT).show()
+                    val out = File(dir, "view_${item.mediaId}_${mode.fileSuffix}.jpg")
+                    val ok = preview.transformAndStore(key, mode, out) { ImageObfuscator.decodeBitmap(f) }
+                    if (!ok) {
+                        Toast.makeText(context, "${mode.label}失败，原图可能无法读取", Toast.LENGTH_SHORT).show()
                     }
-                    deobfBusy[key] = false
                 }
             }
         }
         val currentPageItem = filtered.getOrNull(pagerState.currentPage)
         val currentResolution = currentPageItem?.let { resolutionMap[it.hiddenPath] }
-        val currentDeobfActive = currentPageItem != null && deobfActive[currentPageItem.hiddenPath] == true
-        val currentDeobfBusy = currentPageItem != null && deobfBusy[currentPageItem.hiddenPath] == true
+        val currentKey = currentPageItem?.hiddenPath
+        val currentMode = currentKey?.let { preview.modeOf(it) }
+        val currentBusy = currentKey != null && preview.isBusy(currentKey)
         ModalBottomSheet(
             onDismissRequest = { closeDetailAndSyncScroll() },
             sheetState = sheetState,
+            sheetMaxWidth = configuration.screenWidthDp.dp,
             dragHandle = {
                 Box(
                     modifier = Modifier
@@ -1593,25 +1593,13 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                             .padding(start = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        IconButton(
-                            onClick = { currentPageItem?.let { toggleDeobfuscate(it) } },
-                            enabled = currentPageItem != null && !currentDeobfBusy,
-                            modifier = Modifier.size(32.dp),
-                        ) {
-                            if (currentDeobfBusy) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(16.dp),
-                                    strokeWidth = 2.dp,
-                                    color = MaterialTheme.colorScheme.primary,
-                                )
-                            } else {
-                                MaskIcon(
-                                    modifier = Modifier.size(20.dp),
-                                    tint = if (currentDeobfActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    cutoutColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                                )
-                            }
-                        }
+                        ObfuscateMenuButton(
+                            activeMode = currentMode,
+                            busy = currentBusy,
+                            enabled = currentPageItem != null,
+                            onSelect = { mode -> currentPageItem?.let { selectObfuscate(it, mode) } },
+                            onShowOriginal = { currentKey?.let { preview.showOriginal(it) } },
+                        )
                         Text(
                             text = currentResolution?.let { (w, h) -> "$w × $h" } ?: "",
                             style = MaterialTheme.typography.bodySmall,
@@ -1632,6 +1620,7 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                 }
             },
         ) {
+            LandscapeStatusBarEffect(isLandscape)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1653,23 +1642,34 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                         res.resolution?.let { resolutionMap[item.hiddenPath] = it }
                     }
                 }
-                val currentDeobfFile = if (deobfActive[item.hiddenPath] == true) deobfFiles[item.hiddenPath] else null
-                Column(Modifier.fillMaxSize().padding(horizontal = 20.dp).padding(bottom = 20.dp)) {
+                val itemKey = item.hiddenPath
+                val activeMode = preview.modeOf(itemKey)
+                val transformedFile = preview.transformedFile(itemKey)
+                // 原图加载完成后异步检查 EXIF：如果是 App 自己生成的混淆图，自动解混淆显示
+                LaunchedEffect(originalFile) {
+                    val f = originalFile ?: return@LaunchedEffect
+                    if (preview.hasAutoChecked(itemKey)) return@LaunchedEffect
+                    val marked = withContext(Dispatchers.IO) { ImageObfuscator.isObfuscatedFile(f) }
+                    preview.markAutoChecked(itemKey)
+                    if (marked && preview.modeOf(itemKey) == null) {
+                        selectObfuscate(item, ObfuscateMode.DEOBFUSCATE)
+                    }
+                }
+                DetailPageLayout(
+                    isLandscape = isLandscape,
+                    image = { imageModifier ->
                     Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .weight(1f)
-                            .padding(bottom = 8.dp)
+                        modifier = imageModifier
                             .clip(RoundedCornerShape(14.dp))
                             .background(MaterialTheme.colorScheme.surfaceVariant),
                     ) {
                         val showingOriginal = originalFile != null
                         AsyncImage(
                             model = ImageRequest.Builder(context)
-                                .data(currentDeobfFile ?: originalFile ?: hiddenPreviewFile(context, item.mediaId))
+                                .data(transformedFile ?: originalFile ?: hiddenPreviewFile(context, item.mediaId))
                                 .memoryCacheKey(
                                     when {
-                                        currentDeobfFile != null -> "hidden-deobf-${item.mediaId}-${currentDeobfFile.lastModified()}"
+                                        transformedFile != null -> "hidden-transform-${item.mediaId}-${transformedFile.absolutePath}-${transformedFile.lastModified()}"
                                         showingOriginal -> "hidden-original-${item.mediaId}-$previewTick"
                                         else -> "hidden-detail-${item.mediaId}-$previewTick"
                                     },
@@ -1679,8 +1679,19 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                             contentScale = ContentScale.Fit,
                             modifier = Modifier.fillMaxSize(),
                         )
+                        if (transformedFile != null && activeMode != null) {
+                            SaveToGalleryButton(
+                                file = transformedFile,
+                                displayName = item.displayName,
+                                mode = activeMode,
+                                modifier = Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .padding(10.dp),
+                            )
+                        }
                     }
-                    Spacer(Modifier.height(6.dp))
+                    },
+                    info = {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         CategoryBadge(item.photoCategory, large = true)
                         Text(
@@ -1730,12 +1741,12 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                         val btnPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp)
                         FilledTonalButton(
                             onClick = {
-                                // 左上角已切到「解混淆」时，用解混淆后的图片设为壁纸
-                                if (deobfActive[item.hiddenPath] == true && currentDeobfFile == null) {
-                                    Toast.makeText(context, "解混淆处理中，请稍候", Toast.LENGTH_SHORT).show()
+                                // 左上角已选混淆/解混淆时，用处理后的图片设为壁纸
+                                if (activeMode != null && transformedFile == null) {
+                                    Toast.makeText(context, "${activeMode.label}处理中，请稍候", Toast.LENGTH_SHORT).show()
                                     return@FilledTonalButton
                                 }
-                                val f = currentDeobfFile ?: originalFile
+                                val f = transformedFile ?: originalFile
                                 if (f == null) {
                                     Toast.makeText(context, "原图加载中，请稍候", Toast.LENGTH_SHORT).show()
                                 } else {
@@ -1812,7 +1823,8 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                             Text("删除", style = MaterialTheme.typography.labelLarge)
                         }
                     }
-                }
+                    },
+                )
             }
         }
         }
@@ -1846,37 +1858,27 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
         val currentCloud = cloudPagerList.getOrNull(pagerState.currentPage)
         // 各页原图加载后解析出的分辨率，显示在左上角（与本地详情一致）
         val resolutionMap = remember { mutableStateMapOf<String, Pair<Int, Int>>() }
-        // 解混淆切换：显示原图 vs 对原图做一次「解混淆」后的结果
-        val deobfActive = remember { mutableStateMapOf<String, Boolean>() }
-        val deobfBusy = remember { mutableStateMapOf<String, Boolean>() }
-        val deobfFiles = remember { mutableStateMapOf<String, File>() }
-        fun toggleCloudDeobfuscate(cf: CloudBackupManager.CloudFile) {
+        // 混淆/解混淆菜单：对当前显示的原图做一次指定方向的变换，处理后可下载保存到相册
+        val preview = rememberObfuscatePreviewState()
+        fun selectCloudObfuscate(cf: CloudBackupManager.CloudFile, mode: ObfuscateMode) {
             val key = cf.fileId
-            if (deobfBusy[key] == true) return
-            if (deobfActive[key] == true) {
-                deobfActive[key] = false
-                return
-            }
-            deobfActive[key] = true
-            if (deobfFiles[key]?.exists() == true) return
-            deobfBusy[key] = true
+            if (preview.isBusy(key) || preview.modeOf(key) == mode) return
+            preview.setMode(key, mode)
+            if (preview.hasCached(key, mode)) return
+            preview.setBusy(key, true)
             fun fail() {
-                deobfActive[key] = false
-                deobfBusy[key] = false
-                Toast.makeText(context, "原图加载失败，无法解混淆", Toast.LENGTH_SHORT).show()
+                preview.clearActiveIf(key, mode)
+                preview.setBusy(key, false)
+                Toast.makeText(context, "原图加载失败，无法${mode.label}", Toast.LENGTH_SHORT).show()
             }
             fun startTransform(f: File) {
                 scope.launch {
                     val dir = File(context.cacheDir, "obfuscated").apply { mkdirs() }
-                    val out = File(dir, "view_cloud_${key}_dec.jpg")
-                    val ok = createDeobfuscatedFile({ ImageObfuscator.decodeBitmap(f) }, out)
-                    if (ok) {
-                        deobfFiles[key] = out
-                    } else {
-                        deobfActive[key] = false
-                        Toast.makeText(context, "解混淆失败，原图可能无法读取", Toast.LENGTH_SHORT).show()
+                    val out = File(dir, "view_cloud_${key}_${mode.fileSuffix}.jpg")
+                    val ok = preview.transformAndStore(key, mode, out) { ImageObfuscator.decodeBitmap(f) }
+                    if (!ok) {
+                        Toast.makeText(context, "${mode.label}失败，原图可能无法读取", Toast.LENGTH_SHORT).show()
                     }
-                    deobfBusy[key] = false
                 }
             }
             val localMatch = localMatchOf(cf)
@@ -1892,11 +1894,13 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
             }
         }
         val currentResolution = currentCloud?.let { resolutionMap[it.fileId] }
-        val currentCloudDeobfActive = currentCloud != null && deobfActive[currentCloud.fileId] == true
-        val currentCloudDeobfBusy = currentCloud != null && deobfBusy[currentCloud.fileId] == true
+        val currentCloudKey = currentCloud?.fileId
+        val currentCloudMode = currentCloudKey?.let { preview.modeOf(it) }
+        val currentCloudBusy = currentCloudKey != null && preview.isBusy(currentCloudKey)
         ModalBottomSheet(
             onDismissRequest = { cloudDetailKey = null },
             sheetState = sheetState,
+            sheetMaxWidth = configuration.screenWidthDp.dp,
             dragHandle = {
                 Box(
                     modifier = Modifier
@@ -1910,25 +1914,13 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                             .padding(start = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        IconButton(
-                            onClick = { currentCloud?.let { toggleCloudDeobfuscate(it) } },
-                            enabled = currentCloud != null && !currentCloudDeobfBusy,
-                            modifier = Modifier.size(32.dp),
-                        ) {
-                            if (currentCloudDeobfBusy) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(16.dp),
-                                    strokeWidth = 2.dp,
-                                    color = MaterialTheme.colorScheme.primary,
-                                )
-                            } else {
-                                MaskIcon(
-                                    modifier = Modifier.size(20.dp),
-                                    tint = if (currentCloudDeobfActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    cutoutColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                                )
-                            }
-                        }
+                        ObfuscateMenuButton(
+                            activeMode = currentCloudMode,
+                            busy = currentCloudBusy,
+                            enabled = currentCloud != null,
+                            onSelect = { mode -> currentCloud?.let { selectCloudObfuscate(it, mode) } },
+                            onShowOriginal = { currentCloudKey?.let { preview.showOriginal(it) } },
+                        )
                         Text(
                             text = currentResolution?.let { (w, h) -> "$w × $h" } ?: "",
                             style = MaterialTheme.typography.bodySmall,
@@ -1949,6 +1941,7 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                 }
             },
         ) {
+            LandscapeStatusBarEffect(isLandscape)
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1991,24 +1984,34 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                     }
                     if (size != null) resolutionMap[cf.fileId] = size
                 }
+                // 原图加载完成后异步检查 EXIF：如果是 App 自己生成的混淆图，自动解混淆显示
+                LaunchedEffect(originalFile) {
+                    val f = originalFile ?: return@LaunchedEffect
+                    if (preview.hasAutoChecked(cf.fileId)) return@LaunchedEffect
+                    val marked = withContext(Dispatchers.IO) { ImageObfuscator.isObfuscatedFile(f) }
+                    preview.markAutoChecked(cf.fileId)
+                    if (marked && preview.modeOf(cf.fileId) == null) {
+                        selectCloudObfuscate(cf, ObfuscateMode.DEOBFUSCATE)
+                    }
+                }
                 val cat = PhotoCategory.entries.firstOrNull { it.label == cf.categoryLabel } ?: PhotoCategory.OTHER
                 val localPreview = localMatch?.let { hiddenPreviewFile(context, it.mediaId) }?.takeIf { it.length() > 0 }
-                val currentDeobfFile = if (deobfActive[cf.fileId] == true) deobfFiles[cf.fileId] else null
-                Column(Modifier.fillMaxSize().padding(horizontal = 20.dp).padding(bottom = 20.dp)) {
+                val activeMode = preview.modeOf(cf.fileId)
+                val transformedFile = preview.transformedFile(cf.fileId)
+                DetailPageLayout(
+                    isLandscape = isLandscape,
+                    image = { imageModifier ->
                     Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .weight(1f)
-                            .padding(bottom = 8.dp)
+                        modifier = imageModifier
                             .clip(RoundedCornerShape(14.dp))
                             .background(MaterialTheme.colorScheme.surfaceVariant),
                         contentAlignment = Alignment.Center,
                     ) {
-                        if (currentDeobfFile != null) {
+                        if (transformedFile != null) {
                             AsyncImage(
                                 model = ImageRequest.Builder(context)
-                                    .data(currentDeobfFile)
-                                    .memoryCacheKey("cloud-deobf-${cf.fileId}-${currentDeobfFile.lastModified()}")
+                                    .data(transformedFile)
+                                    .memoryCacheKey("cloud-transform-${cf.fileId}-${transformedFile.absolutePath}-${transformedFile.lastModified()}")
                                     .build(),
                                 contentDescription = cf.name,
                                 contentScale = ContentScale.Fit,
@@ -2083,8 +2086,19 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                                 }
                             }
                         }
+                        if (transformedFile != null && activeMode != null) {
+                            SaveToGalleryButton(
+                                file = transformedFile,
+                                displayName = cf.name,
+                                mode = activeMode,
+                                modifier = Modifier
+                                    .align(Alignment.BottomEnd)
+                                    .padding(10.dp),
+                            )
+                        }
                     }
-                    Spacer(Modifier.height(6.dp))
+                    },
+                    info = {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -2123,12 +2137,12 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                         val btnPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
                         FilledTonalButton(
                             onClick = {
-                                // 左上角已切到「解混淆」时，用解混淆后的图片设为壁纸
-                                if (deobfActive[cf.fileId] == true && currentDeobfFile == null) {
-                                    Toast.makeText(context, "解混淆处理中，请稍候", Toast.LENGTH_SHORT).show()
+                                // 左上角已选混淆/解混淆时，用处理后的图片设为壁纸
+                                if (activeMode != null && transformedFile == null) {
+                                    Toast.makeText(context, "${activeMode.label}处理中，请稍候", Toast.LENGTH_SHORT).show()
                                     return@FilledTonalButton
                                 }
-                                val f = currentDeobfFile ?: originalFile
+                                val f = transformedFile ?: originalFile
                                 if (f == null) {
                                     Toast.makeText(context, "原图加载中，请稍候", Toast.LENGTH_SHORT).show()
                                 } else {
@@ -2212,10 +2226,90 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                             Text("删除", style = MaterialTheme.typography.labelLarge)
                         }
                     }
-                }
+                    },
+                )
             }
             }
         }
+    }
+}
+
+/** 详情弹窗横屏：左侧图片、右侧信息与操作栏（可上下滚动），与首页详情保持一致的体验 */
+@Composable
+private fun DetailPageLayout(
+    isLandscape: Boolean,
+    image: @Composable (Modifier) -> Unit,
+    info: @Composable () -> Unit,
+) {
+    if (isLandscape) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 10.dp),
+        ) {
+            image(
+                Modifier
+                    .weight(1.15f)
+                    .fillMaxHeight()
+                    .padding(bottom = 6.dp),
+            )
+            Spacer(Modifier.width(16.dp))
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .verticalScroll(rememberScrollState()),
+            ) {
+                info()
+                Spacer(Modifier.height(4.dp))
+            }
+        }
+    } else {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 20.dp),
+        ) {
+            image(
+                Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .padding(bottom = 8.dp),
+            )
+            Spacer(Modifier.height(6.dp))
+            info()
+        }
+    }
+}
+
+/** 详情弹窗横屏时隐藏状态栏、竖屏恢复显示（弹窗在独立 Dialog 窗口里，主界面设置管不到） */
+@Composable
+private fun LandscapeStatusBarEffect(isLandscape: Boolean) {
+    val dialogView = LocalView.current
+    DisposableEffect(isLandscape) {
+        val dialogWindow = (dialogView.parent as? DialogWindowProvider)?.window
+        if (dialogWindow != null) {
+            val controller = WindowCompat.getInsetsController(dialogWindow, dialogView)
+            val apply = {
+                if (isLandscape) {
+                    @Suppress("DEPRECATION")
+                    dialogWindow.addFlags(android.view.WindowManager.LayoutParams.FLAG_FULLSCREEN)
+                    controller.systemBarsBehavior =
+                        WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                    controller.hide(WindowInsetsCompat.Type.statusBars())
+                } else {
+                    @Suppress("DEPRECATION")
+                    dialogWindow.clearFlags(android.view.WindowManager.LayoutParams.FLAG_FULLSCREEN)
+                    controller.show(WindowInsetsCompat.Type.statusBars())
+                }
+            }
+            apply()
+            // 窗口刚创建时可能还没获得焦点，稍后再应用一次
+            dialogView.post { runCatching { apply() } }
+        }
+        onDispose { }
     }
 }
 
