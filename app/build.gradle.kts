@@ -13,8 +13,8 @@ android {
         applicationId = "com.cangtu.app"
         minSdk = 28
         targetSdk = 35
-        versionCode = 2
-        versionName = "0.2.0"
+        versionCode = 3
+        versionName = "0.3.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -53,6 +53,15 @@ android {
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
+        }
+    }
+    // 输出文件名带上版本名，如 cangtu-0.3.0-release.apk
+    @Suppress("DEPRECATION")
+    applicationVariants.all {
+        val version = versionName
+        outputs.all {
+            (this as com.android.build.gradle.internal.api.BaseVariantOutputImpl).outputFileName =
+                "cangtu-$version-${buildType.name}.apk"
         }
     }
 }

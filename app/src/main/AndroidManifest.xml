@@ -6,6 +6,8 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- 备份期间保持 CPU 运行（后台继续进行上传） -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- 云备份前请求加入后台运行白名单（忽略电池优化） -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
     <!-- Android 13+ 读取图片 -->
     <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
