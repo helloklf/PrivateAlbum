@@ -516,8 +516,8 @@ class CloudBackupManager(
     companion object {
         private const val TAG = "CangTu"
         const val ROOT_FOLDER = "藏图备份"
-        // 139 云盘上传并发过高可能触发服务端节流，上传用 2 并发；下载仍用 4 并发
-        private const val UPLOAD_CONCURRENCY = 2
+        // 上传、下载都用 4 并发（之前上传降为 2 并发是误以为是 139 限流，实际是 04010327 错误码被误判为授权过期）
+        private const val UPLOAD_CONCURRENCY = 4
         private const val DOWNLOAD_CONCURRENCY = 4
 
         // ---- 本地照片与云端文件的对应关系（供 UI 计数与上传/下载判断共用） ----
