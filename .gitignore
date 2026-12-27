@@ -25,3 +25,14 @@ tools/dbg.db*
 tools/__pycache__/
 tools/proto/__pycache__/
 tools/report_latest.csv
+
+# 签名证书 / 私钥 / 发布配置（千万不要提交）
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pem
+*.key
+key.properties
+.env
+.env.*
