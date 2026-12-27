@@ -4,6 +4,7 @@ import android.content.ContentUris
 import android.content.IntentSender
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.Log
 import android.widget.Toast
@@ -45,6 +46,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /** 中移云盘「藏图备份」实时文件列表的加载状态（展示云端数量/已备份/已下载用） */
 data class CloudInventory(
@@ -492,9 +494,19 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
                 Log.w(TAG, "获取云同步唤醒锁失败", e)
                 null
             }
+            val lastProgressAt = AtomicLong(0L)
             val r = try {
                 task(
-                    { done, total -> _cloudProgress.value = _cloudProgress.value.copy(done = done, total = total) },
+                    { done, total ->
+                        val now = SystemClock.elapsedRealtime()
+                        val prev = lastProgressAt.get()
+                        // 进度最多约每 1 秒刷新一次（以及最后一张必刷），避免逐张下载时高频重组界面
+                        if (done >= total || now - prev >= 1000L) {
+                            if (lastProgressAt.compareAndSet(prev, now)) {
+                                _cloudProgress.value = _cloudProgress.value.copy(done = done, total = total)
+                            }
+                        }
+                    },
                     { cloudBackupCancel },
                 )
             } catch (e: Exception) {

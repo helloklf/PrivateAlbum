@@ -10,7 +10,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -406,6 +408,25 @@ class CloudBackupManager(
         val firstError = AtomicReference<String?>(null)
         val tmpDir = File(context.cacheDir, "cloud139_tmp").apply { mkdirs() }
         val semaphore = Semaphore(DOWNLOAD_CONCURRENCY)
+        // 逐张落库会每下载一张就触发一次隐私相册整表刷新，文件越多越慢；
+        // 攒成小批（25 张或约 1 秒）后一次事务落库，界面刷新频率与本地照片数量解耦。
+        val flushMutex = Mutex()
+        val pendingDownloads = ArrayList<Pair<HiddenPhotoEntity, CloudBackupEntity>>()
+        var lastFlushAt = System.currentTimeMillis()
+        suspend fun flushDownloads(force: Boolean) {
+            flushMutex.withLock {
+                val batch = synchronized(pendingDownloads) {
+                    if (pendingDownloads.isEmpty()) return
+                    if (!force && pendingDownloads.size < 25 && System.currentTimeMillis() - lastFlushAt < 1000) return
+                    val copy = ArrayList(pendingDownloads)
+                    pendingDownloads.clear()
+                    lastFlushAt = System.currentTimeMillis()
+                    copy
+                }
+                runCatching { dao.commitCloudDownloads(batch.map { it.first }, batch.map { it.second }) }
+                    .onFailure { Log.w(TAG, "云端下载批量落库失败（${batch.size} 张）", it) }
+            }
+        }
         onProgress(0, pending.size)
 
         coroutineScope {
@@ -442,20 +463,19 @@ class CloudBackupManager(
                             val mediaId = nextSyntheticId.getAndDecrement()
                             val row = privateAlbum.importHiddenFromTemp(tmp, cf.categoryLabel, cf.name, categoryKey, mediaId)
                                 ?: throw Cloud139Client.CloudException("写入隐私相册失败")
-                            dao.upsertHidden(listOf(row))
-                            dao.upsertCloudBackup(
-                                CloudBackupEntity(
-                                    mediaId = row.mediaId,
-                                    name = row.displayName,
-                                    size = row.size,
-                                    sha256 = HashName.shaFromName(cf.name) ?: "",
-                                    category = row.category,
-                                    remoteFileId = cf.fileId,
-                                    remoteName = cf.name,
-                                    backedUpAt = System.currentTimeMillis(),
-                                ),
+                            val backup = CloudBackupEntity(
+                                mediaId = row.mediaId,
+                                name = row.displayName,
+                                size = row.size,
+                                sha256 = HashName.shaFromName(cf.name) ?: "",
+                                category = row.category,
+                                remoteFileId = cf.fileId,
+                                remoteName = cf.name,
+                                backedUpAt = System.currentTimeMillis(),
                             )
+                            synchronized(pendingDownloads) { pendingDownloads.add(row to backup) }
                             downloaded.incrementAndGet()
+                            flushDownloads(force = false)
                         } catch (e: Cloud139Client.AuthExpiredException) {
                             authExpired.set(true)
                             firstError.compareAndSet(null, e.message ?: "中移云盘授权已失效")
@@ -475,6 +495,7 @@ class CloudBackupManager(
             }
         }
 
+        flushDownloads(force = true)
         if (downloaded.get() > 0) runCatching { privateAlbum.writeHiddenManifest() }
         val wasCancelled = (cancelled.get() || isCancelled()) && !authExpired.get()
         val message = when {
@@ -598,9 +619,9 @@ class CloudBackupManager(
     companion object {
         private const val TAG = "CangTu"
         const val ROOT_FOLDER = "藏图备份"
-        // 上传、下载都用 4 并发（之前上传降为 2 并发是误以为是中移云盘限流，实际是 04010327 错误码被误判为授权过期）
+        // 上传 4 并发、下载 8 并发（之前上传降为 2 并发是误以为是中移云盘限流，实际是 04010327 错误码被误判为授权过期）
         private const val UPLOAD_CONCURRENCY = 4
-        private const val DOWNLOAD_CONCURRENCY = 4
+        private const val DOWNLOAD_CONCURRENCY = 8
         // 首页「回收空间」计算本地照片哈希的并发数
         private const val HASH_CONCURRENCY = 4
 

@@ -84,6 +84,16 @@ interface PhotoDao {
     @Upsert
     suspend fun upsertCloudBackup(item: CloudBackupEntity)
 
+    @Upsert
+    suspend fun upsertCloudBackups(items: List<CloudBackupEntity>)
+
+    /** 云端批量下载落库：一次事务写入隐藏照片记录和对应云端备份记录，减少逐张触发的界面刷新 */
+    @Transaction
+    suspend fun commitCloudDownloads(hidden: List<HiddenPhotoEntity>, backups: List<CloudBackupEntity>) {
+        hidden.chunked(500).forEach { upsertHidden(it) }
+        backups.chunked(500).forEach { upsertCloudBackups(it) }
+    }
+
     @Query("DELETE FROM cloud_backups WHERE mediaId IN (:ids)")
     suspend fun deleteCloudBackups(ids: List<Long>)
 }

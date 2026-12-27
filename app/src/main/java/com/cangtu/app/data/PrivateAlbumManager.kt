@@ -1862,26 +1862,15 @@ class PrivateAlbumManager(
     private fun importHiddenViaSaf(temp: File, dirRel: String, fileName: String): Pair<String, String>? {
         val tree = savedTreeUri() ?: return null
         val resolver = context.contentResolver
-        var name = fileName
+        val name = fileName
         val created: Uri = try {
             synchronized(safWriteLock) {
                 val dirUri = safEnsureDir(tree, dirRel)
                 if (dirUri == null) {
                     null
                 } else {
-                    val existing = safChildNames(tree, dirRel)
-                    if (name in existing) {
-                        val (base, ext) = splitNameExt(name)
-                        var i = 1
-                        while (true) {
-                            val cand = "$base ($i)$ext"
-                            if (cand !in existing) {
-                                name = cand
-                                break
-                            }
-                            i++
-                        }
-                    }
+                    // 不再每次枚举整个目录（隐藏文件多了以后会越来越慢）；同名时 DocumentsProvider
+                    // 会自动生成不冲突的文件名，下面再从返回的文档 id 取实际文件名。
                     DocumentsContract.createDocument(resolver, dirUri, mimeForImport(name, temp), name)
                 }
             }

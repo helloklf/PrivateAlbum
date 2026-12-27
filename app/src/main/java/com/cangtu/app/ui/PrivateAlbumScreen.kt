@@ -377,10 +377,16 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
 
     // 预览图缓存版本号：补生成预览后 +1，让格子重新加载
     var previewTick by remember { mutableStateOf(0) }
+    // 只检查新出现的隐藏照片，避免云端批量下载时每落库一批就在主线程遍历全部文件做 exists()
+    var previewCheckedIds by remember { mutableStateOf(emptySet<Long>()) }
     LaunchedEffect(items) {
-        if (items.isNotEmpty() && items.any { !hiddenPreviewFile(context, it.mediaId).exists() }) {
-            vm.ensureHiddenPreviews { previewTick++ }
+        val newIds = items.map { it.mediaId }.filter { it !in previewCheckedIds }
+        if (newIds.isEmpty()) return@LaunchedEffect
+        previewCheckedIds = previewCheckedIds + newIds
+        val hasMissing = withContext(Dispatchers.IO) {
+            newIds.any { id -> !hiddenPreviewFile(context, id).exists() }
         }
+        if (hasMissing) vm.ensureHiddenPreviews { previewTick++ }
     }
 
     // 列表变化后去掉已不存在的选中项
@@ -412,12 +418,19 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
             }.map { it.hiddenPath }.toSet()
         }
     }
-    val cloudDeletedPaths = remember(items, backupById, cloudInventory.files, cloudInventory.loaded) {
+    // 复用上面已经建好的 cloudIdentifiers，避免每次本地列表变化都重新遍历云端文件建集合
+    val cloudDeletedPaths = remember(items, backupById, cloudIdentifiers, cloudInventory.loaded) {
         if (!cloudInventory.loaded) {
             emptySet()
         } else {
-            CloudBackupManager.uploadedLocalsMissingFromCloud(items, backupById, cloudInventory.files)
-                .map { it.hiddenPath }.toSet()
+            items.asSequence()
+                .filter { it.source == HiddenPhotoEntity.SOURCE_LOCAL }
+                .filter { item ->
+                    val rec = backupById[item.mediaId] ?: return@filter false
+                    CloudBackupManager.localKeysOf(item, rec).none { it in cloudIdentifiers }
+                }
+                .map { it.hiddenPath }
+                .toSet()
         }
     }
     val filterCounts = remember(items, backedUpPaths, cloudDeletedPaths) {
