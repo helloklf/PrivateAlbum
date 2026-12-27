@@ -6,6 +6,9 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -548,3 +551,69 @@ fun CloudMarkIcon(
         drawPath(path = cloud, color = tint)
     }
 }
+/** 分类标签栏：首页与隐私相册共用（选中为带分类色圆点的浅色胶囊，未选中只有文字） */
+@Composable
+fun CategoryTabs(
+    total: Int,
+    counts: Map<PhotoCategory, Int>,
+    selected: Int,
+    onSelect: (Int) -> Unit,
+    categories: List<PhotoCategory> = PhotoCategory.entries,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp, vertical = 2.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        CategoryPill(
+            label = "全部",
+            count = total,
+            selected = selected == 0,
+            accent = MaterialTheme.colorScheme.primary,
+            onClick = { onSelect(0) },
+        )
+        categories.forEach { category ->
+            CategoryPill(
+                label = category.label,
+                count = counts[category] ?: 0,
+                selected = selected == category.ordinal + 1,
+                accent = category.badgeColor,
+                onClick = { onSelect(category.ordinal + 1) },
+            )
+        }
+    }
+}
+
+/** 分组标签：选中时为带分类色圆点的浅色胶囊，未选中时只有文字 */
+@Composable
+private fun CategoryPill(label: String, count: Int, selected: Boolean, accent: Color, onClick: () -> Unit) {
+    val background by animateColorAsState(
+        targetValue = if (selected) accent.copy(alpha = 0.16f) else Color.Transparent,
+        label = "categoryPillBg",
+    )
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(50))
+            .background(background)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 11.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        if (selected) {
+            Box(Modifier.size(6.dp).clip(CircleShape).background(accent))
+        }
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            color = if (selected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Text(
+            text = count.toString(),
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (selected) 1f else 0.65f),
+        )
+    }
+}
+

@@ -178,6 +178,16 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
     var pendingRestoreDeleteCloud by remember { mutableStateOf(false) }
 
     val counts = remember(items) { PhotoCategory.entries.associateWith { c -> items.count { it.photoCategory == c } } }
+    // 选中的分组变空后回到「全部」
+    LaunchedEffect(items, selectedTab) {
+        if (selectedTab > 0) {
+            val cat = PhotoCategory.entries.getOrNull(selectedTab - 1)
+            if (cat == null || (counts[cat] ?: 0) == 0) selectedTab = 0
+        }
+    }
+    val visibleCategories = remember(counts) {
+        PhotoCategory.entries.filter { (counts[it] ?: 0) > 0 }
+    }
     val filtered = remember(items, selectedTab) {
         if (selectedTab == 0) items else items.filter { it.photoCategory == PhotoCategory.entries[selectedTab - 1] }
     }
@@ -438,22 +448,13 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                     }
                 }
             } else {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 12.dp, vertical = 2.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    FilterChip(selected = selectedTab == 0, onClick = { selectedPaths = emptySet(); selectedTab = 0 }, label = { Text("全部 ${items.size}") })
-                    PhotoCategory.entries.forEachIndexed { index, category ->
-                        FilterChip(
-                            selected = selectedTab == index + 1,
-                            onClick = { selectedPaths = emptySet(); selectedTab = index + 1 },
-                            label = { Text("${category.label} ${counts[category] ?: 0}") },
-                        )
-                    }
-                }
+                CategoryTabs(
+                    total = items.size,
+                    counts = counts,
+                    selected = selectedTab,
+                    categories = visibleCategories,
+                    onSelect = { selectedPaths = emptySet(); selectedTab = it },
+                )
                 if (filtered.isEmpty()) {
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         Text("这个分组里没有隐藏的照片", color = MaterialTheme.colorScheme.onSurfaceVariant)
