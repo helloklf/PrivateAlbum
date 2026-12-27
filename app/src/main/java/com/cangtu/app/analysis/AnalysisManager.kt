@@ -53,7 +53,17 @@ class AnalysisManager(
     /** 开始（或继续）分析。force = true 时忽略已有结果重新分析全部照片（人工校正会保留）。 */
     fun start(force: Boolean = false) {
         if (job?.isActive == true) return
-        job = scope.launch { run(force) }
+        job = scope.launch {
+            try {
+                run(force)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                // 分析在后台协程里跑，任何未捕获异常都不能让它把整个 App 带走
+                Log.w(TAG, "分析异常终止", e)
+                _progress.value = AnalysisProgress(AnalysisProgress.Phase.ERROR, message = "分析出错：${e.message ?: e.javaClass.simpleName}")
+            }
+        }
     }
 
     private suspend fun run(force: Boolean) {
@@ -62,6 +72,10 @@ class AnalysisManager(
             withContext(Dispatchers.IO) { MediaStoreScanner.queryImages(context) }
         } catch (e: SecurityException) {
             _progress.value = AnalysisProgress(AnalysisProgress.Phase.ERROR, message = "没有相册读取权限")
+            return
+        } catch (e: Throwable) {
+            Log.w(TAG, "扫描相册失败", e)
+            _progress.value = AnalysisProgress(AnalysisProgress.Phase.ERROR, message = "扫描相册失败：${e.message ?: e.javaClass.simpleName}")
             return
         }
 
@@ -93,6 +107,17 @@ class AnalysisManager(
                 repeat(workers) {
                     launch(Dispatchers.Default) {
                         val worker = analyzer.newWorker()
+                        // 攒批写入：减少对照片表的频繁失效通知（每次失效都会让界面整表重查一次）
+                        val pending = ArrayList<PhotoEntity>(BATCH_SIZE)
+                        suspend fun flush() {
+                            if (pending.isEmpty()) return
+                            try {
+                                dao.upsertAll(ArrayList(pending))
+                            } catch (e: Throwable) {
+                                Log.w(TAG, "批量写入分析结果失败", e)
+                            }
+                            pending.clear()
+                        }
                         try {
                             for (item in channel) {
                                 val result = try {
@@ -106,7 +131,8 @@ class AnalysisManager(
 
                                 // 文件没变化时保留之前的人工校正
                                 val old = existing[item.id]?.takeIf { it.signature == item.signature }
-                                dao.upsert(item.toEntity(result, old?.userLabel, old?.userLabelAt))
+                                pending += item.toEntity(result, old?.userLabel, old?.userLabelAt)
+                                if (pending.size >= BATCH_SIZE) flush()
 
                                 val d = done.incrementAndGet()
                                 if (result.error != null) failed.incrementAndGet()
@@ -116,6 +142,7 @@ class AnalysisManager(
                                 }
                             }
                         } finally {
+                            flush()
                             worker.close()
                         }
                     }
@@ -151,6 +178,7 @@ class AnalysisManager(
 
     companion object {
         private const val TAG = "CangTu"
+        private const val BATCH_SIZE = 10
     }
 }
 

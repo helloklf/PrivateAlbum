@@ -11,6 +11,12 @@ object RootHelper {
     /** 已探测到的结果；还没探测时为 null（不触发 su 请求） */
     fun peek(): Boolean? = cached
 
+    /** 重新探测 root（清掉缓存；用户刚在 root 管理器里授权后用），需在后台线程调用 */
+    fun probeFresh(): Boolean {
+        cached = null
+        return isRootAvailable()
+    }
+
     /** 是否拿到 root。首次调用会触发 su 授权请求，需在后台线程调用 */
     fun isRootAvailable(): Boolean {
         cached?.let { return it }

@@ -2,6 +2,7 @@ package com.cangtu.app.data
 
 import androidx.room.Dao
 import androidx.room.Query
+import androidx.room.Transaction
 import androidx.room.Upsert
 import kotlinx.coroutines.flow.Flow
 
@@ -25,6 +26,13 @@ interface PhotoDao {
 
     @Query("DELETE FROM photos WHERE mediaId IN (:ids)")
     suspend fun deleteByIds(ids: List<Long>)
+
+    /** 隐藏分批落库（事务内写入隐藏记录并从主相册表删除），批量提交减少 UI 刷新与中途丢失风险 */
+    @Transaction
+    suspend fun commitHidden(rows: List<HiddenPhotoEntity>, removedPhotoIds: List<Long>) {
+        rows.chunked(500).forEach { upsertHidden(it) }
+        removedPhotoIds.chunked(500).forEach { deleteByIds(it) }
+    }
 
     @Query("DELETE FROM photos")
     suspend fun clear()

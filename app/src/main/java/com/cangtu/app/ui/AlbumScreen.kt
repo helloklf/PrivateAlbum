@@ -67,6 +67,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -186,6 +187,12 @@ fun AlbumScreen(vm: AlbumViewModel) {
     var detailIds by remember { mutableStateOf<List<Long>>(emptyList()) }
     var showRescanDialog by remember { mutableStateOf(false) }
     var showMenu by remember { mutableStateOf(false) }
+    // 设置项"精准匹配"：更严格的分组——只有分组匹配度 100% 的照片留在原分组，其余归入"其它"；
+    // 纯本地计算已有结果，不重新扫描。持久化保存
+    val prefs = remember { context.getSharedPreferences("settings", android.content.Context.MODE_PRIVATE) }
+    var strictGrouping by rememberSaveable {
+        mutableStateOf(prefs.getBoolean("strict_grouping", prefs.getBoolean("perfect_match_only", false)))
+    }
 
     // ---- 多选状态 ----
     val selectedIdsState = rememberSaveable(stateSaver = SelectedIdsSaver) { mutableStateOf(emptySet<Long>()) }
@@ -199,36 +206,24 @@ fun AlbumScreen(vm: AlbumViewModel) {
     // 等待系统"修改照片"授权弹窗返回的隐藏 id
     var pendingHideIds by remember { mutableStateOf<List<Long>>(emptyList()) }
 
-    // 部分系统会把隐藏目录名 .PrivateAlbum 改成 _.PrivateAlbum 且仍保留媒体库索引，
-    // 这时隐藏完成后需要用户授权一次 Pictures 目录，App 才能写入 .nomedia 让其他 App 看不到
-    val nomediaSafLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-        if (uri != null) {
-            vm.saveSafTree(uri)
-            Toast.makeText(context, "正在完成隐藏设置…", Toast.LENGTH_SHORT).show()
-            vm.ensureNomediaAfterSaf { ok ->
-                val msg = if (ok) "已完成隐藏设置，其他应用看不到这些照片了" else "授权后仍无法写入 .nomedia，隐藏照片可能仍会出现在系统相册"
-                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
-            }
-        } else {
-            Toast.makeText(context, "未授权 Pictures 目录，隐藏照片可能仍会出现在系统相册", Toast.LENGTH_LONG).show()
-        }
-    }
+    // 隐藏目录初始化弹窗：vivo/iQOO 会把 .PrivateAlbum 改名成 _.PrivateAlbum 且仍保留媒体库索引，
+    // 首次隐藏前需要用 adb（或 root/Shizuku）创建隐藏目录并写入 .nomedia
+    var showHideSetupDialog by remember { mutableStateOf(false) }
+    var setupAfterMove by remember { mutableStateOf(false) }
+    var setupPendingIds by remember { mutableStateOf<List<Long>>(emptyList()) }
 
     val hideLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
         val ids = pendingHideIds
         pendingHideIds = emptyList()
         android.util.Log.i("CangTu", "hideLauncher result=${result.resultCode} ids=$ids")
         if (result.resultCode == Activity.RESULT_OK && ids.isNotEmpty()) {
-            vm.completeHide(ids) { moved, msg, needsSaf ->
+            vm.completeHide(ids) { moved, msg, needsSetup ->
                 Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                 if (moved > 0) selectedIds = emptySet()
-                if (needsSaf) {
-                    val initial = Uri.parse("content://com.android.externalstorage.documents/document/primary%3APictures")
-                    try {
-                        nomediaSafLauncher.launch(initial)
-                    } catch (e: Exception) {
-                        android.util.Log.w("CangTu", "无法打开目录选择器", e)
-                    }
+                if (needsSetup) {
+                    // 媒体库里还有残留记录：要求先完成隐藏目录初始化（adb 或 root/Shizuku）
+                    setupAfterMove = true
+                    showHideSetupDialog = true
                 }
             }
         } else {
@@ -236,16 +231,47 @@ fun AlbumScreen(vm: AlbumViewModel) {
         }
     }
 
+    fun launchHide(ids: List<Long>) {
+        vm.requestHide(
+            ids = ids,
+            onSystemConfirm = { sender ->
+                pendingHideIds = ids
+                try {
+                    hideLauncher.launch(IntentSenderRequest.Builder(sender).build())
+                } catch (e: Exception) {
+                    pendingHideIds = emptyList()
+                    Toast.makeText(context, "无法打开系统授权弹窗", Toast.LENGTH_SHORT).show()
+                }
+            },
+            onError = { msg -> Toast.makeText(context, "隐藏失败：$msg", Toast.LENGTH_SHORT).show() },
+        )
+    }
+
+    fun beginHide(ids: List<Long>, recheck: Boolean = false) {
+        vm.prepareHideDirs(
+            recheck = recheck,
+            onReady = { launchHide(ids) },
+            onNeedSetup = {
+                setupAfterMove = false
+                setupPendingIds = ids
+                showHideSetupDialog = true
+            },
+        )
+    }
+
     // 选择状态下按返回键 = 取消选择
     BackHandler(enabled = inSelection) { selectedIds = emptySet() }
 
-    val counts = remember(photos) {
-        PhotoCategory.entries.associateWith { c -> photos.count { it.effectiveCategory == c } }
+    // 开启"精准匹配"时按严格分组展示现有分析结果：全部仍是全部，不匹配的归入"其它"，不触发重新扫描
+    val counts = remember(photos, strictGrouping) {
+        val categoryOf: (PhotoEntity) -> PhotoCategory = { if (strictGrouping) it.strictCategory else it.effectiveCategory }
+        PhotoCategory.entries.associateWith { c -> photos.count { categoryOf(it) == c } }
     }
     val correctedCount = remember(photos) { photos.count { it.corrected } }
-    val filtered = remember(photos, selectedTab) {
+    val filtered = remember(photos, selectedTab, strictGrouping) {
+        val categoryOf: (PhotoEntity) -> PhotoCategory = { if (strictGrouping) it.strictCategory else it.effectiveCategory }
         if (selectedTab == 0) photos
-        else photos.filter { it.effectiveCategory == PhotoCategory.entries[selectedTab - 1] }
+        else photos.filter { categoryOf(it) == PhotoCategory.entries[selectedTab - 1] }
     }
     val photoById = remember(photos) { photos.associateBy { it.mediaId } }
     val selectedPhoto = selectedId?.let { photoById[it] }
@@ -334,6 +360,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
                                 progress.isBusy -> "正在离线分析 ${progress.done}/${progress.total}"
                                 photos.isNotEmpty() -> buildString {
                                     append("离线分析 · ${photos.size} 张")
+                                    if (strictGrouping) append(" · 精准分组")
                                     if (correctedCount > 0) append(" · 已校正 $correctedCount 张")
                                 }
                                 else -> "本地离线分析，不联网"
@@ -373,8 +400,29 @@ fun AlbumScreen(vm: AlbumViewModel) {
                                     containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                                     tonalElevation = 0.dp,
                                     shadowElevation = 10.dp,
-                                    modifier = Modifier.width(232.dp),
+                                    modifier = Modifier.width(300.dp),
                                 ) {
+                                    MenuAction(
+                                        title = "精准匹配",
+                                        subtitle = "更严格的分组",
+                                        icon = {
+                                            Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(20.dp))
+                                        },
+                                        checked = strictGrouping,
+                                        onClick = {
+                                            val v = !strictGrouping
+                                            strictGrouping = v
+                                            prefs.edit()
+                                                .putBoolean("strict_grouping", v)
+                                                .remove("perfect_match_only")
+                                                .apply()
+                                            showMenu = false
+                                        },
+                                    )
+                                    HorizontalDivider(
+                                        modifier = Modifier.padding(horizontal = 16.dp),
+                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                                    )
                                     MenuAction(
                                         title = "隐私相册",
                                         subtitle = "已隐藏的照片 · 可查看/恢复",
@@ -439,20 +487,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
                     },
                     onInvert = { selectedIds = filtered.map { it.mediaId }.toSet() - selectedIds },
                     onHide = {
-                        val ids = selectedIds.toList()
-                        vm.requestHide(
-                            ids = ids,
-                            onSystemConfirm = { sender ->
-                                pendingHideIds = ids
-                                try {
-                                    hideLauncher.launch(IntentSenderRequest.Builder(sender).build())
-                                } catch (e: Exception) {
-                                    pendingHideIds = emptyList()
-                                    Toast.makeText(context, "无法打开系统授权弹窗", Toast.LENGTH_SHORT).show()
-                                }
-                            },
-                            onError = { msg -> Toast.makeText(context, "隐藏失败：$msg", Toast.LENGTH_SHORT).show() },
-                        )
+                        beginHide(selectedIds.toList())
                     },
                     onDelete = {
                         // Android 11+：直接走系统"移入回收站"确认弹窗；旧系统才弹自家确认框
@@ -489,11 +524,15 @@ fun AlbumScreen(vm: AlbumViewModel) {
                 when {
                     photos.isEmpty() -> EmptyView(progress)
                     filtered.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Text("这个分组里还没有照片", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Text(
+                            if (strictGrouping && selectedTab != 0) "这个分组里没有精准匹配的照片" else "这个分组里还没有照片",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                     else -> PhotoGrid(
                         photos = filtered,
                         gridState = gridState,
+                        strictGrouping = strictGrouping,
                         showBadges = selectedTab == 0,
                         selectionMode = inSelection,
                         selectedIds = selectedIds,
@@ -516,6 +555,38 @@ fun AlbumScreen(vm: AlbumViewModel) {
     }
 
     OpProgressDialog(opProgress)
+
+    if (showHideSetupDialog) {
+        HideDirSetupDialog(
+            afterMove = setupAfterMove,
+            onConfirm = {
+                showHideSetupDialog = false
+                if (setupAfterMove) {
+                    Toast.makeText(context, "正在检测隐藏状态…", Toast.LENGTH_SHORT).show()
+                    vm.verifyHiddenSetup { ok ->
+                        if (ok) {
+                            setupAfterMove = false
+                            Toast.makeText(context, "隐藏已完成，其他应用看不到隐藏照片了", Toast.LENGTH_LONG).show()
+                        } else {
+                            setupAfterMove = true
+                            showHideSetupDialog = true
+                            Toast.makeText(context, "还没检测到 root / Shizuku 权限，请授权后再试", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                } else {
+                    val ids = setupPendingIds
+                    setupPendingIds = emptyList()
+                    if (ids.isNotEmpty()) beginHide(ids, recheck = true)
+                }
+            },
+            onDismiss = {
+                if (!setupAfterMove) {
+                    showHideSetupDialog = false
+                    setupPendingIds = emptyList()
+                }
+            },
+        )
+    }
 
     if (showRescanDialog) {
         AlertDialog(
@@ -563,6 +634,49 @@ fun AlbumScreen(vm: AlbumViewModel) {
     }
 }
 
+/** vivo 上强制绕过媒体服务隐藏，需要 root 或 Shizuku 权限的引导弹窗 */
+@Composable
+private fun HideDirSetupDialog(
+    afterMove: Boolean,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (afterMove) "隐藏还没完成" else "vivo 隐藏需要 root 或 Shizuku 权限") },
+        text = {
+            Column {
+                Text(
+                    if (afterMove) {
+                        "照片已移走，但媒体库里还留着记录。请先给藏图 root 或 Shizuku 权限，再点下方按钮完成收尾。"
+                    } else {
+                        "vivo 的媒体服务会改写隐藏目录并造成重名冲突，藏图在 vivo 上会绕过媒体服务，直接用 root 或 Shizuku 移动文件。请先完成下面任一项："
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Spacer(Modifier.height(10.dp))
+                Text("① 在 KernelSU / Magisk 里给藏图 root 权限", style = MaterialTheme.typography.bodyMedium)
+                Spacer(Modifier.height(6.dp))
+                Text("② 安装并启用 Shizuku 后，在 Shizuku 里授权藏图", style = MaterialTheme.typography.bodyMedium)
+                Spacer(Modifier.height(10.dp))
+                Text(
+                    "授权后点右下角按钮，App 会自动创建隐藏目录并继续隐藏。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onConfirm) { Text(if (afterMove) "已完成，重新检测" else "已完成，继续隐藏") }
+        },
+        dismissButton = if (afterMove) {
+            null
+        } else {
+            { TextButton(onClick = onDismiss) { Text("取消") } }
+        },
+    )
+}
+
 /** 设置菜单里的一项：图标 + 标题 + 说明 */
 @Composable
 private fun MenuAction(
@@ -571,9 +685,21 @@ private fun MenuAction(
     icon: @Composable () -> Unit,
     onClick: () -> Unit,
     enabled: Boolean = true,
+    checked: Boolean? = null,
 ) {
     val contentColor = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
     DropdownMenuItem(
+        trailingIcon = if (checked != null) {
+            {
+                Switch(
+                    checked = checked,
+                    onCheckedChange = { onClick() },
+                    enabled = enabled,
+                )
+            }
+        } else {
+            null
+        },
         text = {
             Column {
                 Text(title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium, color = contentColor)
@@ -900,6 +1026,7 @@ private fun EmptyView(progress: AnalysisProgress) {
 private fun PhotoGrid(
     photos: List<PhotoEntity>,
     gridState: LazyGridState,
+    strictGrouping: Boolean,
     showBadges: Boolean,
     selectionMode: Boolean,
     selectedIds: Set<Long>,
@@ -959,7 +1086,7 @@ private fun PhotoGrid(
                             // 框选已激活：消费移动事件，避免列表跟着滚动
                             change.consume()
                             val item = gridItemAt(gridState, pos) ?: continue
-                            val ids = rectIds(currentPhotos, anchorIndex, item.index)
+                            val ids = rectIds(currentPhotos, anchorIndex, item.index, gridColumns(gridState))
                             if (ids.isNotEmpty()) {
                                 selectedIdsState.value = if (paintAdd) baseSet + ids else baseSet - ids
                             }
@@ -974,6 +1101,7 @@ private fun PhotoGrid(
         items(photos, key = { it.mediaId }) { photo ->
             PhotoCell(
                 photo = photo,
+                badgeCategory = if (strictGrouping) photo.strictCategory else photo.effectiveCategory,
                 thumbSizePx = thumbSizePx,
                 showBadge = showBadges,
                 selectionMode = selectionMode,
@@ -992,7 +1120,16 @@ private fun gridItemAt(state: LazyGridState, pos: Offset): LazyGridItemInfo? =
             pos.y >= item.offset.y && pos.y < item.offset.y + item.size.height
     }
 
-/** 3 列网格中，两个格子索引围成的矩形区域内的所有照片 id */
+/** 当前网格的列数（自适应列数下，按可见行里最多的格子数推算） */
+private fun gridColumns(state: LazyGridState): Int {
+    val visible = state.layoutInfo.visibleItemsInfo
+    if (visible.isEmpty()) return 3
+    var maxInRow = 1
+    visible.groupBy { it.offset.y }.values.forEach { row -> maxInRow = maxOf(maxInRow, row.size) }
+    return maxInRow
+}
+
+/** 网格中，两个格子索引围成的矩形区域内的所有照片 id */
 private fun rectIds(photos: List<PhotoEntity>, indexA: Int, indexB: Int, columns: Int = 3): Set<Long> {
     val rowA = indexA / columns
     val colA = indexA % columns
@@ -1016,6 +1153,7 @@ private fun rectIds(photos: List<PhotoEntity>, indexA: Int, indexB: Int, columns
 @Composable
 private fun PhotoCell(
     photo: PhotoEntity,
+    badgeCategory: PhotoCategory,
     thumbSizePx: Int,
     showBadge: Boolean,
     selectionMode: Boolean,
@@ -1054,7 +1192,7 @@ private fun PhotoCell(
         )
         if (showBadge) {
             CategoryBadge(
-                category = photo.effectiveCategory,
+                category = badgeCategory,
                 modifier = Modifier.align(Alignment.TopStart).padding(4.dp),
             )
         }

@@ -56,6 +56,39 @@ data class PhotoEntity(
     val corrected: Boolean get() = userLabel != null && userLabel != category
 
     val reasonsList: List<String> get() = if (reasons.isBlank()) emptyList() else reasons.split('\n')
+
+    /**
+     * 是否"完全匹配"：视觉模型对当前分组对应类别的匹配度为 100%。
+     * clipProbs 按两位小数存储（如 "动漫=1.00;截图UI=0.00;..."），按 >=0.995 判定。
+     * 直接复用已有分析结果，不需要重新扫描。
+     */
+    val perfectMatch: Boolean
+        get() {
+            if (clipProbs.isBlank()) return false
+            val probs = HashMap<String, Float>(8)
+            clipProbs.split(';').forEach { seg ->
+                val i = seg.indexOf('=')
+                if (i > 0) {
+                    seg.substring(i + 1).trim().toFloatOrNull()?.let { probs[seg.substring(0, i).trim()] = it }
+                }
+            }
+            fun p(name: String) = probs[name] ?: 0f
+            val target = when (effectiveCategory) {
+                PhotoCategory.ID_PHOTO -> maxOf(p("证件卡片"), p("证书文书"))
+                PhotoCategory.ANIME -> p("动漫")
+                PhotoCategory.PERSON -> p("实拍人物")
+                PhotoCategory.SCREENSHOT -> maxOf(p("截图UI"), p("图文海报"))
+                PhotoCategory.OTHER -> maxOf(p("图文海报"), p("实拍其它"))
+            }
+            return target >= 0.995f
+        }
+
+    /**
+     * 严格分组（"精准匹配"设置）下的归类：只有分组匹配度 100% 的照片留在原分组，
+     * 其余非"其它"的照片统一归入"其它"；"全部"仍是全部照片。
+     */
+    val strictCategory: PhotoCategory
+        get() = if (effectiveCategory == PhotoCategory.OTHER || perfectMatch) effectiveCategory else PhotoCategory.OTHER
 }
 
 /** Room 投影：只取判断文件是否变化所需的字段 */

@@ -23,10 +23,12 @@ import com.cangtu.app.data.ReportExporter
 import com.cangtu.app.data.TrashScanner
 import com.cangtu.app.data.TrashedPhoto
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -44,7 +46,14 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
     private val dao = app.database.photoDao()
     private val manager = app.analysisManager
 
+    // Room 的 Flow 查询偶尔会在系统游标异常时抛错（实测 vivo 上读大表时出现 CursorWindow 异常），
+    // 这里兜底重试，避免一次查询异常直接把 App 崩掉
     val photos: StateFlow<List<PhotoEntity>> = dao.observeAll()
+        .retryWhen { cause, _ ->
+            Log.w(TAG, "读取照片列表失败，稍后重试", cause)
+            delay(400)
+            true
+        }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val progress: StateFlow<AnalysisProgress> = manager.progress
@@ -145,6 +154,11 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
     fun requestShizukuPermission() = ShizukuHelper.requestPermission()
 
     val hiddenPhotos: StateFlow<List<HiddenPhotoEntity>> = dao.observeHidden()
+        .retryWhen { cause, _ ->
+            Log.w(TAG, "读取隐藏照片列表失败，稍后重试", cause)
+            delay(400)
+            true
+        }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     /** 发起隐藏：通过系统"修改这些照片"授权弹窗拿到写权限，界面用 StartIntentSenderForResult 启动 */
@@ -184,6 +198,36 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
                 _opProgress.value = OpProgress()
             }
             onResult(r.moved, r.message, r.needsSafForNomedia)
+        }
+    }
+
+    /**
+     * 隐藏前准备隐藏目录：已就绪直接继续；否则尝试用 root/Shizuku 自动创建；
+     * vivo/iQOO 这类会改写隐藏目录名的系统在没有 root/Shizuku/SAF 时需要用户先手动初始化（adb 或 root）。
+     */
+    fun prepareHideDirs(recheck: Boolean = false, onReady: () -> Unit, onNeedSetup: () -> Unit) {
+        viewModelScope.launch {
+            if (privateAlbum.ensureHiddenDirsReady(recheck)) {
+                onReady()
+            } else if (privateAlbum.isVivoLike()) {
+                // vivo 强制绕过媒体服务隐藏，必须具备 root 或 Shizuku 权限
+                onNeedSetup()
+            } else {
+                onReady()
+            }
+        }
+    }
+
+    /** 用户按提示执行 adb 初始化（或补授权 root/Shizuku）后，验证隐藏目录是否已生效 */
+    fun verifyHiddenSetup(onDone: (Boolean) -> Unit) {
+        viewModelScope.launch {
+            val ok = try {
+                privateAlbum.verifyHiddenSetup()
+            } catch (e: Exception) {
+                Log.w(TAG, "verifyHiddenSetup 失败", e)
+                false
+            }
+            onDone(ok)
         }
     }
 

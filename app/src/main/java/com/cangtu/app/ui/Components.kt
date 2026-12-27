@@ -118,12 +118,6 @@ fun OpProgressDialog(progress: OpProgress) {
                 }
                 Spacer(Modifier.height(12.dp))
                 LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    text = "请稍候，完成后会自动关闭",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
             }
         },
         confirmButton = {},
