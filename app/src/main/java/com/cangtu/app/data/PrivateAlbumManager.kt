@@ -158,6 +158,13 @@ class PrivateAlbumManager(
 
     fun savedTreeUri(): Uri? = prefs().getString(KEY_TREE_URI, null)?.let { Uri.parse(it) }
 
+    /** 用户通过目录选择器授权的是否为 Pictures 目录本身（隐藏原图位于 Pictures/.PrivateAlbum 下） */
+    fun isPicturesTree(uri: Uri): Boolean = try {
+        DocumentsContract.getTreeDocumentId(uri).equals("primary:Pictures", ignoreCase = true)
+    } catch (_: Exception) {
+        false
+    }
+
     /** 保存用户通过系统目录选择器授权的 Pictures 目录（持久授权） */
     fun saveSafTree(uri: Uri) {
         try {
@@ -202,12 +209,34 @@ class PrivateAlbumManager(
 
     /** 先按记录路径找，不存在时再试旧路径的另一种目录名写法；返回能打开的第一个文档 URI */
     private fun hiddenDocUri(item: HiddenPhotoEntity): Uri? {
-        for (p in listOfNotNull(item.hiddenPath, alternateHiddenPath(item.hiddenPath))) {
+        for (p in hiddenPathCandidates(item)) {
             val u = hiddenDocUriForPath(p) ?: continue
             val ok = runCatching { context.contentResolver.openInputStream(u)?.use { true } ?: false }.getOrDefault(false)
             if (ok) return u
         }
         return null
+    }
+
+    /**
+     * 隐藏文件所有可能的实际路径：
+     * 1. 数据库记录路径；
+     * 2. 旧系统把 .PrivateAlbum 改写成 _.PrivateAlbum 的路径；
+     * 3. 原文件扩展名与内容格式不一致时，MediaStore 会按原 MIME 再追加扩展名
+     *    （实测 PNG 内容、.jpg 文件名会被改成 hash.png.jpg），这里补上这种候选。
+     */
+    private fun hiddenPathCandidates(item: HiddenPhotoEntity): List<String> {
+        val out = LinkedHashSet<String>()
+        fun add(path: String?) {
+            if (path.isNullOrEmpty()) return
+            out += path
+            val origExt = HashName.extFromName(item.displayName)
+            if (origExt != null && !path.endsWith(".$origExt", ignoreCase = true)) {
+                out += "$path.$origExt"
+            }
+        }
+        add(item.hiddenPath)
+        add(alternateHiddenPath(item.hiddenPath))
+        return out.toList()
     }
 
     // ---------------- 隐藏 ----------------
@@ -1055,7 +1084,7 @@ class PrivateAlbumManager(
     suspend fun exportHiddenToTemp(item: HiddenPhotoEntity, dst: File): Boolean = withContext(Dispatchers.IO) {
         dst.parentFile?.mkdirs()
         dst.delete()
-        val candidates = listOfNotNull(item.hiddenPath, alternateHiddenPath(item.hiddenPath))
+        val candidates = hiddenPathCandidates(item)
         // 1. 直接路径可读（个别 ROM 下 App 可直接读）
         for (p in candidates) {
             val src = File(p)
@@ -1134,7 +1163,7 @@ class PrivateAlbumManager(
         if (useRoot) {
             handled = true
             for (item in items) {
-                val src = listOfNotNull(item.hiddenPath, alternateHiddenPath(item.hiddenPath))
+                val src = hiddenPathCandidates(item)
                     .firstOrNull { rootExists(it) }
                 if (src != null) {
                     val res = RootHelper.run("rm -f ${shQuote(src)} && echo __DELETED__")
@@ -1150,7 +1179,7 @@ class PrivateAlbumManager(
             val bound = ShizukuHelper.runWithMover { mover ->
                 for (item in items) {
                     var ok = false
-                    for (src in listOfNotNull(item.hiddenPath, alternateHiddenPath(item.hiddenPath))) {
+                    for (src in hiddenPathCandidates(item)) {
                         if (mover.delete(src)) {
                             ok = true
                             break
@@ -1175,7 +1204,7 @@ class PrivateAlbumManager(
             onProgress(0, items.size)
             for (item in items) {
                 var ok = false
-                for (p in listOfNotNull(item.hiddenPath, alternateHiddenPath(item.hiddenPath))) {
+                for (p in hiddenPathCandidates(item)) {
                     val doc = hiddenDocUriForPath(p) ?: continue
                     ok = try {
                         DocumentsContract.deleteDocument(context.contentResolver, doc)
@@ -1274,7 +1303,7 @@ class PrivateAlbumManager(
         val bound = ShizukuHelper.runWithMover { mover ->
             for (item in items) {
                 var dst: String? = null
-                for (srcPath in listOfNotNull(item.hiddenPath, alternateHiddenPath(item.hiddenPath))) {
+                for (srcPath in hiddenPathCandidates(item)) {
                     val d = try {
                         mover.moveBack(srcPath, item.originalPath)
                     } catch (e: Exception) {
@@ -1339,7 +1368,7 @@ class PrivateAlbumManager(
         val restoredPaths = ArrayList<String>()
         onProgress(0, items.size)
         for (item in items) {
-            val src = listOfNotNull(item.hiddenPath, alternateHiddenPath(item.hiddenPath))
+            val src = hiddenPathCandidates(item)
                 .firstOrNull { rootExists(it) }
             if (src == null) {
                 // 隐藏文件已经不在，但相册里已有同大小文件：说明之前已恢复过，清理残留记录

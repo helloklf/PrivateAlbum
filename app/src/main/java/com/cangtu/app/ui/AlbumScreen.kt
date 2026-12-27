@@ -559,7 +559,12 @@ fun AlbumScreen(vm: AlbumViewModel) {
     }
 
     val backupProgressHidden by vm.backupProgressHidden.collectAsStateWithLifecycle()
-    val dialogProgress = if (opProgress.canCancel && backupProgressHidden) OpProgress() else opProgress
+    val cloudProgress by vm.cloudProgress.collectAsStateWithLifecycle()
+    val dialogProgress = when {
+        opProgress.active -> opProgress
+        cloudProgress.active && !(cloudProgress.canCancel && backupProgressHidden) -> cloudProgress
+        else -> OpProgress()
+    }
     OpProgressDialog(
         progress = dialogProgress,
         onCancel = { vm.cancelCloudBackup() },
@@ -928,7 +933,7 @@ private fun PhotoGrid(
                             // 框选已激活：消费移动事件，避免列表跟着滚动
                             change.consume()
                             val item = gridItemAt(gridState, pos) ?: continue
-                            val ids = rectIds(currentPhotos, anchorIndex, item.index, gridColumns(gridState))
+                            val ids = rangeIds(currentPhotos, anchorIndex, item.index)
                             if (ids.isNotEmpty()) {
                                 selectedIdsState.value = if (paintAdd) baseSet + ids else baseSet - ids
                             }
@@ -962,31 +967,14 @@ private fun gridItemAt(state: LazyGridState, pos: Offset): LazyGridItemInfo? =
             pos.y >= item.offset.y && pos.y < item.offset.y + item.size.height
     }
 
-/** 当前网格的列数（自适应列数下，按可见行里最多的格子数推算） */
-private fun gridColumns(state: LazyGridState): Int {
-    val visible = state.layoutInfo.visibleItemsInfo
-    if (visible.isEmpty()) return 3
-    var maxInRow = 1
-    visible.groupBy { it.offset.y }.values.forEach { row -> maxInRow = maxOf(maxInRow, row.size) }
-    return maxInRow
-}
-
-/** 网格中，两个格子索引围成的矩形区域内的所有照片 id */
-private fun rectIds(photos: List<PhotoEntity>, indexA: Int, indexB: Int, columns: Int = 3): Set<Long> {
-    val rowA = indexA / columns
-    val colA = indexA % columns
-    val rowB = indexB / columns
-    val colB = indexB % columns
-    val rowMin = minOf(rowA, rowB)
-    val rowMax = maxOf(rowA, rowB)
-    val colMin = minOf(colA, colB)
-    val colMax = maxOf(colA, colB)
+/** 网格中，从起点格子到当前格子之间（按行优先顺序，含两端）的所有照片 id */
+private fun rangeIds(photos: List<PhotoEntity>, indexA: Int, indexB: Int): Set<Long> {
+    val start = minOf(indexA, indexB).coerceAtLeast(0)
+    val end = maxOf(indexA, indexB).coerceAtMost(photos.lastIndex)
+    if (start > end) return emptySet()
     val ids = HashSet<Long>()
-    for (r in rowMin..rowMax) {
-        for (c in colMin..colMax) {
-            val index = r * columns + c
-            if (index in photos.indices) ids += photos[index].mediaId
-        }
+    for (i in start..end) {
+        ids += photos[i].mediaId
     }
     return ids
 }
@@ -1005,6 +993,8 @@ private fun PhotoCell(
 ) {
     val context = LocalContext.current
     val interaction = remember { MutableInteractionSource() }
+    // 缩略图偶发加载失败时自动重试（最多 2 次）；离开格子后重新进入会从 0 开始
+    var thumbAttempt by remember(photo.uri) { mutableStateOf(0) }
     val scale by animateFloatAsState(
         targetValue = if (selected && selectionMode) 0.90f else 1f,
         label = "photoCellScale",
@@ -1025,12 +1015,16 @@ private fun PhotoCell(
         AsyncImage(
             // 直接读系统相册的缩略图缓存（MediaThumbFetcher），不解原图；不做淡入动画
             model = ImageRequest.Builder(context)
-                .data(MediaThumb(Uri.parse(photo.uri), thumbSizePx))
+                .data(MediaThumb(Uri.parse(photo.uri), thumbSizePx, thumbAttempt))
                 .crossfade(false)
                 .build(),
             contentDescription = photo.displayName,
             contentScale = ContentScale.Crop,
             modifier = Modifier.fillMaxSize().scale(scale),
+            onError = { err ->
+                android.util.Log.w("CangTu", "缩略图加载失败 uri=${photo.uri} attempt=$thumbAttempt: ${err.result}")
+                if (thumbAttempt < 2) thumbAttempt++
+            },
         )
         if (showBadge) {
             CategoryBadge(

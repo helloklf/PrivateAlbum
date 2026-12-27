@@ -374,7 +374,7 @@ fun <K> Modifier.gridDragSelect(
                     }
                     change.consume()
                     val item = gridItemAt(gridState, pos) ?: continue
-                    val keys = rectKeys(keysState, anchorIndex, item.index, gridColumns(gridState))
+                    val keys = rangeKeys(keysState, anchorIndex, item.index)
                     if (keys.isNotEmpty()) {
                         onChangeState(if (paintAdd) baseSet + keys else baseSet - keys)
                     }
@@ -390,30 +390,13 @@ private fun gridItemAt(state: LazyGridState, pos: Offset) =
             pos.y >= item.offset.y && pos.y < item.offset.y + item.size.height
     }
 
-private fun gridColumns(state: LazyGridState): Int {
-    val visible = state.layoutInfo.visibleItemsInfo
-    if (visible.isEmpty()) return 3
-    var maxInRow = 1
-    visible.groupBy { it.offset.y }.values.forEach { row -> maxInRow = maxOf(maxInRow, row.size) }
-    return maxInRow
-}
-
-private fun <K> rectKeys(keys: List<K>, indexA: Int, indexB: Int, columns: Int): Set<K> {
-    val rowA = indexA / columns
-    val colA = indexA % columns
-    val rowB = indexB / columns
-    val colB = indexB % columns
-    val rowMin = minOf(rowA, rowB)
-    val rowMax = maxOf(rowA, rowB)
-    val colMin = minOf(colA, colB)
-    val colMax = maxOf(colA, colB)
+/** 从起点格子到当前格子之间（按行优先顺序，含两端）的所有 key */
+private fun <K> rangeKeys(keys: List<K>, indexA: Int, indexB: Int): Set<K> {
+    val start = minOf(indexA, indexB).coerceAtLeast(0)
+    val end = maxOf(indexA, indexB).coerceAtMost(keys.lastIndex)
+    if (start > end) return emptySet()
     val out = HashSet<K>()
-    for (r in rowMin..rowMax) {
-        for (c in colMin..colMax) {
-            val index = r * columns + c
-            if (index in keys.indices) out.add(keys[index])
-        }
-    }
+    for (i in start..end) out.add(keys[i])
     return out
 }
 

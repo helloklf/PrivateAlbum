@@ -43,6 +43,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** 139 云端「藏图备份」实时文件列表的加载状态（展示云端数量/已备份/已下载用） */
 data class CloudInventory(
@@ -265,8 +266,15 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
     private val _backupProgressHidden = MutableStateFlow(false)
     val backupProgressHidden: StateFlow<Boolean> = _backupProgressHidden.asStateFlow()
 
+    /** 云端任务（上传/下载）单独一份进度，和隐藏/恢复/删除用的 opProgress 互不覆盖 */
+    private val _cloudProgress = MutableStateFlow(OpProgress())
+    val cloudProgress: StateFlow<OpProgress> = _cloudProgress.asStateFlow()
+
+    /** 云端任务的全局单例锁：同步 CAS 占位，保证同一时间只有一个上传/下载任务在跑 */
+    private val cloudTaskLock = AtomicBoolean(false)
+
     fun hideBackupProgress() {
-        if (_opProgress.value.active && _opProgress.value.canCancel) _backupProgressHidden.value = true
+        if (_cloudProgress.value.active && _cloudProgress.value.canCancel) _backupProgressHidden.value = true
     }
 
     fun showBackupProgress() {
@@ -433,6 +441,21 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
 
     fun canReadHiddenForBackup(): Boolean = privateAlbum.canReadHiddenFiles()
 
+    fun isPicturesTree(uri: Uri): Boolean = privateAlbum.isPicturesTree(uri)
+
+    /** 点云备份按钮时尝试获取 root（会触发 root 管理器的授权弹窗）；返回是否拿到 */
+    suspend fun requestRootForCloudRead(): Boolean = withContext(Dispatchers.IO) {
+        val ok = try {
+            RootHelper.probeFresh()
+        } catch (e: Exception) {
+            Log.w(TAG, "请求 root 失败", e)
+            false
+        }
+        _rootAvailable.value = ok
+        Log.i(TAG, "点云备份：尝试请求 root 结果=$ok")
+        ok
+    }
+
     fun canWriteHiddenForCloud(): Boolean = privateAlbum.canWriteHiddenFiles()
 
     /** 上传/下载共用：唤醒锁 + 可停止/后台进行 + 进度弹窗；完成后刷新云端列表 */
@@ -445,9 +468,17 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
         silentAuto: Boolean = false,
         task: suspend ((Int, Int) -> Unit, () -> Boolean) -> CloudBackupManager.Result,
     ): Boolean {
-        if (_opProgress.value.active) return false
+        // 同步占锁，避免两次触发在协程真正跑起来之前同时通过 active 检查
+        if (!cloudTaskLock.compareAndSet(false, true)) return false
         cloudBackupCancel = false
         _backupProgressHidden.value = startHidden
+        _cloudProgress.value = OpProgress(
+            active = true,
+            title = title,
+            done = 0,
+            total = 0,
+            canCancel = true,
+        )
         viewModelScope.launch {
             val pm = app.getSystemService(android.content.Context.POWER_SERVICE) as? android.os.PowerManager
             val wakeLock = try {
@@ -458,16 +489,9 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
                 Log.w(TAG, "获取云同步唤醒锁失败", e)
                 null
             }
-            _opProgress.value = OpProgress(
-                active = true,
-                title = title,
-                done = 0,
-                total = 0,
-                canCancel = true,
-            )
             val r = try {
                 task(
-                    { done, total -> _opProgress.value = _opProgress.value.copy(done = done, total = total) },
+                    { done, total -> _cloudProgress.value = _cloudProgress.value.copy(done = done, total = total) },
                     { cloudBackupCancel },
                 )
             } catch (e: Exception) {
@@ -475,8 +499,10 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
                 CloudBackupManager.Result(0, 0, 0, false, false, "操作失败：${e.message ?: "未知错误"}")
             } finally {
                 runCatching { if (wakeLock?.isHeld == true) wakeLock.release() }
-                _opProgress.value = OpProgress()
+                _cloudProgress.value = OpProgress()
                 _backupProgressHidden.value = false
+                // 先释放单例锁，后面补传才能启动下一轮
+                cloudTaskLock.set(false)
             }
             Log.i(TAG, "$title 结束: ${r.message}")
             if (r.authExpired) _cloudExpired.value = true
@@ -493,30 +519,131 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
         return true
     }
 
-    /** 隐藏完成后：如果 139 云盘可用（已连接、未过期、有网络、能读隐藏原图），自动后台上传新隐藏的照片 */
-    private fun autoUploadAfterHide() {
-        if (_cloudAuth.value == null || _cloudExpired.value) return
-        if (!canReadHiddenForBackup()) return
-        if (_opProgress.value.active) {
-            autoUploadPending = true
+    private enum class UploadTrigger { MANUAL, AUTO_PERMISSION, AUTO_AFTER_HIDE }
+
+    /**
+     * 上传到云端（本地隐私相册 → 139 云盘）的唯一入口。
+     * 手动上传、隐藏后自动上传、授权后自动续传共用同一套逻辑，只用参数区分：
+     * - 手动：云端列表未就绪时提示；上传全部缺失项（含上传过但云端已删的）；
+     * - 自动：静默检查网络/权限、跳过「上传过但云端已删」的照片，失败不打扰用户。
+     */
+    private fun startUpload(trigger: UploadTrigger) {
+        val manual = trigger == UploadTrigger.MANUAL
+        if (_cloudAuth.value == null) {
+            if (manual) _cloudMessage.value = "请先连接 139 云盘"
             return
         }
-        if (!isNetworkAvailable()) return
-        Log.i(TAG, "隐藏完成：自动后台上传云端")
+        if (!manual && _cloudExpired.value) return
+        if (manual && cloudTaskLock.get()) {
+            _cloudMessage.value = "已有云同步任务正在进行，请稍候"
+            return
+        }
+        val inv = _cloudInventory.value
+        if (manual && (!inv.loaded || inv.loading)) {
+            _cloudMessage.value = "云端照片列表还在加载，请稍候"
+            return
+        }
+        if (!manual) {
+            if (!canReadHiddenForBackup()) return
+            // 已有上传/下载任务在跑：不新开任务，等当前任务结束后由主任务统一补传新增照片
+            if (cloudTaskLock.get()) {
+                autoUploadPending = true
+                return
+            }
+            if (!isNetworkAvailable()) return
+        }
+        // 沿用已加载好的云端列表，不再重复请求 139；未加载时让 backup 自己拉取
+        val snapshot = inv.files.takeIf { inv.loaded && !inv.loading && inv.error == null }
+        val title = if (manual) "正在上传到 139 云盘" else "正在自动上传到 139 云盘"
+        Log.i(TAG, "$title：skipCloudDeleted=${!manual}")
         val started = launchCloudTask(
-            title = "正在自动上传到 139 云盘",
-            startHidden = true,
-            silentAuto = true,
+            title = title,
+            // 隐藏后的自动上传在后台进行；手动上传和刚授权后的自动续传显示进度弹窗
+            startHidden = trigger == UploadTrigger.AUTO_AFTER_HIDE,
+            silentAuto = !manual,
         ) { onProgress, isCancelled ->
-            // 自动上传只传从未上传过的新照片；上传过但云端已删除的不自动重传
-            cloudBackupManager.backup(
-                onProgress,
-                isCancelled,
-                skipCloudDeleted = true,
-                onUploaded = { addUploadedToInventory(it) },
+            // 一轮上传结束后检查是否有任务期间新追加的照片：有就继续下一轮，直到没有新增
+            var cloudFiles: MutableList<CloudBackupManager.CloudFile>? = snapshot?.toMutableList()
+            val covered = HashSet<String>()
+            var uploadedTotal = 0
+            var failedTotal = 0
+            var skippedTotal = 0
+            var cancelledTotal = false
+            var authExpiredTotal = false
+            var lastMessage = ""
+            var rounds = 0
+            var progressBaseDone = 0
+            var progressBaseTotal = 0
+            while (true) {
+                rounds++
+                val beforePaths = dao.getHidden().map { it.hiddenPath }.toSet()
+                var roundTotal = 0
+                val r = cloudBackupManager.backup(
+                    onProgress = { done, total ->
+                        roundTotal = total
+                        onProgress(progressBaseDone + done, progressBaseTotal + total)
+                    },
+                    isCancelled = isCancelled,
+                    preloadedCloudFiles = cloudFiles?.toList(),
+                    skipCloudDeleted = !manual,
+                    onUploaded = { cf ->
+                        addUploadedToInventory(cf)
+                        cloudFiles?.add(cf)
+                    },
+                )
+                uploadedTotal += r.uploaded
+                failedTotal += r.failed
+                skippedTotal = maxOf(skippedTotal, r.skipped)
+                cancelledTotal = cancelledTotal || r.cancelled
+                authExpiredTotal = authExpiredTotal || r.authExpired
+                lastMessage = r.message
+                covered += beforePaths
+                progressBaseDone += roundTotal
+                progressBaseTotal += roundTotal
+                if (r.authExpired || r.cancelled || isCancelled()) break
+                // 本轮期间隐藏的自动上传会置位 autoUploadPending；这里循环已经会兜住新增照片，清掉避免任务结束后又空跑一轮
+                autoUploadPending = false
+                val newPaths = dao.getHidden().map { it.hiddenPath }.toSet() - covered
+                if (newPaths.isEmpty()) break
+                Log.i(TAG, "$title：发现任务期间新增 ${newPaths.size} 张照片，继续下一轮")
+            }
+            val wasCancelled = (cancelledTotal || isCancelled()) && !authExpiredTotal
+            val message = when {
+                authExpiredTotal ->
+                    "139 云盘授权已过期，请重新连接后继续（本次已传 $uploadedTotal 张）"
+                wasCancelled ->
+                    "已停止上传：本次上传 $uploadedTotal 张，失败 $failedTotal 张"
+                failedTotal > 0 ->
+                    if (rounds == 1) lastMessage
+                    else "上传完成：成功 $uploadedTotal 张，失败 $failedTotal 张"
+                uploadedTotal == 0 -> lastMessage
+                else -> "上传完成：上传 $uploadedTotal 张"
+            }
+            CloudBackupManager.Result(
+                uploadedTotal,
+                skippedTotal,
+                failedTotal,
+                wasCancelled,
+                authExpiredTotal,
+                message,
             )
         }
-        if (!started) autoUploadPending = true
+        if (!started) {
+            if (manual) _cloudMessage.value = "已有云同步任务正在进行，请稍候"
+            else autoUploadPending = true
+        }
+    }
+
+    /** 用户刚在云备份入口完成读取权限授权（root 或 Pictures 目录 SAF）后：直接自动续传待备份照片 */
+    fun startAutoUploadAfterPermission() {
+        Log.i(TAG, "权限已就绪，自动续传云端")
+        startUpload(UploadTrigger.AUTO_PERMISSION)
+    }
+
+    /** 隐藏完成后：如果 139 云盘可用（已连接、未过期、有网络、能读隐藏原图），自动后台上传新隐藏的照片 */
+    private fun autoUploadAfterHide() {
+        Log.i(TAG, "隐藏完成：自动后台上传云端")
+        startUpload(UploadTrigger.AUTO_AFTER_HIDE)
     }
 
     private fun isNetworkAvailable(): Boolean = try {
@@ -529,26 +656,7 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
     }
 
     /** 上传到云端（本地隐私相册 → 139 云盘，只传云端缺失的）。沿用云备份面板已加载的云端列表，不再重复拉取 */
-    fun startCloudBackup() {
-        if (_cloudAuth.value == null) {
-            _cloudMessage.value = "请先连接 139 云盘"
-            return
-        }
-        val inv = _cloudInventory.value
-        if (!inv.loaded || inv.loading) {
-            _cloudMessage.value = "云端照片列表还在加载，请稍候"
-            return
-        }
-        val snapshot = inv.files.takeIf { inv.error == null }
-        launchCloudTask("正在上传到 139 云盘") { onProgress, isCancelled ->
-            cloudBackupManager.backup(
-                onProgress,
-                isCancelled,
-                snapshot,
-                onUploaded = { addUploadedToInventory(it) },
-            )
-        }
-    }
+    fun startCloudBackup() = startUpload(UploadTrigger.MANUAL)
 
     private val inventoryPatchLock = Any()
 
@@ -574,14 +682,19 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
             _cloudMessage.value = "云端照片列表还在加载，请稍候"
             return
         }
+        if (cloudTaskLock.get()) {
+            _cloudMessage.value = "已有云同步任务正在进行，请稍候"
+            return
+        }
         val snapshot = inv.files.takeIf { inv.error == null }
-        launchCloudTask("正在从 139 云盘下载") { onProgress, isCancelled ->
+        val started = launchCloudTask("正在从 139 云盘下载") { onProgress, isCancelled ->
             cloudBackupManager.download(onProgress, isCancelled, snapshot)
         }
+        if (!started) _cloudMessage.value = "已有云同步任务正在进行，请稍候"
     }
 
     fun cancelCloudBackup() {
-        if (_opProgress.value.canCancel) cloudBackupCancel = true
+        if (_cloudProgress.value.canCancel) cloudBackupCancel = true
     }
 
     fun consumeCloudMessage() {
@@ -699,6 +812,7 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
         return out
     }
 
+    /** 本地操作（隐藏/恢复/删除）进度；云端上传/下载用单独的 cloudProgress，互不覆盖 */
     private val _opProgress = MutableStateFlow(OpProgress())
     val opProgress: StateFlow<OpProgress> = _opProgress.asStateFlow()
 
