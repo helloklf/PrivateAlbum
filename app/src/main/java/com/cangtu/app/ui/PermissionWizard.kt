@@ -2,6 +2,7 @@ package com.cangtu.app.ui
 
 import android.net.Uri
 import android.widget.Toast
+import com.cangtu.app.AppFeatures
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -146,7 +147,11 @@ private fun PermissionWizardScreen(
                 fontWeight = FontWeight.Bold,
             )
             Text(
-                text = "完成以下两项后才能进入藏图，照片分析和分类全程在本机离线处理。",
+                text = if (AppFeatures.HAS_RECOGNITION_ENGINE) {
+                    "完成以下两项后才能进入藏图，照片分析和分类全程在本机离线处理。"
+                } else {
+                    "完成以下两项后才能进入藏图，照片扫描和展示全程在本机离线处理。"
+                },
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -157,7 +162,11 @@ private fun PermissionWizardScreen(
                 description = when {
                     hasAlbumAccess -> "已获得完整的相册读取权限。"
                     hasPartialAccess -> "当前只允许访问部分照片，请在权限弹窗中选择「允许访问所有照片」，或到系统设置中开启完整访问。"
-                    else -> "需要读取相册中的照片用于离线扫描、分类和展示。"
+                    else -> if (AppFeatures.HAS_RECOGNITION_ENGINE) {
+                        "需要读取相册中的照片用于离线扫描、分类和展示。"
+                    } else {
+                        "需要读取相册中的照片用于扫描和展示。"
+                    }
                 },
                 done = hasAlbumAccess,
                 actionLabel = when {

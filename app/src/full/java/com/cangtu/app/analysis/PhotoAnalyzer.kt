@@ -103,7 +103,7 @@ class AnalyzerWorker internal constructor(
             val clipProbs = withContext(Dispatchers.Default) { clipClassifier.classify(bitmap) }
 
             // 证件/证书候选才跑 OCR 关键词校验（OCR 较慢，且用更高分辨率重解码以看清证件上的小字）
-            val docSum = clipProbs[ClipClassifier.IDX_ID_CARD] + clipProbs[ClipClassifier.IDX_CERTIFICATE]
+            val docSum = clipProbs[ClipLabels.IDX_ID_CARD] + clipProbs[ClipLabels.IDX_CERTIFICATE]
             val documentEvidence: DocumentEvidence? = if (docSum >= ClassifierLogic.OCR_TRIGGER_SUM) {
                 val text = recognizeText(resolver, item)
                 DocumentKeywords.evaluate(text)
@@ -116,8 +116,8 @@ class AnalyzerWorker internal constructor(
             // 冲突区：检测到人脸且 CLIP 认为像动漫（真人宝宝照常被打高分；动漫图也会被误检出人脸）。
             // - CLIP 动漫概率 ≥0.97 且 人物概率 <0.03：极有把握（多为 AI 二次元图），直接判动漫；
             // - 其余交给二分类模型（实拍 vs 动漫）裁决。
-            val animeP = clipProbs[ClipClassifier.IDX_ANIME]
-            val realPersonP = clipProbs[ClipClassifier.IDX_REAL_PERSON]
+            val animeP = clipProbs[ClipLabels.IDX_ANIME]
+            val realPersonP = clipProbs[ClipLabels.IDX_REAL_PERSON]
             val faceAnimeVerdict: Boolean? = if (faces.isNotEmpty() && animeP >= 0.50f) {
                 if (animeP >= 0.97f && realPersonP < 0.03f) {
                     true
@@ -149,8 +149,8 @@ class AnalyzerWorker internal constructor(
                 confidence = decision.confidence,
                 reasons = reasons,
                 faceCount = faces.size,
-                animeScore = clipProbs[ClipClassifier.IDX_ANIME],
-                realScore = 1f - clipProbs[ClipClassifier.IDX_ANIME],
+                animeScore = clipProbs[ClipLabels.IDX_ANIME],
+                realScore = 1f - clipProbs[ClipLabels.IDX_ANIME],
                 clipProbs = clipProbs.toList(),
                 aspectRatio = if (imgH > 0) imgW.toFloat() / imgH else 0f,
                 obfuscated = check.obfuscated,

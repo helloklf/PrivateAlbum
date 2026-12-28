@@ -110,6 +110,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
 import kotlinx.coroutines.launch
+import com.cangtu.app.AppFeatures
 import com.cangtu.app.analysis.AnalysisProgress
 import com.cangtu.app.data.PhotoCategory
 import com.cangtu.app.data.PhotoEntity
@@ -243,9 +244,12 @@ fun AlbumScreen(vm: AlbumViewModel) {
     var cleanupBytes by remember { mutableStateOf(0L) }
     var showMenu by remember { mutableStateOf(false) }
     // 设置项"精准匹配"：更严格的分组——只有分组匹配度 100% 的照片留在原分组，其余归入"其它"；
-    // 纯本地计算已有结果，不重新扫描。持久化保存
+    // 纯本地计算已有结果，不重新扫描。持久化保存。lite 版没有模型匹配度，始终关闭
     var strictGrouping by rememberSaveable {
-        mutableStateOf(prefs.getBoolean("strict_grouping", prefs.getBoolean("perfect_match_only", false)))
+        mutableStateOf(
+            AppFeatures.HAS_RECOGNITION_ENGINE &&
+                prefs.getBoolean("strict_grouping", prefs.getBoolean("perfect_match_only", false)),
+        )
     }
 
     // ---- 多选状态 ----
@@ -454,17 +458,21 @@ fun AlbumScreen(vm: AlbumViewModel) {
                                 overflow = TextOverflow.Ellipsis,
                             )
                         } else {
-                            Text("藏图", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                            Text(if (AppFeatures.HAS_RECOGNITION_ENGINE) "藏图" else "藏图 Lite", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                            val hasEngine = AppFeatures.HAS_RECOGNITION_ENGINE
                             val subtitle = when {
-                                !granted -> "需要相册权限才能分析照片"
-                                progress.isBusy && photos.isEmpty() -> "正在离线分析…"
-                                progress.isBusy -> "正在离线分析 ${progress.done}/${progress.total}"
+                                !granted -> if (hasEngine) "需要相册权限才能分析照片" else "需要相册权限才能扫描照片"
+                                progress.isBusy && photos.isEmpty() -> if (hasEngine) "正在离线分析…" else "正在扫描相册…"
+                                progress.isBusy -> (if (hasEngine) "正在离线分析 " else "正在扫描 ") + "${progress.done}/${progress.total}"
                                 photos.isNotEmpty() -> buildString {
-                                    append("离线分析 · ${photos.size} 张")
+                                    append(if (hasEngine) "离线分析" else "本地相册")
+                                    append(" · ${photos.size} 张")
                                     if (strictGrouping) append(" · 精准分组")
-                                    if (correctedCount > 0) append(" · 已校正 $correctedCount 张")
+                                    if (correctedCount > 0) {
+                                        append(if (hasEngine) " · 已校正 $correctedCount 张" else " · 已分组 $correctedCount 张")
+                                    }
                                 }
-                                else -> "本地离线分析，不联网"
+                                else -> if (hasEngine) "本地离线分析，不联网" else "本地浏览，手动分组"
                             }
                             Text(
                                 text = subtitle,
@@ -557,30 +565,40 @@ fun AlbumScreen(vm: AlbumViewModel) {
                                         modifier = Modifier.padding(horizontal = 16.dp),
                                         color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
                                     )
+                                    if (AppFeatures.HAS_RECOGNITION_ENGINE) {
+                                        MenuAction(
+                                            title = "精准匹配",
+                                            subtitle = "更严格的分组",
+                                            icon = {
+                                                Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(20.dp))
+                                            },
+                                            checked = strictGrouping,
+                                            onClick = {
+                                                val v = !strictGrouping
+                                                strictGrouping = v
+                                                prefs.edit()
+                                                    .putBoolean("strict_grouping", v)
+                                                    .remove("perfect_match_only")
+                                                    .apply()
+                                                showMenu = false
+                                            },
+                                        )
+                                        HorizontalDivider(
+                                            modifier = Modifier.padding(horizontal = 16.dp),
+                                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                                        )
+                                    }
                                     MenuAction(
-                                        title = "精准匹配",
-                                        subtitle = "更严格的分组",
-                                        icon = {
-                                            Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(20.dp))
+                                        title = when {
+                                            progress.isBusy -> if (AppFeatures.HAS_RECOGNITION_ENGINE) "正在分析…" else "正在扫描…"
+                                            AppFeatures.HAS_RECOGNITION_ENGINE -> "重新分析"
+                                            else -> "重新扫描"
                                         },
-                                        checked = strictGrouping,
-                                        onClick = {
-                                            val v = !strictGrouping
-                                            strictGrouping = v
-                                            prefs.edit()
-                                                .putBoolean("strict_grouping", v)
-                                                .remove("perfect_match_only")
-                                                .apply()
-                                            showMenu = false
+                                        subtitle = when {
+                                            progress.isBusy -> if (AppFeatures.HAS_RECOGNITION_ENGINE) "识别进行中，请稍候" else "扫描进行中，请稍候"
+                                            AppFeatures.HAS_RECOGNITION_ENGINE -> "重新识别全部照片"
+                                            else -> "重新扫描全部照片"
                                         },
-                                    )
-                                    HorizontalDivider(
-                                        modifier = Modifier.padding(horizontal = 16.dp),
-                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
-                                    )
-                                    MenuAction(
-                                        title = if (progress.isBusy) "正在分析…" else "重新分析",
-                                        subtitle = if (progress.isBusy) "识别进行中，请稍候" else "重新识别全部照片",
                                         icon = {
                                             Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(20.dp))
                                         },
@@ -728,15 +746,21 @@ fun AlbumScreen(vm: AlbumViewModel) {
     }
 
     if (showRescanDialog) {
+        val hasEngine = AppFeatures.HAS_RECOGNITION_ENGINE
         AlertDialog(
             onDismissRequest = { showRescanDialog = false },
-            title = { Text("重新分析全部照片？") },
-            text = { Text("将对相册中 ${photos.size} 张照片重新运行识别，已有的人工校正会保留。") },
+            title = { Text(if (hasEngine) "重新分析全部照片？" else "重新扫描全部照片？") },
+            text = {
+                Text(
+                    if (hasEngine) "将对相册中 ${photos.size} 张照片重新运行识别，已有的人工校正会保留。"
+                    else "将重新扫描相册中 ${photos.size} 张照片，已有分组会保留。",
+                )
+            },
             confirmButton = {
                 TextButton(onClick = {
                     showRescanDialog = false
                     vm.startAnalysis(force = true)
-                }) { Text("重新分析") }
+                }) { Text(if (hasEngine) "重新分析" else "重新扫描") }
             },
             dismissButton = { TextButton(onClick = { showRescanDialog = false }) { Text("取消") } },
         )
@@ -920,7 +944,11 @@ private fun PermissionView(onRequest: () -> Unit, onOpenSettings: () -> Unit) {
         Text("藏图需要读取你的相册", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
         Spacer(Modifier.height(8.dp))
         Text(
-            "照片只在手机本地分析，应用不申请网络权限，照片不会离开设备。",
+            if (AppFeatures.HAS_RECOGNITION_ENGINE) {
+                "照片只在手机本地分析，应用不申请网络权限，照片不会离开设备。"
+            } else {
+                "照片只在手机本地处理，应用不申请网络权限，照片不会离开设备。"
+            },
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,
@@ -959,7 +987,8 @@ private fun ProgressSection(progress: AnalysisProgress) {
             LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
             Spacer(Modifier.height(4.dp))
             Text(
-                "正在分析 ${progress.done} / ${progress.total} · ${progress.currentName}",
+                (if (AppFeatures.HAS_RECOGNITION_ENGINE) "正在分析" else "正在扫描") +
+                    " ${progress.done} / ${progress.total} · ${progress.currentName}",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
@@ -968,7 +997,8 @@ private fun ProgressSection(progress: AnalysisProgress) {
         }
         AnalysisProgress.Phase.DONE -> if (progress.failed > 0) {
             Text(
-                "分析完成，其中 ${progress.failed} 张无法读取",
+                (if (AppFeatures.HAS_RECOGNITION_ENGINE) "分析完成" else "扫描完成") +
+                    "，其中 ${progress.failed} 张无法读取",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.error,
                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
@@ -993,7 +1023,10 @@ private fun EmptyView(progress: AnalysisProgress, showPartialHint: Boolean) {
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 CircularProgressIndicator()
                 Spacer(Modifier.height(12.dp))
-                Text("正在分析第一张照片…", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(
+                    if (AppFeatures.HAS_RECOGNITION_ENGINE) "正在分析第一张照片…" else "正在扫描相册…",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         } else {
             Column(Modifier.padding(horizontal = 32.dp), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -1190,7 +1223,12 @@ private fun PhotoCell(
                     .background(Color(0xFF2E7D32)),
                 contentAlignment = Alignment.Center,
             ) {
-                Icon(Icons.Filled.Check, contentDescription = "已人工校正", tint = Color.White, modifier = Modifier.size(12.dp))
+                Icon(
+                    Icons.Filled.Check,
+                    contentDescription = if (AppFeatures.HAS_RECOGNITION_ENGINE) "已人工校正" else "已手动分组",
+                    tint = Color.White,
+                    modifier = Modifier.size(12.dp),
+                )
             }
         }
         if (selectionMode) {

@@ -43,7 +43,7 @@ class ClipClassifier(context: Context) : AutoCloseable {
         inputName = session.inputNames.first()
         outputName = session.outputNames.first()
         prototypes = loadPrototypes(context)
-        require(prototypes.size == CLASS_NAMES.size) { "文本原型数量与类别数不一致" }
+        require(prototypes.size == ClipLabels.CLASS_NAMES.size) { "文本原型数量与类别数不一致" }
     }
 
     private fun loadPrototypes(context: Context): Array<FloatArray> {
@@ -53,7 +53,7 @@ class ClipClassifier(context: Context) : AutoCloseable {
         return Array(count) { FloatArray(DIM) { buf.float } }
     }
 
-    /** 返回 5 类概率（softmax），顺序与 [CLASS_NAMES] 一致 */
+    /** 返回各类别概率（softmax），顺序与 [ClipLabels.CLASS_NAMES] 一致 */
     fun classify(bitmap: Bitmap): FloatArray {
         val input = preprocess(bitmap)
         val embedding = FloatArray(DIM)
@@ -121,16 +121,6 @@ class ClipClassifier(context: Context) : AutoCloseable {
         private const val LOGIT_SCALE = 100f
         private const val MODEL_ASSET = "models/clip_vision_mobileclip_s0_fp16.onnx"
         private const val PROTO_ASSET = "models/clip_text_protos.bin"
-
-        /** 必须与 tools/proto/export_protos.py 导出的顺序一致 */
-        val CLASS_NAMES = listOf("动漫", "截图UI", "图文海报", "实拍人物", "实拍其它", "证件卡片", "证书文书")
-        const val IDX_ANIME = 0
-        const val IDX_UI = 1
-        const val IDX_DOC = 2
-        const val IDX_REAL_PERSON = 3
-        const val IDX_REAL_OTHER = 4
-        const val IDX_ID_CARD = 5
-        const val IDX_CERTIFICATE = 6
 
         private fun softmax(logits: FloatArray): FloatArray {
             var maxV = Float.NEGATIVE_INFINITY

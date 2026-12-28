@@ -78,6 +78,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.cangtu.app.AppFeatures
 import com.cangtu.app.data.ImageObfuscator
 import com.cangtu.app.data.PhotoCategory
 import com.cangtu.app.data.PhotoEntity
@@ -381,7 +382,8 @@ private fun PhotoPageInfo(
         }
     }
     val shownCategory = pendingCategory ?: photo.effectiveCategory
-    val showsCorrected = shownCategory != photo.machineCategory
+    val hasEngine = AppFeatures.HAS_RECOGNITION_ENGINE
+    val showsCorrected = hasEngine && shownCategory != photo.machineCategory
 
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -390,22 +392,24 @@ private fun PhotoPageInfo(
     ) {
         CategoryBadge(shownCategory, large = true)
         Text(
-            text = if (showsCorrected) {
-                "模型判为「${photo.machineCategory.label}」"
-            } else {
-                "模型判断：${photo.machineCategory.label}"
+            text = when {
+                !hasEngine -> "手动分组：${shownCategory.label}"
+                showsCorrected -> "模型判为「${photo.machineCategory.label}」"
+                else -> "模型判断：${photo.machineCategory.label}"
             },
             style = MaterialTheme.typography.titleMedium,
             fontWeight = FontWeight.SemiBold,
             modifier = Modifier.weight(1f),
         )
-        Text(
-            text = "置信度 ${(photo.confidence * 100).roundToInt()}%" +
-                if (photo.error != null) " · 分析出错" else "",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            maxLines = 1,
-        )
+        if (hasEngine) {
+            Text(
+                text = "置信度 ${(photo.confidence * 100).roundToInt()}%" +
+                    if (photo.error != null) " · 分析出错" else "",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+            )
+        }
     }
 
     // 判断依据默认收起，点标签列表末尾的小箭头展开/收起
@@ -454,6 +458,13 @@ private fun PhotoPageInfo(
             "已记为人工校正；点模型原本的类别可撤销。",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.primary,
+        )
+    } else if (!hasEngine) {
+        Spacer(Modifier.height(6.dp))
+        Text(
+            "未启用自动分组，点击分组标签手动归类。",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }
 

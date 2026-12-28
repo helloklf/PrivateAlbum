@@ -25,6 +25,20 @@ android {
         resourceConfigurations += listOf("zh", "en")
     }
 
+    // 两个发行版本：full 带图片分组识别引擎；lite 不带模型，只做手动分组，包名加 .lite 可与完整版共存
+    flavorDimensions += "edition"
+    productFlavors {
+        create("full") {
+            dimension = "edition"
+            buildConfigField("boolean", "HAS_RECOGNITION_ENGINE", "true")
+        }
+        create("lite") {
+            dimension = "edition"
+            applicationIdSuffix = ".lite"
+            buildConfigField("boolean", "HAS_RECOGNITION_ENGINE", "false")
+        }
+    }
+
     buildTypes {
         release {
             // R8 混淆 + 压缩代码 + 移除无用资源
@@ -47,6 +61,7 @@ android {
     }
     buildFeatures {
         compose = true
+        buildConfig = true
     }
     androidResources {
         noCompress += "onnx"
@@ -56,13 +71,15 @@ android {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
     }
-    // 输出文件名带上版本名，如 cangtu-0.3.0-release.apk
+    // 输出文件名带上版本名，如完整版 cangtu-1.1.0-release.apk、lite 版 cangtu-lite-1.1.0-release.apk
     @Suppress("DEPRECATION")
     applicationVariants.all {
         val version = versionName
+        val edition = flavorName
         outputs.all {
+            val prefix = if (edition == "lite") "cangtu-lite" else "cangtu"
             (this as com.android.build.gradle.internal.api.BaseVariantOutputImpl).outputFileName =
-                "cangtu-$version-${buildType.name}.apk"
+                "$prefix-$version-${buildType.name}.apk"
         }
     }
 }
@@ -82,14 +99,16 @@ dependencies {
     implementation(libs.androidx.room.ktx)
     ksp(libs.androidx.room.compiler)
     implementation(libs.coil.compose)
-    implementation(libs.kotlinx.coroutines.play.services)
-    implementation(libs.mlkit.face.detection)
-    implementation(libs.mlkit.text.recognition.chinese)
-    implementation(libs.onnxruntime.android)
     implementation(libs.libsu.core)
     implementation(libs.shizuku.api)
     implementation(libs.shizuku.provider)
     implementation(libs.okhttp)
+
+    // 识别引擎依赖（ONNX Runtime + ML Kit 人脸/中文 OCR）只打进完整版，lite 版不包含
+    add("fullImplementation", libs.kotlinx.coroutines.play.services)
+    add("fullImplementation", libs.mlkit.face.detection)
+    add("fullImplementation", libs.mlkit.text.recognition.chinese)
+    add("fullImplementation", libs.onnxruntime.android)
 
     debugImplementation(libs.androidx.compose.ui.tooling)
     testImplementation(libs.junit)
