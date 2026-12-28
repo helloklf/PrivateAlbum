@@ -115,11 +115,10 @@ private enum class ShapeFilter(val label: String) {
 /** 文件大小筛选 */
 private enum class SizeFilter(val label: String, val description: String) {
     ALL("全部", "不限大小"),
-    TINY("非常小", "0 ~ 100K"),
-    SMALL("较小", "100K ~ 500K"),
+    SMALL("较小", "0 ~ 500K"),
     MEDIUM("中等", "500K ~ 2M"),
     LARGE("较大", "2M ~ 5M"),
-    HUGE("非常大", "5M 及以上"),
+    HUGE("特大", "5M 及以上"),
 }
 
 private const val SIZE_KB = 1024L
@@ -141,8 +140,7 @@ private fun matchesShape(item: QqChatImage, filter: ShapeFilter): Boolean {
 
 private fun matchesSize(item: QqChatImage, filter: SizeFilter): Boolean = when (filter) {
     SizeFilter.ALL -> true
-    SizeFilter.TINY -> item.size < 100 * SIZE_KB
-    SizeFilter.SMALL -> item.size >= 100 * SIZE_KB && item.size < 500 * SIZE_KB
+    SizeFilter.SMALL -> item.size < 500 * SIZE_KB
     SizeFilter.MEDIUM -> item.size >= 500 * SIZE_KB && item.size < 2 * SIZE_MB
     SizeFilter.LARGE -> item.size >= 2 * SIZE_MB && item.size < 5 * SIZE_MB
     SizeFilter.HUGE -> item.size >= 5 * SIZE_MB
@@ -343,15 +341,8 @@ fun QqChatImagesScreen(onBack: () -> Unit) {
                                     containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                                     tonalElevation = 0.dp,
                                     shadowElevation = 10.dp,
-                                    modifier = Modifier.width(256.dp),
+                                    modifier = Modifier.width(184.dp),
                                 ) {
-                                    Text(
-                                        "按文件大小筛选",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.padding(start = 18.dp, end = 18.dp, top = 8.dp, bottom = 2.dp),
-                                    )
                                     SizeFilter.entries.forEach { filter ->
                                         QqSizeFilterItem(
                                             label = filter.label,
