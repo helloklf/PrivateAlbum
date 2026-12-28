@@ -439,42 +439,35 @@ private fun <K> rangeKeys(keys: List<K>, indexA: Int, indexB: Int): Set<K> {
     return out
 }
 
-private data class ScrollbarMetrics(
-    val totalCount: Int,
-    val visibleCount: Int,
-    val fraction: Float,
-    val thumbFraction: Float,
-)
+/** 列表照片数不超过这个值时不需要滑动滑块，直接隐藏 */
+private const val ScrollbarMinItems = 200
 
 /**
  * 网格右侧的悬浮滚动滑块（只有滑块、没有滑轨）：
  * 滚动时淡入显示当前浏览位置，按住滑块上下拖动可快速拉到任意位置；
- * 内容不足一屏时不显示。用法：包在 LazyVerticalGrid 外层的 Box 里，和网格同级叠加。
+ * 内容不足一屏或照片不超过 200 张时不显示。滑块高度固定为较短的一小段，不随内容多少伸缩。
+ * 用法：包在 LazyVerticalGrid 外层的 Box 里，和网格同级叠加。
  */
 @Composable
 fun FloatingScrollbar(gridState: LazyGridState, modifier: Modifier = Modifier) {
     val density = LocalDensity.current
-    val minThumbPx = with(density) { 52.dp.toPx() }
+    // 滑块固定高度：短一点更精致，也能保证手指好按
+    val thumbHeight = 44.dp
+    val thumbPx = with(density) { thumbHeight.toPx() }
     var containerHeight by remember { mutableStateOf(0) }
     var dragging by remember { mutableStateOf(false) }
-    val metrics by remember(gridState) {
+    val fraction by remember(gridState) {
         derivedStateOf {
             val info = gridState.layoutInfo
             val total = info.totalItemsCount
             val visibleItems = info.visibleItemsInfo
             val visibleCount = visibleItems.size
-            if (total <= 0 || visibleCount == 0 || total <= visibleCount) {
+            if (total <= 0 || visibleCount == 0 || total <= visibleCount || total <= ScrollbarMinItems) {
                 null
             } else {
                 val firstIndex = visibleItems.firstOrNull()?.index ?: gridState.firstVisibleItemIndex
                 val maxFirst = (total - visibleCount).coerceAtLeast(1)
-                ScrollbarMetrics(
-                    totalCount = total,
-                    visibleCount = visibleCount,
-                    fraction = (firstIndex.toFloat() / maxFirst).coerceIn(0f, 1f),
-                    // 滑块长度按「可见比例」估算，最短 44dp 保证手指好按
-                    thumbFraction = (visibleCount.toFloat() / total).coerceIn(0.07f, 1f),
-                )
+                (firstIndex.toFloat() / maxFirst).coerceIn(0f, 1f)
             }
         }
     }
@@ -494,19 +487,16 @@ fun FloatingScrollbar(gridState: LazyGridState, modifier: Modifier = Modifier) {
     val shown = active || holdVisible
 
     Box(modifier.fillMaxSize().onSizeChanged { containerHeight = it.height }) {
-        val m = metrics
+        val m = fraction
         if (m != null && containerHeight > 0) {
-            val thumbPx = (containerHeight * m.thumbFraction)
-                .coerceAtLeast(minThumbPx)
-                .coerceAtMost(containerHeight.toFloat())
             val travel = (containerHeight - thumbPx).coerceAtLeast(1f)
-            val yPx = (m.fraction * travel).roundToInt()
+            val yPx = (m * travel).roundToInt()
             val alpha by animateFloatAsState(
                 targetValue = if (shown) 0.92f else 0f,
                 animationSpec = tween(durationMillis = 260),
                 label = "floatingScrollbarAlpha",
             )
-            val fractionState by rememberUpdatedState(m.fraction)
+            val fractionState by rememberUpdatedState(m)
             val travelState by rememberUpdatedState(travel)
             // 拖动滑块时按比例定位到对应条目；取消上一次未完成的滚动，避免旧目标回跳
             val seek by rememberUpdatedState<(Float) -> Unit> { targetFraction ->
@@ -523,7 +513,7 @@ fun FloatingScrollbar(gridState: LazyGridState, modifier: Modifier = Modifier) {
                     .align(Alignment.TopEnd)
                     .offset { IntOffset(0, yPx) }
                     .width(36.dp)
-                    .height(with(density) { thumbPx.toDp() })
+                    .height(thumbHeight)
                     .then(
                         if (shown) {
                             Modifier.pointerInput(gridState) {
