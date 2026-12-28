@@ -117,9 +117,9 @@ private enum class ShapeFilter(val label: String) {
 /** 文件大小筛选 */
 private enum class SizeFilter(val label: String, val description: String) {
     ALL("全部", "不限大小"),
-    SMALL("较小", "0 ~ 500K"),
-    MEDIUM("中等", "500K ~ 2M"),
-    LARGE("较大", "2M ~ 5M"),
+    SMALL("较小", "0 ~ 200K"),
+    MEDIUM("中等", "200K ~ 1M"),
+    LARGE("较大", "1M ~ 5M"),
     HUGE("特大", "5M 及以上"),
 }
 
@@ -142,9 +142,9 @@ private fun matchesShape(item: QqChatImage, filter: ShapeFilter): Boolean {
 
 private fun matchesSize(item: QqChatImage, filter: SizeFilter): Boolean = when (filter) {
     SizeFilter.ALL -> true
-    SizeFilter.SMALL -> item.size < 500 * SIZE_KB
-    SizeFilter.MEDIUM -> item.size >= 500 * SIZE_KB && item.size < 2 * SIZE_MB
-    SizeFilter.LARGE -> item.size >= 2 * SIZE_MB && item.size < 5 * SIZE_MB
+    SizeFilter.SMALL -> item.size < 200 * SIZE_KB
+    SizeFilter.MEDIUM -> item.size >= 200 * SIZE_KB && item.size < 1 * SIZE_MB
+    SizeFilter.LARGE -> item.size >= 1 * SIZE_MB && item.size < 5 * SIZE_MB
     SizeFilter.HUGE -> item.size >= 5 * SIZE_MB
 }
 
@@ -175,9 +175,10 @@ fun QqChatImagesScreen(onBack: () -> Unit) {
     val filteredImages = remember(images, shapeFilter, sizeFilter) {
         images.orEmpty().filter { matchesShape(it, shapeFilter) && matchesSize(it, sizeFilter) }
     }
-    val sizeCounts = remember(images, shapeFilter) {
-        val shaped = images.orEmpty().filter { matchesShape(it, shapeFilter) }
-        SizeFilter.entries.associateWith { filter -> shaped.count { matchesSize(it, filter) } }
+    // 右上角大小下拉是一级筛选，数量统计忽略下方的形状标签筛选
+    val sizeCounts = remember(images) {
+        val all = images.orEmpty()
+        SizeFilter.entries.associateWith { filter -> all.count { matchesSize(it, filter) } }
     }
     val sortedImages = remember(filteredImages, sort, sortDescending) {
         val sorted = when (sort) {
