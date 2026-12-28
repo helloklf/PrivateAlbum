@@ -22,10 +22,12 @@ data class MediaItem(
     /** 媒体库索引的 GPS 坐标；没有则为 null */
     val latitude: Double? = null,
     val longitude: Double? = null,
+    /** 媒体库索引的 ISO 感光度；0 表示没有 */
+    val iso: Int = 0,
 ) {
-    /** 是否像相机原片：带拍摄时间或 GPS 位置（混淆工具输出会抹掉这些元数据） */
+    /** 是否像相机原片：带拍摄时间、ISO 或 GPS 位置（混淆工具输出会抹掉这些元数据） */
     val looksLikeCameraOriginal: Boolean
-        get() = dateTaken > 0L || (
+        get() = dateTaken > 0L || iso > 0 || (
             latitude != null && longitude != null && !(latitude == 0.0 && longitude == 0.0)
             )
     val signature: String get() = "$dateModified:$size:${width}x$height"
@@ -64,6 +66,7 @@ object MediaStoreScanner {
             MediaStore.Images.Media.BUCKET_DISPLAY_NAME,
             MediaStore.Images.Media.LATITUDE,
             MediaStore.Images.Media.LONGITUDE,
+            "iso",
         )
         @Suppress("DEPRECATION")
         projection += MediaStore.Images.Media.DATA
@@ -102,6 +105,7 @@ object MediaStoreScanner {
             val dataCol = c.getColumnIndex(MediaStore.Images.Media.DATA)
             val latCol = c.getColumnIndex(MediaStore.Images.Media.LATITUDE)
             val lonCol = c.getColumnIndex(MediaStore.Images.Media.LONGITUDE)
+            val isoCol = c.getColumnIndex("iso")
             val relPathCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 c.getColumnIndex(MediaStore.Images.Media.RELATIVE_PATH)
             } else {
@@ -132,6 +136,7 @@ object MediaStoreScanner {
                     dataPath = if (dataCol >= 0) c.getString(dataCol) else null,
                     latitude = if (latCol >= 0 && !c.isNull(latCol)) c.getDouble(latCol) else null,
                     longitude = if (lonCol >= 0 && !c.isNull(lonCol)) c.getDouble(lonCol) else null,
+                    iso = if (isoCol >= 0 && !c.isNull(isoCol)) c.getInt(isoCol) else 0,
                 )
             }
         }
