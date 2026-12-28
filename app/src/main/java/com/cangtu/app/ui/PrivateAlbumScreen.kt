@@ -2387,6 +2387,13 @@ private fun PrivateCell(
             contentScale = ContentScale.Crop,
             modifier = Modifier.fillMaxSize(),
         )
+        if (item.obfuscated) {
+            ObfuscatedBadge(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(4.dp),
+            )
+        }
         if (cloudBackedUp) {
             Box(
                 modifier = Modifier

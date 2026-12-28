@@ -157,7 +157,12 @@ fun QqChatImagesScreen(onBack: () -> Unit) {
     val loader = remember { QqChatImageLoader.get(context.applicationContext) }
     val gridState = rememberLazyGridState()
 
-    var images by remember { mutableStateOf(QqChatManager.peekCachedImages()) }
+    // 标记本页面是否已经扫描过：旋转屏幕时 rememberSaveable 保留，直接复用快照；
+    // 退出后重新进入会重新扫描 QQ 目录，检查文件列表变化。
+    var listInitialized by rememberSaveable { mutableStateOf(false) }
+    var images by remember {
+        mutableStateOf(if (listInitialized) QqChatManager.peekCachedImages() else null)
+    }
     var error by remember { mutableStateOf<String?>(null) }
     var viewingPath by rememberSaveable { mutableStateOf<String?>(null) }
     var selectedPaths by remember { mutableStateOf(emptySet<String>()) }
@@ -190,9 +195,10 @@ fun QqChatImagesScreen(onBack: () -> Unit) {
     val inSelection = selectedPaths.isNotEmpty()
 
     LaunchedEffect(Unit) {
-        if (images != null) return@LaunchedEffect
+        if (listInitialized && images != null) return@LaunchedEffect
+        listInitialized = true
         val list = withContext(Dispatchers.IO) {
-            runCatching { QqChatManager.listImages() }.getOrElse { emptyList() }
+            runCatching { QqChatManager.listImages(context.applicationContext) }.getOrElse { emptyList() }
         }
         images = list
         if (list.isEmpty()) {
@@ -707,16 +713,10 @@ private fun QqChatCell(
             )
         }
         if (obfuscated) {
-            Text(
-                "混淆",
-                color = MaterialTheme.colorScheme.onPrimary,
-                style = MaterialTheme.typography.labelSmall,
+            ObfuscatedBadge(
                 modifier = Modifier
                     .align(Alignment.TopStart)
-                    .padding(4.dp)
-                    .clip(RoundedCornerShape(50))
-                    .background(MaterialTheme.colorScheme.primary)
-                    .padding(horizontal = 6.dp, vertical = 1.dp),
+                    .padding(4.dp),
             )
         }
         if (selectionMode) {

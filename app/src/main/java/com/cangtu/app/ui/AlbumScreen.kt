@@ -1242,6 +1242,13 @@ private fun PhotoCell(
                 modifier = Modifier.align(Alignment.TopStart).padding(4.dp),
             )
         }
+        if (photo.obfuscated) {
+            ObfuscatedBadge(
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(4.dp),
+            )
+        }
         if (photo.corrected) {
             Box(
                 modifier = Modifier

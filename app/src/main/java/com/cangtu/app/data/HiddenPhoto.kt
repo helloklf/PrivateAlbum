@@ -22,6 +22,8 @@ data class HiddenPhotoEntity(
     @ColumnInfo(defaultValue = "0") val source: Int = SOURCE_LOCAL,
     /** > 0 表示已移入 App 内回收站（保留文件，隐私相册里不再显示），值为移入时间 */
     @ColumnInfo(defaultValue = "0") val trashedAt: Long = 0,
+    /** 原图是自动识别出的混淆图（隐私相册网格显示解混淆预览并带「混淆」标签） */
+    @ColumnInfo(defaultValue = "0") val obfuscated: Boolean = false,
 ) {
     val photoCategory: PhotoCategory get() = PhotoCategory.fromKey(category)
 

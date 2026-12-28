@@ -63,6 +63,7 @@ private data class HidePlan(
     val category: PhotoCategory,
     val targetRelNoSlash: String,
     val mime: String,
+    val obfuscated: Boolean = false,
 ) {
     var sha256: String? = null
     var hashName: String? = null
@@ -125,32 +126,79 @@ class PrivateAlbumManager(
      * 最短边缩到 min(400, 原最短边)，再居中裁成正方形：
      * 例如 800×1600 -> 0.5 倍后裁 400×400；200×800 不放大，裁 200×200。
      */
-    private suspend fun generatePreviewFromUri(mediaId: Long): Boolean = withContext(Dispatchers.IO) {
-        try {
-            val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, mediaId)
-            val source = ImageDecoder.createSource(context.contentResolver, uri)
-            var targetSide = PREVIEW_SIZE
-            val bmp = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
-                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-                val w = info.size.width
-                val h = info.size.height
-                if (w > 0 && h > 0) {
-                    val shortSide = minOf(w, h)
-                    targetSide = minOf(PREVIEW_SIZE, shortSide)
-                    val scale = targetSide.toFloat() / shortSide
-                    decoder.setTargetSize(
-                        max(1, (w * scale).roundToInt()),
-                        max(1, (h * scale).roundToInt()),
+    private suspend fun generatePreviewFromUri(mediaId: Long, obfuscated: Boolean = false): Boolean =
+        withContext(Dispatchers.IO) {
+            try {
+                val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, mediaId)
+                if (obfuscated) {
+                    // 混淆图：先完整解码做逆置换，再生成 400px 正方形预览
+                    return@withContext saveDeobfuscatedPreview(
+                        { context.contentResolver.openInputStream(uri) },
+                        previewFile(mediaId),
                     )
                 }
-            } ?: return@withContext false
-            val square = cropCenterSquare(bmp, targetSide)
-            previewFile(mediaId).outputStream().use { square.compress(Bitmap.CompressFormat.JPEG, 82, it) }
+                val source = ImageDecoder.createSource(context.contentResolver, uri)
+                var targetSide = PREVIEW_SIZE
+                val bmp = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                    val w = info.size.width
+                    val h = info.size.height
+                    if (w > 0 && h > 0) {
+                        val shortSide = minOf(w, h)
+                        targetSide = minOf(PREVIEW_SIZE, shortSide)
+                        val scale = targetSide.toFloat() / shortSide
+                        decoder.setTargetSize(
+                            max(1, (w * scale).roundToInt()),
+                            max(1, (h * scale).roundToInt()),
+                        )
+                    }
+                } ?: return@withContext false
+                val square = cropCenterSquare(bmp, targetSide)
+                previewFile(mediaId).outputStream().use { square.compress(Bitmap.CompressFormat.JPEG, 82, it) }
+                square.recycle()
+                true
+            } catch (e: Exception) {
+                false
+            }
+        }
+
+    /** 解码混淆原图并解混淆后保存正方形预览 */
+    private fun saveDeobfuscatedPreview(open: () -> InputStream?, dst: File): Boolean {
+        return try {
+            val source = ImageObfuscator.decodeBitmap(open) ?: return false
+            val restored = try {
+                ImageObfuscator.transformBitmap(source, decode = true)
+            } finally {
+                source.recycle()
+            }
+            val square = scaleToSquare(restored, PREVIEW_SIZE)
+            dst.outputStream().use { square.compress(Bitmap.CompressFormat.JPEG, 82, it) }
             square.recycle()
             true
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             false
         }
+    }
+
+    /** 按最短边缩到 min(maxSide, 原最短边) 后居中裁成正方形；会回收传入位图 */
+    private fun scaleToSquare(source: Bitmap, maxSide: Int): Bitmap {
+        val w = source.width
+        val h = source.height
+        val shortSide = minOf(w, h)
+        if (shortSide <= 0) return source
+        val target = minOf(maxSide, shortSide)
+        val scale = target.toFloat() / shortSide
+        val scaled = if (scale < 1f) {
+            Bitmap.createScaledBitmap(
+                source,
+                max(1, (w * scale).roundToInt()),
+                max(1, (h * scale).roundToInt()),
+                true,
+            ).also { if (it !== source) source.recycle() }
+        } else {
+            source
+        }
+        return cropCenterSquare(scaled, target)
     }
 
     /** 从位图居中裁出正方形并缩放到 [target]×[target]；会回收传入的位图，返回新的位图 */
@@ -187,9 +235,17 @@ class PrivateAlbumManager(
             for (item in missing) {
                 val docUri = hiddenDocUri(item) ?: continue
                 try {
-                    context.contentResolver.openInputStream(docUri)?.use { input ->
-                        if (savePreviewFromStream(input, previewFile(item.mediaId))) ok++
+                    val saved = if (item.obfuscated) {
+                        saveDeobfuscatedPreview(
+                            { context.contentResolver.openInputStream(docUri) },
+                            previewFile(item.mediaId),
+                        )
+                    } else {
+                        context.contentResolver.openInputStream(docUri)?.use { input ->
+                            savePreviewFromStream(input, previewFile(item.mediaId))
+                        } ?: false
                     }
+                    if (saved) ok++
                 } catch (_: Exception) {
                 }
                 if (ok > 0 && ok % PREVIEW_PROGRESS_STEP == 0) onProgress?.invoke(ok)
@@ -411,7 +467,8 @@ class PrivateAlbumManager(
                 }
                 val category = photoMap[id]?.effectiveCategory ?: PhotoCategory.OTHER
                 val targetRelNoSlash = "$HIDDEN_ROOT_REL/${category.label}"
-                plans += HidePlan(id, uri, relPath, name, size, dateModified, category, targetRelNoSlash, mime)
+                val obfuscated = photoMap[id]?.obfuscated == true
+                plans += HidePlan(id, uri, relPath, name, size, dateModified, category, targetRelNoSlash, mime, obfuscated)
             }
 
             val total = plans.size
@@ -430,7 +487,7 @@ class PrivateAlbumManager(
                         launch {
                             semaphore.withPermit {
                                 // 隐藏后无法按原路径读取，必须先存好预览
-                                runCatching { generatePreviewFromUri(plan.id) }
+                                runCatching { generatePreviewFromUri(plan.id, plan.obfuscated) }
                                 val h = runCatching {
                                     HashName.hashMedia(context, plan.uri, srcPathOf(plan), plan.originalName, plan.mime)
                                 }.getOrNull()
@@ -495,6 +552,7 @@ class PrivateAlbumManager(
                     size = plan.size,
                     dateModified = plan.dateModified,
                     hiddenAt = now,
+                    obfuscated = plan.obfuscated,
                 )
                 rows += row
                 var needFlush = false
@@ -886,7 +944,8 @@ class PrivateAlbumManager(
                 }
                 val category = photoMap[id]?.effectiveCategory ?: PhotoCategory.OTHER
                 val targetRelNoSlash = "$HIDDEN_ROOT_REL/${category.label}"
-                plans += HidePlan(id, uri, relPath, name, size, dateModified, category, targetRelNoSlash, mime)
+                val obfuscated = photoMap[id]?.obfuscated == true
+                plans += HidePlan(id, uri, relPath, name, size, dateModified, category, targetRelNoSlash, mime, obfuscated)
             }
 
             val total = plans.size
@@ -903,7 +962,7 @@ class PrivateAlbumManager(
                     for (plan in plans) {
                         launch {
                             semaphore.withPermit {
-                                runCatching { generatePreviewFromUri(plan.id) }
+                                runCatching { generatePreviewFromUri(plan.id, plan.obfuscated) }
                                 val h = runCatching {
                                     HashName.hashMedia(context, plan.uri, srcPathOf(plan), plan.originalName, plan.mime)
                                 }.getOrNull()
@@ -948,6 +1007,7 @@ class PrivateAlbumManager(
                 size = plan.size,
                 dateModified = plan.dateModified,
                 hiddenAt = now,
+                obfuscated = plan.obfuscated,
             )
 
             when (mode) {
@@ -1388,6 +1448,7 @@ class PrivateAlbumManager(
                     hiddenAt = hiddenAt,
                     source = source,
                     trashedAt = trashedAt,
+                    obfuscated = meta?.optBoolean("obfuscated", false) == true,
                 )
             }
             if (recovered.isNotEmpty()) {
@@ -1422,6 +1483,7 @@ class PrivateAlbumManager(
                     put("hiddenAt", e.hiddenAt)
                     put("source", e.source)
                     put("trashedAt", e.trashedAt)
+                    put("obfuscated", e.obfuscated)
                 },
             )
         }
@@ -1847,9 +1909,18 @@ class PrivateAlbumManager(
             importHiddenViaSaf(temp, dirRel, name)
         }) ?: return@withContext null
         val (actualRel, actualName) = written
+        val obfuscated = runCatching {
+            ImageObfuscator.detectObfuscated(temp, restore = false).obfuscated
+        }.getOrDefault(false)
         // 预览图（供隐私相册网格显示）
         try {
-            if (!previewFile(mediaId).exists()) savePreviewFromStream(temp.inputStream(), previewFile(mediaId))
+            if (!previewFile(mediaId).exists()) {
+                if (obfuscated) {
+                    saveDeobfuscatedPreview({ temp.inputStream() }, previewFile(mediaId))
+                } else {
+                    savePreviewFromStream(temp.inputStream(), previewFile(mediaId))
+                }
+            }
         } catch (_: Exception) {
         }
         val now = System.currentTimeMillis()
@@ -1863,6 +1934,7 @@ class PrivateAlbumManager(
             dateModified = now,
             hiddenAt = now,
             source = HiddenPhotoEntity.SOURCE_CLOUD,
+            obfuscated = obfuscated,
         )
     }
 

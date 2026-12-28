@@ -151,6 +151,21 @@ fun CategoryBadge(category: PhotoCategory, modifier: Modifier = Modifier, large:
     }
 }
 
+/** 网格里的「混淆」小标签：主色胶囊白字，列表自动解混淆缩略图时用来提示原图被混淆过 */
+@Composable
+fun ObfuscatedBadge(modifier: Modifier = Modifier) {
+    Text(
+        "混淆",
+        color = MaterialTheme.colorScheme.onPrimary,
+        style = MaterialTheme.typography.labelSmall,
+        maxLines = 1,
+        modifier = modifier
+            .clip(RoundedCornerShape(50))
+            .background(MaterialTheme.colorScheme.primary)
+            .padding(horizontal = 6.dp, vertical = 1.dp),
+    )
+}
+
 /**
  * 隐藏/恢复/云备份等批量操作的进度对话框：不可点外部/返回键关闭，
  * 只在操作完成后由 opProgress.active=false 收起，避免"弹窗先没了、界面干等"。

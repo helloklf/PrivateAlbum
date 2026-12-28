@@ -44,24 +44,23 @@ object QqChatManager {
 
     private val DIM_RE = Regex("(\\d+)\\s*x\\s*(\\d+)")
 
-    /** 列表缓存：旋转屏幕等 Configuration 变化不重新跑 root 扫描（短 TTL，退出重进仍会刷新） */
+    /** 最近一次扫描到的列表快照：仅用于旋转屏幕等配置变化时直接恢复，不跳过重新进入时的扫描 */
     @Volatile
     private var cachedImages: List<QqChatImage>? = null
 
     @Volatile
     private var cachedAtMs: Long = 0L
 
-    private const val LIST_CACHE_TTL_MS = 5 * 60_000L
-
-    /** root 列出全部 QQ 聊天图片，按修改时间倒序 */
-    fun listImages(): List<QqChatImage> {
-        val now = System.currentTimeMillis()
-        cachedImages?.let { if (now - cachedAtMs < LIST_CACHE_TTL_MS) return it }
+    /**
+     * root 列出全部 QQ 聊天图片，按修改时间倒序。
+     * 每次进入页面都会重新扫描文件列表，同时清理已不存在文件的缩略图/识别缓存（同文件仍直接复用缓存）。
+     */
+    fun listImages(context: Context): List<QqChatImage> {
         val scanned = scanImages()
-        if (scanned.isNotEmpty()) {
-            cachedImages = scanned
-            cachedAtMs = now
-        }
+        cachedImages = scanned
+        cachedAtMs = System.currentTimeMillis()
+        // 与当前文件列表对齐：删掉已不存在 QQ 文件的缩略图、识别标记、内存缓存与临时导出文件
+        QqChatImageLoader.get(context).retainOnly(scanned.mapTo(HashSet()) { it.path })
         return scanned
     }
 
@@ -71,11 +70,8 @@ object QqChatManager {
         cachedAtMs = 0L
     }
 
-    /** 还没过期的列表缓存；没有则返回 null */
-    fun peekCachedImages(): List<QqChatImage>? {
-        val list = cachedImages ?: return null
-        return if (System.currentTimeMillis() - cachedAtMs < LIST_CACHE_TTL_MS) list else null
-    }
+    /** 最近一次扫描的列表快照；还没扫描过返回 null */
+    fun peekCachedImages(): List<QqChatImage>? = cachedImages?.takeIf { cachedAtMs > 0L }
 
     private fun scanImages(): List<QqChatImage> {
         val dirs = SCAN_DIRS.joinToString(" ") { "$CHATPIC_DIR/$it" }
@@ -390,6 +386,32 @@ class QqChatImageLoader(context: Context) {
         runCatching { File(thumbDir, "$key.jpg").delete() }
         runCatching { File(thumbDir, "$key.flag").delete() }
     }
+
+    /**
+     * 扫描结果与缓存对齐：
+     * 保留仍在列表里的文件的缩略图/识别标记/内存大图；清理已不在 QQ 目录中的旧缓存与临时文件，
+     * 避免长期使用后 cacheDir 里堆满无效数据。
+     */
+    fun retainOnly(currentPaths: Set<String>) {
+        val currentKeys = currentPaths.mapTo(HashSet()) { md5(it) }
+        runCatching {
+            thumbDir.listFiles()?.forEach { f ->
+                val base = f.name.substringBeforeLast('.')
+                if (base !in currentKeys) f.delete()
+            }
+        }
+        runCatching {
+            workDir.listFiles()?.forEach { it.delete() }
+            File(contextCacheDir(), "qq_chat_export").listFiles()?.forEach { it.delete() }
+        }
+        memory.snapshot().keys.filter { it !in currentPaths }.forEach { memory.remove(it) }
+        fullMemory.snapshot().keys
+            .filter { it.substringBeforeLast('#') !in currentPaths }
+            .forEach { fullMemory.remove(it) }
+        obfuscated.keys.filter { it !in currentPaths }.forEach { obfuscated.remove(it) }
+    }
+
+    private fun contextCacheDir(): File = thumbDir.parentFile ?: thumbDir
 
     private fun flagFile(path: String): File = File(thumbDir, md5(path) + ".flag")
 

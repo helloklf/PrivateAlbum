@@ -5,7 +5,7 @@ import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
-@Database(entities = [PhotoEntity::class, HiddenPhotoEntity::class, CloudBackupEntity::class], version = 14, exportSchema = false)
+@Database(entities = [PhotoEntity::class, HiddenPhotoEntity::class, CloudBackupEntity::class], version = 15, exportSchema = false)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun photoDao(): PhotoDao
 
@@ -46,6 +46,13 @@ abstract class AppDatabase : RoomDatabase() {
         val MIGRATION_13_14 = object : Migration(13, 14) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE `photos` ADD COLUMN `obfuscated` INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
+        /** v14 -> v15：隐私相册隐藏记录增加混淆图标记 */
+        val MIGRATION_14_15 = object : Migration(14, 15) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `hidden_photos` ADD COLUMN `obfuscated` INTEGER NOT NULL DEFAULT 0")
             }
         }
     }
