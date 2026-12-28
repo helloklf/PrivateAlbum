@@ -66,9 +66,6 @@ object QqChatManager {
 
     val CHATPIC_DIR = ChatImageSource.QQ.rootDir
 
-    /** 微信内部数据目录里的 image2 聊天图片（按账号分子目录） */
-    private const val WECHAT_INTERNAL_ROOT = "/data/data/com.tencent.mm/MicroMsg"
-
     private val DIM_RE = Regex("(\\d+)\\s*x\\s*(\\d+)")
 
     /** 每个来源最近一次扫描到的列表快照：仅用于旋转屏幕等配置变化时直接恢复，不跳过重新进入时的扫描 */
@@ -99,8 +96,7 @@ object QqChatManager {
         ChatImageSource.QQ ->
             "find ${source.rootDir}/chatraw ${source.rootDir}/chatimg -type f 2>/dev/null"
         ChatImageSource.WECHAT ->
-            "{ find ${source.rootDir} -type f 2>/dev/null | grep -E '/(image|web_preload_image)/'; " +
-                "find $WECHAT_INTERNAL_ROOT -type f -path '*/image2/*' 2>/dev/null; }"
+            "find ${source.rootDir} -type f 2>/dev/null | grep -E '/(image|web_preload_image)/'"
     }
 
     /** 以 NUL 分隔输出路径，供 xargs -0 批量交给 stat/file，避免每张图各起两个外部进程 */
@@ -108,17 +104,15 @@ object QqChatManager {
         ChatImageSource.QQ ->
             "find ${source.rootDir}/chatraw ${source.rootDir}/chatimg -type f -print0 2>/dev/null"
         ChatImageSource.WECHAT ->
-            "{ find ${source.rootDir} -type f \\( -path '*/image/*' -o -path '*/web_preload_image/*' \\) -print0 2>/dev/null; " +
-                "find $WECHAT_INTERNAL_ROOT -type f -path '*/image2/*' -print0 2>/dev/null; }"
+            "find ${source.rootDir} -type f \\( -path '*/image/*' -o -path '*/web_preload_image/*' \\) -print0 2>/dev/null"
     }
 
     private fun isValidPath(source: ChatImageSource, path: String): Boolean = when (source) {
         ChatImageSource.QQ ->
             path.startsWith("${source.rootDir}/chatraw/") || path.startsWith("${source.rootDir}/chatimg/")
         ChatImageSource.WECHAT ->
-            (path.startsWith(source.rootDir) &&
-                (path.contains("/image/") || path.contains("/web_preload_image/"))) ||
-                (path.startsWith(WECHAT_INTERNAL_ROOT) && path.contains("/image2/"))
+            path.startsWith(source.rootDir) &&
+                (path.contains("/image/") || path.contains("/web_preload_image/"))
     }
 
     private fun scanImages(source: ChatImageSource): List<QqChatImage> {
