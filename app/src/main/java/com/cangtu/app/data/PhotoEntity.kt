@@ -1,5 +1,6 @@
 package com.cangtu.app.data
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.PrimaryKey
 
@@ -47,6 +48,8 @@ data class PhotoEntity(
     val userLabelAt: Long? = null,
     /** 分析失败时的原因 */
     val error: String? = null,
+    /** 扫描时识别为混淆图（元数据标记或像素特征）：详情页打开时自动解混淆显示 */
+    @ColumnInfo(defaultValue = "0") val obfuscated: Boolean = false,
 ) {
     /** 最终生效的类别：人工校正优先 */
     val effectiveCategory: PhotoCategory get() = PhotoCategory.fromKey(userLabel ?: category)

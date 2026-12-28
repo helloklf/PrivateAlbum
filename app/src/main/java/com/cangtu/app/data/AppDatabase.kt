@@ -5,7 +5,7 @@ import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
-@Database(entities = [PhotoEntity::class, HiddenPhotoEntity::class, CloudBackupEntity::class], version = 13, exportSchema = false)
+@Database(entities = [PhotoEntity::class, HiddenPhotoEntity::class, CloudBackupEntity::class], version = 14, exportSchema = false)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun photoDao(): PhotoDao
 
@@ -39,6 +39,13 @@ abstract class AppDatabase : RoomDatabase() {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE `hidden_photos` ADD COLUMN `source` INTEGER NOT NULL DEFAULT 0")
                 db.execSQL("ALTER TABLE `hidden_photos` ADD COLUMN `trashedAt` INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
+        /** v13 -> v14：照片表增加混淆图标记（扫描时通过元数据/像素特征识别） */
+        val MIGRATION_13_14 = object : Migration(13, 14) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `photos` ADD COLUMN `obfuscated` INTEGER NOT NULL DEFAULT 0")
             }
         }
     }

@@ -206,4 +206,5 @@ private fun MediaItem.toEntity(result: AnalysisResult, keepUserLabel: String?, k
         userLabel = keepUserLabel,
         userLabelAt = keepUserLabelAt,
         error = result.error,
+        obfuscated = result.obfuscated,
     )

@@ -36,4 +36,21 @@ object BitmapLoader {
             null
         }
     }
+
+    /** 把位图等比缩放到长边不超过 maxSide；会回收传入的 source，返回缩放后的位图 */
+    fun scaleToMaxSide(source: Bitmap, maxSide: Int): Bitmap {
+        val w = source.width
+        val h = source.height
+        val longest = max(w, h)
+        if (longest <= maxSide) return source
+        val scale = maxSide.toFloat() / longest
+        val scaled = Bitmap.createScaledBitmap(
+            source,
+            max(1, (w * scale).roundToInt()),
+            max(1, (h * scale).roundToInt()),
+            true,
+        )
+        if (scaled !== source) source.recycle()
+        return scaled
+    }
 }

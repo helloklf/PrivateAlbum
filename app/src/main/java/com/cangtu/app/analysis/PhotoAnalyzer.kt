@@ -3,6 +3,7 @@ package com.cangtu.app.analysis
 import android.content.ContentResolver
 import android.content.Context
 import android.util.Log
+import com.cangtu.app.data.ImageObfuscator
 import com.cangtu.app.data.MediaItem
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.face.FaceDetection
@@ -16,8 +17,8 @@ import kotlinx.coroutines.withContext
 
 /**
  * 单张照片分析流水线：
- * 解码 -> 人脸检测（ML Kit，只需要数量）-> MobileCLIP 零样本分类
- * -> 证件/证书候选时用中文 OCR 做关键词校验 -> 融合判定
+ * 混淆图识别（元数据/像素特征，命中时先解混淆）-> 解码 -> 人脸检测（ML Kit，只需要数量）
+ * -> MobileCLIP 零样本分类 -> 证件/证书候选时用中文 OCR 做关键词校验 -> 融合判定
  *
  * [PhotoAnalyzer] 本身只持有共享的 CLIP 模型（ONNX Runtime 的 Session.run 线程安全）；
  * 多线程分析时每个线程通过 [newWorker] 拿到自己的 [AnalyzerWorker]（各自持有 ML Kit 检测器/识别器实例）。
@@ -78,8 +79,18 @@ class AnalyzerWorker internal constructor(
     private val textRecognizer = TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
 
     suspend fun analyze(resolver: ContentResolver, item: MediaItem): AnalysisResult {
-        val bitmap = withContext(Dispatchers.IO) { BitmapLoader.decode(resolver, item.uri, PhotoAnalyzer.MAX_SIDE) }
-            ?: return AnalysisResult.error("无法解码图片")
+        // 扫描时顺便识别是否为混淆图：元数据标记或像素特征命中时，用解混淆后的内容做分类
+        val check = withContext(Dispatchers.IO) {
+            ImageObfuscator.detectObfuscated(resolver, item.uri, restore = true)
+        }
+        val restored = check.restored
+        val bitmap = withContext(Dispatchers.IO) {
+            if (restored != null) {
+                BitmapLoader.scaleToMaxSide(restored, PhotoAnalyzer.MAX_SIDE)
+            } else {
+                BitmapLoader.decode(resolver, item.uri, PhotoAnalyzer.MAX_SIDE)
+            }
+        } ?: return AnalysisResult.error("无法解码图片")
         try {
             val image = InputImage.fromBitmap(bitmap, 0)
             val faces = faceDetector.process(image).await()
@@ -128,15 +139,21 @@ class AnalyzerWorker internal constructor(
                 ),
             )
 
+            val reasons = if (check.obfuscated) {
+                listOf("已识别为混淆图，按解混淆后的内容分析") + decision.reasons
+            } else {
+                decision.reasons
+            }
             return AnalysisResult(
                 category = decision.category,
                 confidence = decision.confidence,
-                reasons = decision.reasons,
+                reasons = reasons,
                 faceCount = faces.size,
                 animeScore = clipProbs[ClipClassifier.IDX_ANIME],
                 realScore = 1f - clipProbs[ClipClassifier.IDX_ANIME],
                 clipProbs = clipProbs.toList(),
                 aspectRatio = if (imgH > 0) imgW.toFloat() / imgH else 0f,
+                obfuscated = check.obfuscated,
             )
         } catch (e: CancellationException) {
             throw e

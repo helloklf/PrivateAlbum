@@ -1,5 +1,6 @@
 package com.cangtu.app.data
 
+import android.content.ContentResolver
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -29,6 +30,21 @@ object ImageObfuscator {
 
     private const val MAX_PIXELS = 8_000_000L
     private const val MAX_SIDE = 4000
+
+    /**
+     * 无元数据时的像素检测阈值：逆置换后的邻域差要缩小到原来的 1/1.25 以下。
+     * 实测混淆图约 1.9 倍（JPEG 二次压缩后 1.3~1.6 倍），自然照片逆置换只会变差（约 0.5 倍）。
+     */
+    private const val PIXEL_DETECT_RATIO = 1.25
+
+    /**
+     * 降采样初筛阈值：按 2 的幂次网格统计块边界梯度比，混淆图的垂直/水平边界梯度明显高于块内。
+     * 实测自然照片（含截图）最高约 1.3，混淆图降采样后仍有 1.9~4.0，取 1.7 作为初筛门槛。
+     */
+    private const val PREFILTER_BLOCKINESS = 1.7f
+
+    /** 初筛检查的块边界尺度（降采样空间下的 2 的幂次） */
+    private val BLOCK_SCALES = intArrayOf(2, 4, 8)
 
     /** 生成 Gilbert 曲线经过的像素下标序列（长度 width*height，每个像素出现一次） */
     fun gilbertOrder(width: Int, height: Int): IntArray {
@@ -309,15 +325,207 @@ object ImageObfuscator {
         }
     }
 
-    /** 读取文件 JPEG COM 注释段判断是否为 App 混淆生成的图片 */
-    fun isObfuscatedFile(file: File): Boolean = runCatching {
-        file.inputStream().buffered().use { hasObfuscateCom(it) }
+    /** 取 RGB 亮度（0..255），用于邻域平滑度比较 */
+    private fun lumaOf(color: Int): Int {
+        val r = (color shr 16) and 0xFF
+        val g = (color shr 8) and 0xFF
+        val b = color and 0xFF
+        return (r * 299 + g * 587 + b * 114) shr 10
+    }
+
+    /**
+     * 像素特征检测：没有 COM 标记时（比如被社交软件抹掉元数据、或存成 PNG），
+     * 按同一套 Gilbert 曲线 + 黄金比例偏移做一次逆置换，比较逆置换前后相邻像素的平滑度。
+     *
+     * 原理：自然图片空间连续，按曲线移位打乱后邻域差会变大；
+     * 混淆图按正确偏移逆置换后会还原成自然图片，邻域差显著变小。
+     * 由于曲线偏移由尺寸唯一确定，这里不需要额外参数；要求图片尺寸与混淆时一致（缩放/裁剪后就无法逆向）。
+     */
+    fun isObfuscatedByPixels(source: Bitmap): Boolean {
+        val w = source.width
+        val h = source.height
+        val d = w * h
+        if (w < 2 || h < 2 || d <= 0) return false
+        val pixels = IntArray(d)
+        source.getPixels(pixels, 0, w, 0, 0, w, h)
+
+        // 全图亮度均值与标准差，用于归一化，避免不同照片对比度差异影响判定
+        var sum = 0.0
+        for (i in 0 until d) sum += lumaOf(pixels[i])
+        val mean = sum / d
+        var variance = 0.0
+        for (i in 0 until d) {
+            val v = lumaOf(pixels[i]) - mean
+            variance += v * v
+        }
+        val std = sqrt(variance / d)
+        if (std < 2.0) return false // 纯色/接近纯色图，没有平滑度可言
+
+        // 原图归一化邻域差：水平 + 垂直所有相邻像素对的平均绝对差 / 标准差
+        var diffBefore = 0L
+        for (y in 0 until h) {
+            val row = y * w
+            for (x in 0 until w - 1) {
+                diffBefore += abs(lumaOf(pixels[row + x]) - lumaOf(pixels[row + x + 1])).toLong()
+            }
+            if (y < h - 1) {
+                val nextRow = row + w
+                for (x in 0 until w) {
+                    diffBefore += abs(lumaOf(pixels[row + x]) - lumaOf(pixels[nextRow + x])).toLong()
+                }
+            }
+        }
+        val pairCount = 2L * d - w - h
+        val beforeAvg = diffBefore.toDouble() / pairCount / std
+
+        // 逆置换映射：out[order[s]] = in[order[(s+L)%d]]
+        // 记 inv[p] 为空间下标 p 在曲线上的序号，则 out[p] 取自 in[order[(inv[p]+L)%d]]
+        val order = gilbertOrder(w, h)
+        val inv = IntArray(d)
+        for (s in 0 until d) inv[order[s]] = s
+        val shift = ((sqrt(5.0) - 1) / 2 * d).roundToInt() % d
+        for (p in 0 until d) inv[p] = order[(inv[p] + shift) % d]
+
+        // 逆置换后图的归一化邻域差（不真正生成 Bitmap，直接按映射取像素）
+        var diffAfter = 0L
+        for (y in 0 until h) {
+            val row = y * w
+            for (x in 0 until w - 1) {
+                val a = pixels[inv[row + x]]
+                val b = pixels[inv[row + x + 1]]
+                diffAfter += abs(lumaOf(a) - lumaOf(b)).toLong()
+            }
+            if (y < h - 1) {
+                val nextRow = row + w
+                for (x in 0 until w) {
+                    val a = pixels[inv[row + x]]
+                    val b = pixels[inv[nextRow + x]]
+                    diffAfter += abs(lumaOf(a) - lumaOf(b)).toLong()
+                }
+            }
+        }
+        val afterAvg = diffAfter.toDouble() / pairCount / std
+        if (afterAvg <= 0.0) return false
+        return beforeAvg / afterAvg > PIXEL_DETECT_RATIO
+    }
+
+    /** 解码图片做像素特征检测；解码规则与混淆一致（大图按 targetSize 等比缩小） */
+    private fun isObfuscatedByPixels(open: () -> InputStream?): Boolean = runCatching {
+        val bitmap = decodeBitmap(open) ?: return@runCatching false
+        try {
+            isObfuscatedByPixels(bitmap)
+        } finally {
+            bitmap.recycle()
+        }
     }.getOrDefault(false)
 
-    /** 读取 ContentResolver 图片流 JPEG COM 注释段判断是否为 App 混淆生成的图片 */
-    fun isObfuscatedImage(context: Context, uri: Uri): Boolean = runCatching {
-        context.contentResolver.openInputStream(uri)?.use { hasObfuscateCom(it) } ?: false
-    }.getOrDefault(false)
+    /** 读取文件判断是否为混淆图：先查 JPEG COM 标记，没标记再走像素特征（用于隐私相册/云端详情） */
+    fun isObfuscatedFile(file: File): Boolean {
+        val marked = runCatching {
+            file.inputStream().buffered().use { hasObfuscateCom(it) }
+        }.getOrDefault(false)
+        if (marked) return true
+        if (!sampledLooksObfuscated { file.inputStream() }) return false
+        return isObfuscatedByPixels { file.inputStream() }
+    }
+
+    /** 扫描/检测结果：是否混淆；restore=true 且命中时附带解混淆后的位图（调用方负责 recycle） */
+    class ObfuscationResult(val obfuscated: Boolean, val restored: Bitmap? = null)
+
+    /**
+     * 扫描阶段识别 + 可选还原：
+     * 1. 先查 JPEG COM 标记（快，不解码）；
+     * 2. 没有标记时用降采样图做块边界初筛，自然照片基本在这里就排除，不需要全尺寸解码；
+     * 3. 初筛可疑时按原始尺寸解码做逆置换验证；
+     * 4. restore=true 且确认混淆时返回解混淆后的完整位图，可直接用于内容分类。
+     */
+    fun detectObfuscated(resolver: ContentResolver, uri: Uri, restore: Boolean = false): ObfuscationResult {
+        val open = { resolver.openInputStream(uri) }
+        val marked = runCatching { open()?.use { hasObfuscateCom(it) } ?: false }.getOrDefault(false)
+        if (!marked && !sampledLooksObfuscated(open)) return ObfuscationResult(false)
+        val source = runCatching { decodeBitmap(open) }.getOrNull() ?: return ObfuscationResult(false)
+        try {
+            if (!marked && !isObfuscatedByPixels(source)) return ObfuscationResult(false)
+            val restored = if (restore) transformBitmap(source, decode = true) else null
+            return ObfuscationResult(true, restored)
+        } catch (e: Throwable) {
+            return ObfuscationResult(false)
+        } finally {
+            source.recycle()
+        }
+    }
+
+    /**
+     * 降采样初筛：按 2 的幂次采样后，统计对齐到 2^k 网格的相邻行/列梯度 ÷ 块内梯度。
+     * 混淆图的 Gilbert 曲线按块递归，块边界会出现明显对齐跳变；自然照片该比值接近 1。
+     */
+    private fun sampledLooksObfuscated(open: () -> InputStream?): Boolean {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        runCatching { open()?.use { BitmapFactory.decodeStream(it, null, bounds) } }
+        val w = bounds.outWidth
+        val h = bounds.outHeight
+        if (w < 16 || h < 16) return false
+        var sample = 1
+        val maxDim = maxOf(w, h)
+        while (maxDim / (sample * 2) >= 512) sample *= 2
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.RGB_565
+        }
+        val sampled = runCatching { open()?.use { BitmapFactory.decodeStream(it, null, opts) } }.getOrNull()
+            ?: return false
+        return try {
+            blockinessScore(sampled) > PREFILTER_BLOCKINESS
+        } finally {
+            sampled.recycle()
+        }
+    }
+
+    /** 亮度网格的块边界梯度比（水平、垂直、尺度 2/4/8 取最大） */
+    private fun blockinessScore(bitmap: Bitmap): Float {
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w < 16 || h < 16) return 0f
+        val pixels = IntArray(w * h)
+        bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+        var best = 0f
+        for (s in BLOCK_SCALES) {
+            // 水平相邻列：边界在 x 为 s 的倍数处
+            var hb = 0L; var hbc = 0L; var hi = 0L; var hic = 0L
+            for (y in 0 until h) {
+                val row = y * w
+                var prev = lumaOf(pixels[row])
+                for (x in 1 until w) {
+                    val cur = lumaOf(pixels[row + x])
+                    val d = abs(cur - prev).toLong()
+                    prev = cur
+                    if (x % s == 0) { hb += d; hbc++ } else { hi += d; hic++ }
+                }
+            }
+            best = maxOf(best, boundaryRatio(hb, hbc, hi, hic))
+            // 垂直相邻行：边界在 y 为 s 的倍数处
+            var vb = 0L; var vbc = 0L; var vi = 0L; var vic = 0L
+            for (y in 1 until h) {
+                val row = y * w
+                val prevRow = row - w
+                val boundary = y % s == 0
+                for (x in 0 until w) {
+                    val d = abs(lumaOf(pixels[row + x]) - lumaOf(pixels[prevRow + x])).toLong()
+                    if (boundary) { vb += d; vbc++ } else { vi += d; vic++ }
+                }
+            }
+            best = maxOf(best, boundaryRatio(vb, vbc, vi, vic))
+        }
+        return best
+    }
+
+    private fun boundaryRatio(boundarySum: Long, boundaryCount: Long, innerSum: Long, innerCount: Long): Float {
+        if (boundaryCount == 0L || innerCount == 0L || innerSum == 0L) return 0f
+        val b = boundarySum.toDouble() / boundaryCount
+        val i = innerSum.toDouble() / innerCount
+        if (i <= 0.0) return 0f
+        return (b / i).toFloat()
+    }
 
     /** 混淆图片并保存（分享用） */
     fun obfuscateToFile(load: () -> Bitmap?, outFile: File): Boolean =

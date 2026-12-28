@@ -26,7 +26,12 @@ class CangTuApp : Application(), ImageLoaderFactory {
         super.onCreate()
         // 模型/字段变更时直接重建缓存表（分析结果可重新生成）
         database = Room.databaseBuilder(this, AppDatabase::class.java, "cangtu.db")
-            .addMigrations(AppDatabase.MIGRATION_10_11, AppDatabase.MIGRATION_11_12, AppDatabase.MIGRATION_12_13)
+            .addMigrations(
+                AppDatabase.MIGRATION_10_11,
+                AppDatabase.MIGRATION_11_12,
+                AppDatabase.MIGRATION_12_13,
+                AppDatabase.MIGRATION_13_14,
+            )
             .fallbackToDestructiveMigration()
             .build()
         analyzer = PhotoAnalyzer(this)

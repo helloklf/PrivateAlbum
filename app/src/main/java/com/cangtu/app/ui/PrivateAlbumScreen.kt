@@ -1644,7 +1644,7 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                 val itemKey = item.hiddenPath
                 val activeMode = preview.modeOf(itemKey)
                 val transformedFile = preview.transformedFile(itemKey)
-                // 原图加载完成后异步检查 EXIF：如果是 App 自己生成的混淆图，自动解混淆显示
+                // 原图加载完成后异步检查：有 COM 标记或像素特征命中混淆图时，自动解混淆显示
                 LaunchedEffect(originalFile) {
                     val f = originalFile ?: return@LaunchedEffect
                     if (preview.hasAutoChecked(itemKey)) return@LaunchedEffect
@@ -1983,7 +1983,7 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                     }
                     if (size != null) resolutionMap[cf.fileId] = size
                 }
-                // 原图加载完成后异步检查 EXIF：如果是 App 自己生成的混淆图，自动解混淆显示
+                // 原图加载完成后异步检查：有 COM 标记或像素特征命中混淆图时，自动解混淆显示
                 LaunchedEffect(originalFile) {
                     val f = originalFile ?: return@LaunchedEffect
                     if (preview.hasAutoChecked(cf.fileId)) return@LaunchedEffect

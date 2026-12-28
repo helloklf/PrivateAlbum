@@ -1161,9 +1161,9 @@ private fun PhotoCell(
             ),
     ) {
         AsyncImage(
-            // 直接读系统相册的缩略图缓存（MediaThumbFetcher），不解原图；不做淡入动画
+            // 直接读系统相册的缩略图缓存（MediaThumbFetcher），不解原图；混淆图用解混淆后的缩略图
             model = ImageRequest.Builder(context)
-                .data(MediaThumb(Uri.parse(photo.uri), thumbSizePx, thumbAttempt))
+                .data(MediaThumb(Uri.parse(photo.uri), thumbSizePx, thumbAttempt, deobfuscate = photo.obfuscated))
                 .crossfade(false)
                 .build(),
             contentDescription = photo.displayName,

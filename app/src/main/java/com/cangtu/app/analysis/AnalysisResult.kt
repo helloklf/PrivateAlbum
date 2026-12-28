@@ -14,6 +14,8 @@ data class AnalysisResult(
     /** 各零样本类别概率，顺序见 ClipClassifier.CLASS_NAMES */
     val clipProbs: List<Float>,
     val aspectRatio: Float,
+    /** 扫描时识别为混淆图（元数据标记或像素特征），分类基于解混淆后的内容 */
+    val obfuscated: Boolean = false,
     val error: String? = null,
 ) {
     /** 形如 "动漫=0.98;截图UI=0.01;..."，用于存储与导出 */

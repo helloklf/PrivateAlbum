@@ -236,15 +236,12 @@ fun PhotoDetailSheet(
             val photoUri = remember(photo.uri) { Uri.parse(photo.uri) }
             var fullPath by remember(photoUri) { mutableStateOf<String?>(null) }
             LaunchedEffect(photoUri) { fullPath = mediaFullPath(context, photoUri) }
-            // 异步检查 EXIF：如果是 App 自己生成的混淆图，自动解混淆显示
+            // 扫描阶段已识别出混淆图（obfuscated 标记），打开详情时自动解混淆显示
             val autoKey = photo.mediaId.toString()
             LaunchedEffect(photoUri) {
                 if (preview.hasAutoChecked(autoKey)) return@LaunchedEffect
-                val marked = withContext(Dispatchers.IO) {
-                    ImageObfuscator.isObfuscatedImage(context, photoUri)
-                }
                 preview.markAutoChecked(autoKey)
-                if (marked && preview.modeOf(autoKey) == null) {
+                if (photo.obfuscated && preview.modeOf(autoKey) == null) {
                     selectObfuscate(photo, ObfuscateMode.DEOBFUSCATE)
                 }
             }
