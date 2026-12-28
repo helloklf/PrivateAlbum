@@ -5,7 +5,11 @@ import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
-@Database(entities = [PhotoEntity::class, HiddenPhotoEntity::class, CloudBackupEntity::class], version = 15, exportSchema = false)
+@Database(
+    entities = [PhotoEntity::class, HiddenPhotoEntity::class, CloudBackupEntity::class, PhotoGroupEntity::class, PhotoGroupItemEntity::class],
+    version = 16,
+    exportSchema = false,
+)
 abstract class AppDatabase : RoomDatabase() {
     abstract fun photoDao(): PhotoDao
 
@@ -53,6 +57,21 @@ abstract class AppDatabase : RoomDatabase() {
         val MIGRATION_14_15 = object : Migration(14, 15) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE `hidden_photos` ADD COLUMN `obfuscated` INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
+        /** v15 -> v16：新增手动成组表（分组信息 + 照片成员关系） */
+        val MIGRATION_15_16 = object : Migration(15, 16) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `photo_groups` (" +
+                        "`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `name` TEXT NOT NULL, " +
+                        "`coverMediaId` INTEGER, `createdAt` INTEGER NOT NULL)",
+                )
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS `photo_group_items` (" +
+                        "`mediaId` INTEGER NOT NULL, `groupId` INTEGER NOT NULL, PRIMARY KEY(`mediaId`))",
+                )
             }
         }
     }

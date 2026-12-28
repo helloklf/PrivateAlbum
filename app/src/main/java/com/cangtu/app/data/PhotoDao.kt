@@ -1,6 +1,7 @@
 package com.cangtu.app.data
 
 import androidx.room.Dao
+import androidx.room.Insert
 import androidx.room.Query
 import androidx.room.Transaction
 import androidx.room.Upsert
@@ -25,7 +26,24 @@ interface PhotoDao {
     suspend fun upsertAll(photos: List<PhotoEntity>)
 
     @Query("DELETE FROM photos WHERE mediaId IN (:ids)")
-    suspend fun deleteByIds(ids: List<Long>)
+    suspend fun deletePhotoRows(ids: List<Long>)
+
+    @Query("DELETE FROM photo_group_items WHERE mediaId IN (:ids)")
+    suspend fun deletePhotoGroupItemsByIds(ids: List<Long>)
+
+    @Query("DELETE FROM photo_groups WHERE id NOT IN (SELECT DISTINCT groupId FROM photo_group_items)")
+    suspend fun deleteEmptyPhotoGroups()
+
+    /** 删除照片时同步清理手动分组成员关系，并移除空了的分组 */
+    @Transaction
+    suspend fun deleteByIds(ids: List<Long>) {
+        if (ids.isEmpty()) return
+        ids.chunked(500).forEach { chunk ->
+            deletePhotoRows(chunk)
+            deletePhotoGroupItemsByIds(chunk)
+        }
+        deleteEmptyPhotoGroups()
+    }
 
     /** 隐藏分批落库（事务内写入隐藏记录并从主相册表删除），批量提交减少 UI 刷新与中途丢失风险 */
     @Transaction
@@ -100,4 +118,63 @@ interface PhotoDao {
 
     @Query("DELETE FROM cloud_backups WHERE mediaId IN (:ids)")
     suspend fun deleteCloudBackups(ids: List<Long>)
+
+    // ---- 手动分组 ----
+
+    @Query("SELECT * FROM photo_groups ORDER BY createdAt ASC, id ASC")
+    fun observePhotoGroups(): Flow<List<PhotoGroupEntity>>
+
+    @Query("SELECT * FROM photo_group_items")
+    fun observePhotoGroupItems(): Flow<List<PhotoGroupItemEntity>>
+
+    @Query("SELECT name FROM photo_groups")
+    suspend fun getPhotoGroupNames(): List<String>
+
+    @Insert
+    suspend fun insertPhotoGroup(group: PhotoGroupEntity): Long
+
+    @Upsert
+    suspend fun upsertPhotoGroupItems(items: List<PhotoGroupItemEntity>)
+
+    @Query("DELETE FROM photo_group_items WHERE groupId = :groupId")
+    suspend fun deletePhotoGroupItemsByGroup(groupId: Long)
+
+    @Query("DELETE FROM photo_groups WHERE id = :groupId")
+    suspend fun deletePhotoGroupRow(groupId: Long)
+
+    @Transaction
+    suspend fun dissolvePhotoGroup(groupId: Long) {
+        deletePhotoGroupItemsByGroup(groupId)
+        deletePhotoGroupRow(groupId)
+    }
+
+    /**
+     * 创建手动分组：把选中的照片归入新组；已在其它组的照片会被移到新组，
+     * 因此变空的原分组会一起清理掉。
+     */
+    @Transaction
+    suspend fun createPhotoGroup(name: String, mediaIds: List<Long>, coverMediaId: Long?): Long {
+        val groupId = insertPhotoGroup(
+            PhotoGroupEntity(name = name, coverMediaId = coverMediaId, createdAt = System.currentTimeMillis()),
+        )
+        mediaIds.chunked(500).forEach { chunk ->
+            upsertPhotoGroupItems(chunk.map { PhotoGroupItemEntity(it, groupId) })
+        }
+        deleteEmptyPhotoGroups()
+        return groupId
+    }
+
+    @Query("UPDATE photo_groups SET name = :name WHERE id = :groupId")
+    suspend fun renamePhotoGroup(groupId: Long, name: String)
+
+    @Query("UPDATE photo_groups SET coverMediaId = :coverMediaId WHERE id = :groupId")
+    suspend fun setPhotoGroupCover(groupId: Long, coverMediaId: Long)
+
+    /** 把照片移出所在套图（不删除照片）；空掉的套图一起清理 */
+    @Transaction
+    suspend fun removePhotosFromPhotoGroup(mediaIds: List<Long>) {
+        if (mediaIds.isEmpty()) return
+        mediaIds.chunked(500).forEach { deletePhotoGroupItemsByIds(it) }
+        deleteEmptyPhotoGroups()
+    }
 }

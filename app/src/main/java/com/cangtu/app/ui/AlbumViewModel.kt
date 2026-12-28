@@ -23,6 +23,7 @@ import com.cangtu.app.data.CloudBackupManager
 import com.cangtu.app.data.HiddenPhotoEntity
 import com.cangtu.app.data.HashName
 import com.cangtu.app.data.PhotoEntity
+import com.cangtu.app.data.PhotoGroup
 import com.cangtu.app.data.PrivateAlbumManager
 import com.cangtu.app.data.RootHelper
 import com.cangtu.app.data.ShizukuHelper
@@ -37,6 +38,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -93,6 +95,105 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
     val progress: StateFlow<AnalysisProgress> = manager.progress
 
     fun startAnalysis(force: Boolean = false) = manager.start(force)
+
+    // ---------------- 手动套图 ----------------
+
+    /** 手动成套列表（只保留仍在本机相册里的照片；成员为空的套图不展示） */
+    val photoGroups: StateFlow<List<PhotoGroup>> = combine(
+        dao.observePhotoGroups(),
+        dao.observePhotoGroupItems(),
+        photos,
+    ) { groups, items, allPhotos ->
+        val photoIds = allPhotos.mapTo(HashSet()) { it.mediaId }
+        val itemsByGroup = items.groupBy { it.groupId }
+        groups.mapNotNull { g ->
+            val memberIds = itemsByGroup[g.id].orEmpty()
+                .map { it.mediaId }
+                .filter { it in photoIds }
+                .sorted()
+            if (memberIds.isEmpty()) {
+                null
+            } else {
+                val cover = g.coverMediaId?.takeIf { it in memberIds } ?: memberIds.first()
+                PhotoGroup(g.id, g.name, memberIds, cover, g.createdAt)
+            }
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    /** 把多选的照片手动成套；已在其它套的照片会移到新套；名称为空时自动命名为「套图 N」 */
+    fun createPhotoGroup(name: String, mediaIds: List<Long>, onResult: (ok: Boolean, message: String) -> Unit) {
+        val clean = name.trim()
+        if (mediaIds.size < 2) {
+            onResult(false, "至少选择 2 张照片才能成套")
+            return
+        }
+        viewModelScope.launch {
+            try {
+                val createdName = withContext(Dispatchers.IO) {
+                    val groupName = if (clean.isNotEmpty()) {
+                        clean
+                    } else {
+                        val existing = dao.getPhotoGroupNames().toHashSet()
+                        var index = 1
+                        while ("套图 $index" in existing) index++
+                        "套图 $index"
+                    }
+                    val set = mediaIds.toHashSet()
+                    val cover = dao.getAll()
+                        .filter { it.mediaId in set }
+                        .maxByOrNull { it.dateModified }
+                        ?.mediaId ?: mediaIds.first()
+                    dao.createPhotoGroup(groupName, mediaIds, cover)
+                    groupName
+                }
+                onResult(true, "已成套：$createdName")
+            } catch (e: Exception) {
+                Log.w(TAG, "创建套图失败", e)
+                onResult(false, "成套失败：${e.message ?: "未知错误"}")
+            }
+        }
+    }
+
+    fun renamePhotoGroup(groupId: Long, name: String) {
+        val clean = name.trim()
+        if (clean.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { dao.renamePhotoGroup(groupId, clean) }
+                .onFailure { Log.w(TAG, "重命名套图失败", it) }
+        }
+    }
+
+    fun setPhotoGroupCover(groupId: Long, mediaId: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { dao.setPhotoGroupCover(groupId, mediaId) }
+                .onFailure { Log.w(TAG, "设置套图封面失败", it) }
+        }
+    }
+
+    /** 解散套图：只删除成套关系，照片保留并恢复为单图展示 */
+    fun dissolvePhotoGroup(groupId: Long) {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { dao.dissolvePhotoGroup(groupId) }
+                .onFailure { Log.w(TAG, "解散套图失败", it) }
+        }
+    }
+
+    /** 把多选的照片移出套图：只删除成套关系，照片保留在相册里；空套图会自动清理 */
+    fun removePhotosFromGroup(mediaIds: List<Long>, onResult: (ok: Boolean, message: String) -> Unit = { _, _ -> }) {
+        if (mediaIds.isEmpty()) {
+            onResult(true, "")
+            return
+        }
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) { dao.removePhotosFromPhotoGroup(mediaIds) }
+                onResult(true, "已移出 ${mediaIds.size} 张")
+            } catch (e: Exception) {
+                Log.w(TAG, "移出套图失败", e)
+                onResult(false, "移出失败：${e.message ?: "未知错误"}")
+            }
+        }
+    }
 
     private val labelMutex = Mutex()
 

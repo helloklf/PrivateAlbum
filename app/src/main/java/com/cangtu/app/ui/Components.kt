@@ -278,13 +278,17 @@ fun WaveLoadingIndicator(
     }
 }
 
-/** 多选底部操作栏公共外壳：左侧 ☑全选 / 反选（图标与首页一致），右侧由调用方放操作按钮 */
+/**
+ * 多选底部操作栏公共外壳：左侧 ☑全选 / 反选（图标与首页一致），
+ * 传入 [leadingAction] 时可替换「反选」位置（如首页改为「成组」），右侧由调用方放操作按钮。
+ */
 @Composable
 fun SelectionBarShell(
     count: Int,
     totalInView: Int,
     onSelectAll: () -> Unit,
-    onInvert: () -> Unit,
+    onInvert: (() -> Unit)?,
+    leadingAction: (@Composable () -> Unit)? = null,
     actions: @Composable RowScope.() -> Unit,
 ) {
     val checkState = when {
@@ -311,16 +315,20 @@ fun SelectionBarShell(
                 CheckBoxGlyph(state = checkState)
                 Text("全选", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurface)
             }
-            Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(50))
-                    .clickable(onClick = onInvert)
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                InvertGlyph(color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Text("反选", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (leadingAction != null) {
+                leadingAction()
+            } else if (onInvert != null) {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .clickable(onClick = onInvert)
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    InvertGlyph(color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Text("反选", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
             }
             Spacer(Modifier.weight(1f))
             actions()
@@ -808,6 +816,39 @@ private fun SortChoiceChip(
                 softWrap = false,
             )
         }
+    }
+}
+
+/** 首页顶栏「分组展示」开关图标：几张错开叠放的照片卡片 */
+@Composable
+fun MenuGroupIcon(
+    modifier: Modifier = Modifier,
+    tint: Color = LocalContentColor.current,
+    iconSize: Dp = 18.dp,
+) {
+    Canvas(modifier.size(iconSize)) {
+        val s = size.width / 24f
+        drawRoundRect(
+            color = tint.copy(alpha = 0.5f),
+            topLeft = Offset(8f * s, 3.5f * s),
+            size = Size(12f * s, 11.5f * s),
+            cornerRadius = CornerRadius(2.8f * s),
+            style = Stroke(width = 1.7f * s, cap = StrokeCap.Round, join = StrokeJoin.Round),
+        )
+        drawRoundRect(
+            color = tint.copy(alpha = 0.75f),
+            topLeft = Offset(5.5f * s, 6.2f * s),
+            size = Size(12.2f * s, 12f * s),
+            cornerRadius = CornerRadius(2.8f * s),
+            style = Stroke(width = 1.8f * s, cap = StrokeCap.Round, join = StrokeJoin.Round),
+        )
+        drawRoundRect(
+            color = tint,
+            topLeft = Offset(3f * s, 9f * s),
+            size = Size(12.2f * s, 11.5f * s),
+            cornerRadius = CornerRadius(2.8f * s),
+            style = Stroke(width = 2.0f * s, cap = StrokeCap.Round, join = StrokeJoin.Round),
+        )
     }
 }
 

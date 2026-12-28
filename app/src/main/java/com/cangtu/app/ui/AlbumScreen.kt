@@ -71,6 +71,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -131,6 +132,7 @@ import com.cangtu.app.analysis.AnalysisProgress
 import com.cangtu.app.data.ChatImageSource
 import com.cangtu.app.data.PhotoCategory
 import com.cangtu.app.data.PhotoEntity
+import com.cangtu.app.data.PhotoGroup
 import com.cangtu.app.data.RootHelper
 import java.util.Locale
 
@@ -145,6 +147,22 @@ private enum class AlbumSort(val label: String, val defaultDescending: Boolean) 
 
 /** 「相册瘦身」的回收方式：移入系统回收站 / 移入隐私相册 */
 private enum class CleanupMode { TRASH, PRIVATE_ALBUM }
+
+/** 首页网格里的一项：普通照片或手动成套后的文件夹 */
+private sealed interface AlbumGridEntry {
+    val key: Any
+    val mediaIds: List<Long>
+
+    data class Single(val photo: PhotoEntity) : AlbumGridEntry {
+        override val key: Any = photo.mediaId
+        override val mediaIds: List<Long> = listOf(photo.mediaId)
+    }
+
+    data class Folder(val group: PhotoGroup, val cover: PhotoEntity) : AlbumGridEntry {
+        override val key: Any = "group:${group.id}"
+        override val mediaIds: List<Long> = group.memberIds
+    }
+}
 
 /** 相册瘦身弹窗的连续阶段：检索/比对 -> 选择方式 -> 确认 -> 执行 -> 结果提示 */
 private enum class CleanupStage { HIDDEN, SELECT, SCANNING, CONFIRM, EXECUTING, MESSAGE }
@@ -184,6 +202,9 @@ private val SelectedIdsSaver = listSaver<Set<Long>, Long>(
 fun AlbumScreen(vm: AlbumViewModel) {
     // 首页当前分组：提前放在子页面分支之前，进入隐私相册/回收站/聊天图片再返回后仍保留原分组
     var selectedTab by rememberSaveable { mutableStateOf(0) }
+    // 网格滚动位置也提前记住，进套图详情再返回时保持原来的浏览位置
+    val gridState = rememberLazyGridState()
+    var openedGroupId by rememberSaveable { mutableStateOf<Long?>(null) }
     // 隐私相册 / 回收站页面
     var showPrivateAlbum by rememberSaveable { mutableStateOf(false) }
     if (showPrivateAlbum) {
@@ -234,6 +255,28 @@ fun AlbumScreen(vm: AlbumViewModel) {
     val progress by vm.progress.collectAsStateWithLifecycle()
     val opProgress by vm.opProgress.collectAsStateWithLifecycle()
     val cloudAuth by vm.cloudAuth.collectAsStateWithLifecycle()
+    val photoGroups by vm.photoGroups.collectAsStateWithLifecycle()
+
+    // 套图详情页：独立铺满屏幕，返回后保留首页滚动位置
+    if (openedGroupId != null) {
+        val group = photoGroups.firstOrNull { it.id == openedGroupId }
+        if (group == null) {
+            LaunchedEffect(openedGroupId) { openedGroupId = null }
+            return
+        }
+        val memberIds = remember(group.memberIds) { group.memberIds.toHashSet() }
+        val groupPhotos = remember(photos, memberIds) { photos.filter { it.mediaId in memberIds } }
+        PhotoGroupDetailScreen(
+            group = group,
+            photos = groupPhotos,
+            vm = vm,
+            onBack = { openedGroupId = null },
+            onRename = { name -> vm.renamePhotoGroup(group.id, name) },
+            onSetCover = { mediaId -> vm.setPhotoGroupCover(group.id, mediaId) },
+            onDissolve = { vm.dissolvePhotoGroup(group.id) },
+        )
+        return
+    }
 
     var hasFull by remember { mutableStateOf(PermissionUtil.hasFullAccess(context)) }
     var hasPartial by remember { mutableStateOf(PermissionUtil.hasPartialAccess(context)) }
@@ -277,9 +320,19 @@ fun AlbumScreen(vm: AlbumViewModel) {
             .putBoolean(KEY_ALBUM_SORT_DESC, descending)
             .apply()
     }
-    val gridState = rememberLazyGridState()
+    // 顶栏「套图」开关：开启时把手动套图折叠成文件夹卡片；关闭时全部平铺（状态持久化）
+    var groupDisplayEnabled by remember {
+        mutableStateOf(prefs.getBoolean("group_display_enabled", true))
+    }
+    fun updateGroupDisplay(enabled: Boolean) {
+        groupDisplayEnabled = enabled
+        prefs.edit().putBoolean("group_display_enabled", enabled).apply()
+    }
     val scope = rememberCoroutineScope()
     var selectedId by rememberSaveable { mutableStateOf<Long?>(null) }
+    // 多选「成套」弹窗输入
+    var showGroupDialog by remember { mutableStateOf(false) }
+    var groupNameInput by remember { mutableStateOf("") }
     // 打开详情时冻结的浏览序列（当前筛选结果的 id 顺序），用于详情弹窗左右横滑切换上一张/下一张
     var detailIds by remember { mutableStateOf<List<Long>>(emptyList()) }
     var showRescanDialog by remember { mutableStateOf(false) }
@@ -306,8 +359,8 @@ fun AlbumScreen(vm: AlbumViewModel) {
                 prefs.getBoolean("strict_grouping", prefs.getBoolean("perfect_match_only", false)),
         )
     }
-    // 切换分组/排序/筛选后，等列表按新条件重组完成再滚动到顶部（避免 LazyGrid key 锚定把位置拉回去）
-    val listKey = "$selectedTab|$albumSortName|$albumSortDescending|$strictGrouping"
+    // 切换分组/排序/筛选/分组展示开关后，等列表按新条件重组完成再滚动到顶部（避免 LazyGrid key 锚定把位置拉回去）
+    val listKey = "$selectedTab|$albumSortName|$albumSortDescending|$strictGrouping|$groupDisplayEnabled"
     var handledListKey by rememberSaveable { mutableStateOf(listKey) }
     LaunchedEffect(listKey) {
         if (listKey != handledListKey) {
@@ -449,7 +502,6 @@ fun AlbumScreen(vm: AlbumViewModel) {
         byId to counts.toMap()
     }
     val counts = categoryIndex.second
-    val correctedCount = remember(photos) { photos.count { it.corrected } }
     val filtered = remember(photos, selectedTab, albumSort, albumSortDescending, categoryIndex) {
         val base = if (selectedTab == 0) photos
         else {
@@ -459,6 +511,67 @@ fun AlbumScreen(vm: AlbumViewModel) {
         sortAlbumPhotos(base, albumSort, albumSortDescending)
     }
     val photoById = remember(photos) { photos.associateBy { it.mediaId } }
+    // 当前分类下可见的手动套图：关闭「套图展示」时全部平铺；开启时整套都属于当前分类才折叠成文件夹
+    val visibleGroups = remember(photoGroups, selectedTab, categoryIndex, groupDisplayEnabled) {
+        if (!groupDisplayEnabled) {
+            emptyList()
+        } else if (selectedTab == 0) {
+            photoGroups
+        } else {
+            val target = PhotoCategory.entries[selectedTab - 1]
+            photoGroups.filter { group -> group.memberIds.all { categoryIndex.first[it] == target } }
+        }
+    }
+    // 记录当前多选中「完整选中的套图」的顺序：打开成套弹窗时，默认用第一个选中套图的名称
+    var selectedGroupOrder by remember { mutableStateOf<List<Long>>(emptyList()) }
+    val fullySelectedGroupIds = remember(selectedIds, visibleGroups) {
+        visibleGroups
+            .filter { g -> g.memberIds.isNotEmpty() && g.memberIds.all { it in selectedIds } }
+            .map { it.id }
+    }
+    LaunchedEffect(fullySelectedGroupIds) {
+        val alive = fullySelectedGroupIds.toSet()
+        val kept = selectedGroupOrder.filter { it in alive }
+        val added = fullySelectedGroupIds.filter { it !in kept }
+        val next = kept + added
+        if (next != selectedGroupOrder) selectedGroupOrder = next
+    }
+    fun firstSelectedGroupName(): String {
+        for (id in selectedGroupOrder + fullySelectedGroupIds) {
+            visibleGroups.firstOrNull { it.id == id }?.let { return it.name }
+        }
+        return ""
+    }
+    val gridEntries = remember(filtered, visibleGroups, photoById, groupDisplayEnabled) {
+        if (!groupDisplayEnabled) {
+            filtered.map { AlbumGridEntry.Single(it) }
+        } else {
+            val groupOfPhoto = HashMap<Long, PhotoGroup>()
+            for (group in visibleGroups) for (id in group.memberIds) groupOfPhoto[id] = group
+            val emitted = HashSet<Long>()
+            val folders = ArrayList<AlbumGridEntry.Folder>(visibleGroups.size)
+            val singles = ArrayList<AlbumGridEntry.Single>(filtered.size)
+            // 第一遍按当前排序收集：套图文件夹统一排在最前面（相对顺序也跟随当前排序），其余散图保持原顺序在后面
+            for (photo in filtered) {
+                val group = groupOfPhoto[photo.mediaId]
+                if (group == null) {
+                    singles.add(AlbumGridEntry.Single(photo))
+                } else if (emitted.add(group.id)) {
+                    val cover = photoById[group.coverMediaId] ?: photo
+                    folders.add(AlbumGridEntry.Folder(group, cover))
+                }
+            }
+            buildList<AlbumGridEntry>(folders.size + singles.size) {
+                addAll(folders)
+                addAll(singles)
+            }
+        }
+    }
+    // 开启套图展示时，点开文件夹外的散图只在这批散图之间横滑切换（跳过文件夹里的照片）；
+    // 关闭套图展示或没有套图时仍按文件实际顺序（filtered）切换。套图详情页内部始终只在同一套内切换。
+    val detailSingleIds = remember(gridEntries) {
+        gridEntries.filterIsInstance<AlbumGridEntry.Single>().map { it.photo.mediaId }
+    }
     val selectedPhoto = selectedId?.let { photoById[it] }
     val detailPhotos = remember(detailIds, photoById) { detailIds.mapNotNull { photoById[it] } }
     // 关闭详情时，如果最后浏览的照片已经滑出列表可见区域，把列表滚到它所在的位置
@@ -466,7 +579,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
         val closingId = selectedId
         selectedId = null
         if (closingId != null) {
-            val idx = filtered.indexOfFirst { it.mediaId == closingId }
+            val idx = gridEntries.indexOfFirst { closingId in it.mediaIds }
             if (idx >= 0) {
                 val visible = gridState.layoutInfo.visibleItemsInfo.any { it.index == idx }
                 if (!visible) scope.launch { gridState.scrollToItem(idx) }
@@ -583,9 +696,6 @@ fun AlbumScreen(vm: AlbumViewModel) {
                                     append(if (hasEngine) "离线分析" else "本地相册")
                                     append(" · ${photos.size} 张")
                                     if (strictGrouping) append(" · 精准分组")
-                                    if (correctedCount > 0) {
-                                        append(if (hasEngine) " · 已校正 $correctedCount 张" else " · 已分组 $correctedCount 张")
-                                    }
                                 }
                                 else -> if (hasEngine) "本地离线分析，不联网" else "本地浏览，手动分组"
                             }
@@ -607,6 +717,14 @@ fun AlbumScreen(vm: AlbumViewModel) {
                     } else {
                         // 只要权限齐全就保留设置入口，相册为空或正在扫描时也能进入隐私相册/回收站
                         if (granted) {
+                            // 有手动套图时显示套图展示开关：开启折叠为文件夹卡片，关闭平铺为单图
+                            if (photoGroups.isNotEmpty()) {
+                                GroupDisplayButton(
+                                    active = groupDisplayEnabled,
+                                    onClick = { updateGroupDisplay(!groupDisplayEnabled) },
+                                    modifier = Modifier.padding(end = 4.dp),
+                                )
+                            }
                             Box {
                                 FilledTonalIconButton(
                                     onClick = { showMenu = true },
@@ -862,7 +980,14 @@ fun AlbumScreen(vm: AlbumViewModel) {
                         val all = filtered.map { it.mediaId }.toSet()
                         selectedIds = if (selectedIds.size >= all.size && all.isNotEmpty()) emptySet() else all
                     },
-                    onInvert = { selectedIds = filtered.map { it.mediaId }.toSet() - selectedIds },
+                    onGroup = {
+                        if (selectedIds.size < 2) {
+                            Toast.makeText(context, "至少选择 2 张照片才能成套", Toast.LENGTH_SHORT).show()
+                        } else {
+                            groupNameInput = firstSelectedGroupName()
+                            showGroupDialog = true
+                        }
+                    },
                     onHide = {
                         beginHide(selectedIds.toList())
                     },
@@ -929,7 +1054,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
                         )
                     }
                     else -> PhotoGrid(
-                        photos = filtered,
+                        entries = gridEntries,
                         gridState = gridState,
                         strictGrouping = strictGrouping,
                         showBadges = selectedTab == 0,
@@ -940,12 +1065,24 @@ fun AlbumScreen(vm: AlbumViewModel) {
                             if (inSelection) {
                                 selectedIds = if (photo.mediaId in selectedIds) selectedIds - photo.mediaId else selectedIds + photo.mediaId
                             } else {
-                                detailIds = filtered.map { it.mediaId }
+                                detailIds = if (groupDisplayEnabled) detailSingleIds else filtered.map { it.mediaId }
                                 selectedId = photo.mediaId
                             }
                         },
                         onPhotoLongClick = { photo ->
                             selectedIds = selectedIds + photo.mediaId
+                        },
+                        onFolderClick = { folder ->
+                            if (inSelection) {
+                                val ids = folder.group.memberIds
+                                val allSelected = ids.isNotEmpty() && ids.all { it in selectedIds }
+                                selectedIds = if (allSelected) selectedIds - ids.toSet() else selectedIds + ids
+                            } else {
+                                openedGroupId = folder.group.id
+                            }
+                        },
+                        onFolderLongClick = { folder ->
+                            selectedIds = selectedIds + folder.group.memberIds
                         },
                     )
                 }
@@ -980,6 +1117,42 @@ fun AlbumScreen(vm: AlbumViewModel) {
             onDismiss = {
                 showHideSetupDialog = false
                 setupPendingIds = emptyList()
+            },
+        )
+    }
+
+    if (showGroupDialog) {
+        AlertDialog(
+            onDismissRequest = { showGroupDialog = false },
+            title = { Text("成套") },
+            text = {
+                Column {
+                    Text("将选中的 ${selectedIds.size} 张照片设为同一套，名称可留空自动命名。")
+                    Spacer(Modifier.height(10.dp))
+                    OutlinedTextField(
+                        value = groupNameInput,
+                        onValueChange = { groupNameInput = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        placeholder = { Text("套图名称（可选）") },
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val ids = selectedIds.toList()
+                        showGroupDialog = false
+                        vm.createPhotoGroup(groupNameInput, ids) { ok, msg ->
+                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                            if (ok) selectedIds = emptySet()
+                        }
+                    },
+                    enabled = selectedIds.size >= 2,
+                ) { Text("成套") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showGroupDialog = false }) { Text("取消") }
             },
         )
     }
@@ -1491,20 +1664,40 @@ private fun MenuStrictToggle(
 
 /**
  * 多选状态下的底部操作栏（紧凑样式）：
- * 左侧「☑ 全选」（当前分组已全选时打勾，部分选中显示横杠，点击切换）与「反选」；
- * 右侧「删除」「取消」，取消放在最右边。
- * 删除在 Android 11+ 上走系统"移入回收站"弹窗。
+ * 左侧「☑ 全选」与「成套」（替换原来的反选）；
+ * 右侧「隐藏」「删除」。删除在 Android 11+ 上走系统"移入回收站"弹窗。
  */
 @Composable
 private fun SelectionBar(
     count: Int,
     totalInView: Int,
     onSelectAll: () -> Unit,
-    onInvert: () -> Unit,
+    onGroup: () -> Unit,
     onHide: () -> Unit,
     onDelete: () -> Unit,
 ) {
-    SelectionBarShell(count = count, totalInView = totalInView, onSelectAll = onSelectAll, onInvert = onInvert) {
+    SelectionBarShell(
+        count = count,
+        totalInView = totalInView,
+        onSelectAll = onSelectAll,
+        onInvert = null,
+        leadingAction = {
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .clickable(onClick = onGroup)
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "成套",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = if (count >= 2) FontWeight.SemiBold else FontWeight.Normal,
+                    color = if (count >= 2) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        },
+    ) {
         val compact = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
         TextButton(onClick = onHide, contentPadding = compact) {
             Text("隐藏", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
@@ -1637,7 +1830,7 @@ private fun EmptyView(progress: AnalysisProgress, showPartialHint: Boolean) {
 
 @Composable
 private fun PhotoGrid(
-    photos: List<PhotoEntity>,
+    entries: List<AlbumGridEntry>,
     gridState: LazyGridState,
     strictGrouping: Boolean,
     showBadges: Boolean,
@@ -1646,9 +1839,11 @@ private fun PhotoGrid(
     selectedIdsState: MutableState<Set<Long>>,
     onPhotoClick: (PhotoEntity) -> Unit,
     onPhotoLongClick: (PhotoEntity) -> Unit,
+    onFolderClick: (AlbumGridEntry.Folder) -> Unit,
+    onFolderLongClick: (AlbumGridEntry.Folder) -> Unit,
 ) {
-    // 拖拽过程中 Photos 可能变化，用 rememberUpdatedState 让 pointerInput 闭包始终读到最新列表
-    val currentPhotos by rememberUpdatedState(photos)
+    // 拖拽过程中列表可能变化，用 rememberUpdatedState 让 pointerInput 闭包始终读到最新列表
+    val currentEntries by rememberUpdatedState(entries)
     val horizontalActivate = with(LocalDensity.current) { 22.dp.toPx() }
     // 网格缩略图请求的像素尺寸（读取 MediaStore 缩略图缓存用）
     val thumbSizePx = with(LocalDensity.current) { 144.dp.roundToPx() }
@@ -1669,11 +1864,11 @@ private fun PhotoGrid(
                         val down = first.changes.firstOrNull() ?: continue
                         val downPos = down.position
                         val anchor = gridItemAt(gridState, downPos) ?: continue
-                        val anchorId = anchor.key as? Long ?: continue
+                        val anchorEntry = currentEntries.getOrNull(anchor.index) ?: continue
                         val anchorIndex = anchor.index
                         // 按下时该格子的选中状态决定本次框选是"加选"还是"取消"：
                         // 长按未选中的格子进入选择态后框选 = 加选；从已选中的格子框选 = 取消
-                        val paintAdd = anchorId !in selectedIdsState.value
+                        val paintAdd = !anchorEntry.mediaIds.all { it in selectedIdsState.value }
                         var painting = false
                         var baseSet: Set<Long> = emptySet()
                         while (true) {
@@ -1700,7 +1895,7 @@ private fun PhotoGrid(
                             // 框选已激活：消费移动事件，避免列表跟着滚动
                             change.consume()
                             val item = gridItemAt(gridState, pos) ?: continue
-                            val ids = rangeIds(currentPhotos, anchorIndex, item.index)
+                            val ids = rangeIds(currentEntries, anchorIndex, item.index)
                             if (ids.isNotEmpty()) {
                                 selectedIdsState.value = if (paintAdd) baseSet + ids else baseSet - ids
                             }
@@ -1712,17 +1907,34 @@ private fun PhotoGrid(
         horizontalArrangement = Arrangement.spacedBy(4.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-        items(photos, key = { it.mediaId }) { photo ->
-            PhotoCell(
-                photo = photo,
-                badgeCategory = if (strictGrouping) photo.strictCategory else photo.effectiveCategory,
-                thumbSizePx = thumbSizePx,
-                showBadge = showBadges,
-                selectionMode = selectionMode,
-                selected = photo.mediaId in selectedIds,
-                onClick = { onPhotoClick(photo) },
-                onLongClick = { onPhotoLongClick(photo) },
-            )
+        items(entries, key = { it.key }) { entry ->
+            when (entry) {
+                is AlbumGridEntry.Single -> {
+                    val photo = entry.photo
+                    PhotoCell(
+                        photo = photo,
+                        badgeCategory = if (strictGrouping) photo.strictCategory else photo.effectiveCategory,
+                        thumbSizePx = thumbSizePx,
+                        showBadge = showBadges,
+                        selectionMode = selectionMode,
+                        selected = photo.mediaId in selectedIds,
+                        onClick = { onPhotoClick(photo) },
+                        onLongClick = { onPhotoLongClick(photo) },
+                    )
+                }
+                is AlbumGridEntry.Folder -> {
+                    val cover = entry.cover
+                    PhotoGroupFolderCell(
+                        group = entry.group,
+                        cover = cover,
+                        thumbSizePx = thumbSizePx,
+                        selectionMode = selectionMode,
+                        selected = entry.group.memberIds.isNotEmpty() && entry.group.memberIds.all { it in selectedIds },
+                        onClick = { onFolderClick(entry) },
+                        onLongClick = { onFolderLongClick(entry) },
+                    )
+                }
+            }
         }
     }
     FloatingScrollbar(gridState)
@@ -1736,21 +1948,21 @@ private fun gridItemAt(state: LazyGridState, pos: Offset): LazyGridItemInfo? =
             pos.y >= item.offset.y && pos.y < item.offset.y + item.size.height
     }
 
-/** 网格中，从起点格子到当前格子之间（按行优先顺序，含两端）的所有照片 id */
-private fun rangeIds(photos: List<PhotoEntity>, indexA: Int, indexB: Int): Set<Long> {
+/** 网格中，从起点格子到当前格子之间（按行优先顺序，含两端）的所有照片 id；分组格子会展开成套内全部成员 */
+private fun rangeIds(entries: List<AlbumGridEntry>, indexA: Int, indexB: Int): Set<Long> {
     val start = minOf(indexA, indexB).coerceAtLeast(0)
-    val end = maxOf(indexA, indexB).coerceAtMost(photos.lastIndex)
+    val end = maxOf(indexA, indexB).coerceAtMost(entries.lastIndex)
     if (start > end) return emptySet()
     val ids = HashSet<Long>()
     for (i in start..end) {
-        ids += photos[i].mediaId
+        ids += entries[i].mediaIds
     }
     return ids
 }
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun PhotoCell(
+internal fun PhotoCell(
     photo: PhotoEntity,
     badgeCategory: PhotoCategory,
     thumbSizePx: Int,
