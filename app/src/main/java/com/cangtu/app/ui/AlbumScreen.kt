@@ -109,11 +109,14 @@ import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import com.cangtu.app.AppFeatures
 import com.cangtu.app.analysis.AnalysisProgress
 import com.cangtu.app.data.PhotoCategory
 import com.cangtu.app.data.PhotoEntity
+import com.cangtu.app.data.RootHelper
 import java.util.Locale
 
 /** 首页照片排序方式；默认按修改时间倒序，与数据库查询顺序一致。
@@ -181,6 +184,12 @@ fun AlbumScreen(vm: AlbumViewModel) {
                 vm.startAnalysis()
             },
         )
+        return
+    }
+    // QQ 聊天图片查看页（需要 root）
+    var showQqChat by rememberSaveable { mutableStateOf(false) }
+    if (showQqChat) {
+        QqChatImagesScreen(onBack = { showQqChat = false })
         return
     }
 
@@ -532,6 +541,26 @@ fun AlbumScreen(vm: AlbumViewModel) {
                                         onClick = {
                                             showMenu = false
                                             showRecycleBin = true
+                                        },
+                                    )
+                                    HorizontalDivider(
+                                        modifier = Modifier.padding(horizontal = 16.dp),
+                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                                    )
+                                    MenuAction(
+                                        title = "QQ 聊天图片",
+                                        subtitle = "查看 QQ 聊天记录里的图片（需 root）",
+                                        icon = { MenuChatIcon() },
+                                        onClick = {
+                                            showMenu = false
+                                            scope.launch {
+                                                val rootOk = withContext(Dispatchers.IO) { RootHelper.isRootAvailable() }
+                                                if (rootOk) {
+                                                    showQqChat = true
+                                                } else {
+                                                    Toast.makeText(context, "需要 root 权限才能查看 QQ 聊天图片", Toast.LENGTH_SHORT).show()
+                                                }
+                                            }
                                         },
                                     )
                                     HorizontalDivider(

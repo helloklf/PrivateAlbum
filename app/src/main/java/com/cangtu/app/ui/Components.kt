@@ -892,6 +892,44 @@ fun MenuBroomIcon(
     }
 }
 
+/** 设置菜单「QQ 聊天图片」图标：聊天气泡里带一张小图（线宽与菜单里其它线性图标一致） */
+@Composable
+fun MenuChatIcon(
+    modifier: Modifier = Modifier,
+    tint: Color = LocalContentColor.current,
+) {
+    Canvas(modifier.size(20.dp)) {
+        val s = size.width / 24f
+        val stroke = 2.0f * s
+        val style = Stroke(width = stroke, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        val bubble = Path().apply {
+            moveTo(6f * s, 4.8f * s)
+            lineTo(18f * s, 4.8f * s)
+            cubicTo(19.7f * s, 4.8f * s, 21f * s, 6.1f * s, 21f * s, 7.8f * s)
+            lineTo(21f * s, 14.6f * s)
+            cubicTo(21f * s, 16.3f * s, 19.7f * s, 17.6f * s, 18f * s, 17.6f * s)
+            lineTo(10.2f * s, 17.6f * s)
+            lineTo(6.4f * s, 20.4f * s)
+            lineTo(6.4f * s, 17.6f * s)
+            cubicTo(4.7f * s, 17.6f * s, 3.4f * s, 16.3f * s, 3.4f * s, 14.6f * s)
+            lineTo(3.4f * s, 7.8f * s)
+            cubicTo(3.4f * s, 6.1f * s, 4.3f * s, 4.8f * s, 6f * s, 4.8f * s)
+            close()
+        }
+        drawPath(bubble, tint, style = style)
+        // 气泡里的图片：太阳 + 山
+        drawCircle(tint, radius = 1.15f * s, center = Offset(8.7f * s, 9.1f * s))
+        val mountain = Path().apply {
+            moveTo(6.8f * s, 14.6f * s)
+            lineTo(10.2f * s, 11.4f * s)
+            lineTo(12.6f * s, 13.6f * s)
+            lineTo(14.4f * s, 12f * s)
+            lineTo(17.6f * s, 14.6f * s)
+        }
+        drawPath(mountain, tint, style = style)
+    }
+}
+
 /** 隐私相册格子右下角的小云朵角标：表示该照片已备份到云端（淡蓝色） */
 @Composable
 fun CloudMarkIcon(
