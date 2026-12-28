@@ -7,6 +7,7 @@ import android.graphics.BitmapFactory
 import android.net.Uri
 import android.util.Log
 import java.io.File
+import java.io.FileInputStream
 import java.io.InputStream
 import kotlin.math.abs
 import kotlin.math.floor
@@ -434,18 +435,56 @@ object ImageObfuscator {
 
     /**
      * 扫描阶段识别 + 可选还原：
-     * 1. 先查 JPEG COM 标记（快，不解码）；
-     * 2. 没有标记时用降采样图做块边界初筛，自然照片基本在这里就排除，不需要全尺寸解码；
-     * 3. 初筛可疑时按原始尺寸解码做逆置换验证；
-     * 4. restore=true 且确认混淆时返回解混淆后的完整位图，可直接用于内容分类。
+     * 1. 只做一次降采样解码（已知文件路径时直接用 decodeFile，省掉 ContentResolver 流打开）并计算块边界初筛；
+     * 2. 初筛可疑时按原始尺寸解码做逆置换验证（带 COM 标记的混淆图像素特征同样会命中并在此确认）；
+     * 3. restore=true 且确认混淆时返回解混淆后的完整位图，可直接用于内容分类。
+     * [widthHint]/[heightHint] 可传入 MediaStore 已解析的宽高，省掉一次 bounds 解码。
+     * [filePath] 传入相册扫描已知的文件路径，可直接打开文件；失败时自动退回 ContentResolver。
      */
-    fun detectObfuscated(resolver: ContentResolver, uri: Uri, restore: Boolean = false): ObfuscationResult {
-        val open = { resolver.openInputStream(uri) }
-        val marked = runCatching { open()?.use { hasObfuscateCom(it) } ?: false }.getOrDefault(false)
-        if (!marked && !sampledLooksObfuscated(open)) return ObfuscationResult(false)
+    fun detectObfuscated(
+        resolver: ContentResolver,
+        uri: Uri,
+        restore: Boolean = false,
+        widthHint: Int = 0,
+        heightHint: Int = 0,
+        filePath: String? = null,
+    ): ObfuscationResult {
+        // 相册扫描已知文件路径时优先直接打开文件，省掉每张一次 ContentResolver 跨进程打开；
+        // 没有路径或直接打开被存储策略拒绝时自动退回 ContentResolver
+        val open: () -> InputStream? = {
+            val direct = if (!filePath.isNullOrEmpty()) {
+                runCatching { FileInputStream(filePath) }.getOrNull()
+            } else {
+                null
+            }
+            direct ?: resolver.openInputStream(uri)
+        }
+        var w = widthHint
+        var h = heightHint
+        if (w < 16 || h < 16) {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            runCatching { open()?.use { BitmapFactory.decodeStream(it, null, bounds) } }
+            w = bounds.outWidth
+            h = bounds.outHeight
+        }
+        if (w < 16 || h < 16) return ObfuscationResult(false)
+        val opts = sampleOptions(w, h)
+        // 优先 decodeFile（可直接 seek，实测比 decodeStream 略快）；没有路径或失败时退回流解码
+        val sampled = if (!filePath.isNullOrEmpty()) {
+            runCatching { BitmapFactory.decodeFile(filePath, opts) }.getOrNull()
+        } else {
+            null
+        } ?: runCatching { open()?.use { BitmapFactory.decodeStream(it, null, opts) } }.getOrNull()
+            ?: return ObfuscationResult(false)
+        val suspicious = try {
+            blockinessScore(sampled) > PREFILTER_BLOCKINESS
+        } finally {
+            sampled.recycle()
+        }
+        if (!suspicious) return ObfuscationResult(false)
         val source = runCatching { decodeBitmap(open) }.getOrNull() ?: return ObfuscationResult(false)
         try {
-            if (!marked && !isObfuscatedByPixels(source)) return ObfuscationResult(false)
+            if (!isObfuscatedByPixels(source)) return ObfuscationResult(false)
             val restored = if (restore) transformBitmap(source, decode = true) else null
             return ObfuscationResult(true, restored)
         } catch (e: Throwable) {
@@ -456,7 +495,24 @@ object ImageObfuscator {
     }
 
     /**
-     * 降采样初筛：按 2 的幂次采样后，统计对齐到 2^k 网格的相邻行/列梯度 ÷ 块内梯度。
+     * 降采样解码参数：长边缩到 256~512 即可保留混淆图的 2^k 块边界特征
+     * （实测混淆图比值仍约 3.0，自然照片 ≤1.5），像素数比 512~1024 再少 4 倍。
+     */
+    private fun sampleOptions(w: Int, h: Int): BitmapFactory.Options {
+        var sample = 1
+        val maxDim = maxOf(w, h)
+        while (maxDim / (sample * 2) >= 256) sample *= 2
+        return BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.RGB_565
+            inDither = false
+            inScaled = false
+        }
+    }
+
+    /**
+     * 降采样初筛（文件版，用于隐私相册/云端详情）：按 2 的幂次采样后，
+     * 统计对齐到 2^k 网格的相邻行/列梯度 ÷ 块内梯度。
      * 混淆图的 Gilbert 曲线按块递归，块边界会出现明显对齐跳变；自然照片该比值接近 1。
      */
     private fun sampledLooksObfuscated(open: () -> InputStream?): Boolean {
@@ -465,15 +521,9 @@ object ImageObfuscator {
         val w = bounds.outWidth
         val h = bounds.outHeight
         if (w < 16 || h < 16) return false
-        var sample = 1
-        val maxDim = maxOf(w, h)
-        while (maxDim / (sample * 2) >= 512) sample *= 2
-        val opts = BitmapFactory.Options().apply {
-            inSampleSize = sample
-            inPreferredConfig = Bitmap.Config.RGB_565
-        }
-        val sampled = runCatching { open()?.use { BitmapFactory.decodeStream(it, null, opts) } }.getOrNull()
-            ?: return false
+        val sampled = runCatching {
+            open()?.use { BitmapFactory.decodeStream(it, null, sampleOptions(w, h)) }
+        }.getOrNull() ?: return false
         return try {
             blockinessScore(sampled) > PREFILTER_BLOCKINESS
         } finally {
@@ -486,35 +536,66 @@ object ImageObfuscator {
         val w = bitmap.width
         val h = bitmap.height
         if (w < 16 || h < 16) return 0f
-        val pixels = IntArray(w * h)
-        bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+        val px = IntArray(w * h)
+        bitmap.getPixels(px, 0, w, 0, 0, w, h)
+        // 原地转成亮度，后续只读亮度值
+        for (i in px.indices) px[i] = lumaOf(px[i])
+
+        // 水平方向一次遍历：总梯度 + 2/4/8 尺度边界梯度同时累计
+        var totalH = 0L
+        var b2h = 0L
+        var b4h = 0L
+        var b8h = 0L
+        for (y in 0 until h) {
+            val row = y * w
+            var prev = px[row]
+            for (x in 1 until w) {
+                val cur = px[row + x]
+                val d = if (cur >= prev) cur - prev else prev - cur
+                prev = cur
+                totalH += d
+                if ((x and 1) == 0) b2h += d
+                if ((x and 3) == 0) b4h += d
+                if ((x and 7) == 0) b8h += d
+            }
+        }
+        // 垂直方向：每行先算整行梯度，再按行号归到各尺度边界
+        var totalV = 0L
+        var b2v = 0L
+        var b4v = 0L
+        var b8v = 0L
+        for (y in 1 until h) {
+            val row = y * w
+            val prevRow = row - w
+            var rowSum = 0L
+            for (x in 0 until w) {
+                val diff = px[row + x] - px[prevRow + x]
+                rowSum += if (diff >= 0) diff else -diff
+            }
+            totalV += rowSum
+            if ((y and 1) == 0) b2v += rowSum
+            if ((y and 3) == 0) b4v += rowSum
+            if ((y and 7) == 0) b8v += rowSum
+        }
+
+        val hPairs = h.toLong() * (w - 1)
+        val vPairs = (h - 1).toLong() * w
         var best = 0f
         for (s in BLOCK_SCALES) {
-            // 水平相邻列：边界在 x 为 s 的倍数处
-            var hb = 0L; var hbc = 0L; var hi = 0L; var hic = 0L
-            for (y in 0 until h) {
-                val row = y * w
-                var prev = lumaOf(pixels[row])
-                for (x in 1 until w) {
-                    val cur = lumaOf(pixels[row + x])
-                    val d = abs(cur - prev).toLong()
-                    prev = cur
-                    if (x % s == 0) { hb += d; hbc++ } else { hi += d; hic++ }
-                }
+            val hBoundaryCount = (w - 1) / s * h.toLong()
+            val vBoundaryCount = (h - 1) / s * w.toLong()
+            val hb = when (s) {
+                2 -> b2h
+                4 -> b4h
+                else -> b8h
             }
-            best = maxOf(best, boundaryRatio(hb, hbc, hi, hic))
-            // 垂直相邻行：边界在 y 为 s 的倍数处
-            var vb = 0L; var vbc = 0L; var vi = 0L; var vic = 0L
-            for (y in 1 until h) {
-                val row = y * w
-                val prevRow = row - w
-                val boundary = y % s == 0
-                for (x in 0 until w) {
-                    val d = abs(lumaOf(pixels[row + x]) - lumaOf(pixels[prevRow + x])).toLong()
-                    if (boundary) { vb += d; vbc++ } else { vi += d; vic++ }
-                }
+            val vb = when (s) {
+                2 -> b2v
+                4 -> b4v
+                else -> b8v
             }
-            best = maxOf(best, boundaryRatio(vb, vbc, vi, vic))
+            best = maxOf(best, boundaryRatio(hb, hBoundaryCount, totalH - hb, hPairs - hBoundaryCount))
+            best = maxOf(best, boundaryRatio(vb, vBoundaryCount, totalV - vb, vPairs - vBoundaryCount))
         }
         return best
     }

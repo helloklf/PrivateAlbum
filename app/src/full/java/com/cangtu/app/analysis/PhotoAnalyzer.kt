@@ -81,7 +81,14 @@ class AnalyzerWorker internal constructor(
     suspend fun analyze(resolver: ContentResolver, item: MediaItem): AnalysisResult {
         // 扫描时顺便识别是否为混淆图：元数据标记或像素特征命中时，用解混淆后的内容做分类
         val check = withContext(Dispatchers.IO) {
-            ImageObfuscator.detectObfuscated(resolver, item.uri, restore = true)
+            ImageObfuscator.detectObfuscated(
+                resolver,
+                item.uri,
+                restore = true,
+                widthHint = item.width,
+                heightHint = item.height,
+                filePath = item.dataPath,
+            )
         }
         val restored = check.restored
         val bitmap = withContext(Dispatchers.IO) {

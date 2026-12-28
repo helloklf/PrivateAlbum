@@ -3,6 +3,7 @@ package com.cangtu.app.analysis
 import android.content.Context
 import android.os.SystemClock
 import android.util.Log
+import com.cangtu.app.AppFeatures
 import com.cangtu.app.data.MediaItem
 import com.cangtu.app.data.MediaStoreScanner
 import com.cangtu.app.data.PhotoCategory
@@ -96,6 +97,8 @@ class AnalysisManager(
 
         val total = todo.size
         val workers = workerCount()
+        // lite 版单张处理很快，攒更大批次落库减少 Room 整表刷新与界面重组
+        val batchSize = if (AppFeatures.HAS_RECOGNITION_ENGINE) FULL_BATCH_SIZE else LITE_BATCH_SIZE
         val done = AtomicInteger(0)
         val failed = AtomicInteger(0)
         val startedAt = SystemClock.elapsedRealtime()
@@ -108,7 +111,7 @@ class AnalysisManager(
                     launch(Dispatchers.Default) {
                         val worker = analyzer.newWorker()
                         // 攒批写入：减少对照片表的频繁失效通知（每次失效都会让界面整表重查一次）
-                        val pending = ArrayList<PhotoEntity>(BATCH_SIZE)
+                        val pending = ArrayList<PhotoEntity>(batchSize)
                         suspend fun flush() {
                             if (pending.isEmpty()) return
                             try {
@@ -132,7 +135,7 @@ class AnalysisManager(
                                 // 文件没变化时保留之前的人工校正
                                 val old = existing[item.id]?.takeIf { it.signature == item.signature }
                                 pending += item.toEntity(result, old?.userLabel, old?.userLabelAt)
-                                if (pending.size >= BATCH_SIZE) flush()
+                                if (pending.size >= batchSize) flush()
 
                                 val d = done.incrementAndGet()
                                 if (result.error != null) failed.incrementAndGet()
@@ -181,7 +184,8 @@ class AnalysisManager(
 
     companion object {
         private const val TAG = "CangTu"
-        private const val BATCH_SIZE = 10
+        private const val FULL_BATCH_SIZE = 10
+        private const val LITE_BATCH_SIZE = 50
         /** 进度界面刷新间隔（张）：高速扫描时降低界面重组频率 */
         private const val PROGRESS_STEP = 50
     }

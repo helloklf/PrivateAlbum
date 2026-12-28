@@ -25,7 +25,14 @@ class AnalyzerWorker internal constructor() : AutoCloseable {
 
     suspend fun analyze(resolver: ContentResolver, item: MediaItem): AnalysisResult {
         val obfuscated = withContext(Dispatchers.IO) {
-            ImageObfuscator.detectObfuscated(resolver, item.uri, restore = false).obfuscated
+            ImageObfuscator.detectObfuscated(
+                resolver,
+                item.uri,
+                restore = false,
+                widthHint = item.width,
+                heightHint = item.height,
+                filePath = item.dataPath,
+            ).obfuscated
         }
         val aspectRatio = if (item.height > 0) item.width.toFloat() / item.height else 0f
         return AnalysisResult(

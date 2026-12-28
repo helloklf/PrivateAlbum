@@ -17,6 +17,8 @@ data class MediaItem(
     val size: Long,
     val width: Int,
     val height: Int,
+    /** 媒体库里的实际文件路径；扫描时直接打开文件可省掉每张一次 ContentResolver 跨进程调用 */
+    val dataPath: String? = null,
 ) {
     val signature: String get() = "$dateModified:$size:${width}x$height"
 
@@ -53,6 +55,8 @@ object MediaStoreScanner {
             MediaStore.Images.Media.SIZE,
             MediaStore.Images.Media.BUCKET_DISPLAY_NAME,
         )
+        @Suppress("DEPRECATION")
+        projection += MediaStore.Images.Media.DATA
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             projection += MediaStore.Images.Media.WIDTH
             projection += MediaStore.Images.Media.HEIGHT
@@ -85,6 +89,7 @@ object MediaStoreScanner {
             val bucketCol = c.getColumnIndex(MediaStore.Images.Media.BUCKET_DISPLAY_NAME)
             val widthCol = c.getColumnIndex("width")
             val heightCol = c.getColumnIndex("height")
+            val dataCol = c.getColumnIndex(MediaStore.Images.Media.DATA)
             val relPathCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 c.getColumnIndex(MediaStore.Images.Media.RELATIVE_PATH)
             } else {
@@ -112,6 +117,7 @@ object MediaStoreScanner {
                     size = size,
                     width = if (widthCol >= 0) c.getInt(widthCol) else 0,
                     height = if (heightCol >= 0) c.getInt(heightCol) else 0,
+                    dataPath = if (dataCol >= 0) c.getString(dataCol) else null,
                 )
             }
         }
