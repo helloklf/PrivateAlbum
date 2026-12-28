@@ -15,7 +15,9 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -29,20 +31,25 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -50,7 +57,9 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.VerticalDivider
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -64,11 +73,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.FileProvider
 import com.cangtu.app.data.QqChatImage
 import com.cangtu.app.data.QqChatImageLoader
 import com.cangtu.app.data.QqChatManager
@@ -76,6 +87,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /** QQ 聊天图片排序方式 */
 private enum class QqSort(val label: String, val defaultDescending: Boolean) {
@@ -498,7 +512,19 @@ fun QqChatImagesScreen(onBack: () -> Unit) {
         }
 
         viewing?.let { item ->
-            QqChatImageViewer(item = item, loader = loader, onClose = { viewing = null })
+            val index = sortedImages.indexOfFirst { it.path == item.path }
+            QqChatImageViewer(
+                item = item,
+                index = if (index >= 0) index else 0,
+                total = sortedImages.size,
+                loader = loader,
+                onClose = { viewing = null },
+                onDeleted = {
+                    images = images?.filterNot { it.path == item.path }
+                    selectedPaths = selectedPaths - item.path
+                    viewing = null
+                },
+            )
         }
     }
 
@@ -710,61 +736,378 @@ private fun QqChatCell(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun QqChatImageViewer(
     item: QqChatImage,
+    index: Int,
+    total: Int,
     loader: QqChatImageLoader,
     onClose: () -> Unit,
+    onDeleted: () -> Unit,
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val configuration = LocalConfiguration.current
+    val isLandscape = configuration.screenWidthDp > configuration.screenHeightDp
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
     var bitmap by remember(item.path) { mutableStateOf<Bitmap?>(null) }
     var obfuscated by remember(item.path) { mutableStateOf(loader.isObfuscated(item.path) == true) }
+    var mode by remember(item.path) { mutableStateOf<ObfuscateMode?>(null) }
+    var loading by remember(item.path) { mutableStateOf(true) }
+    var switching by remember(item.path) { mutableStateOf(false) }
     var failed by remember(item.path) { mutableStateOf(false) }
+    var exportFile by remember(item.path) { mutableStateOf<File?>(null) }
+    var actionBusy by remember(item.path) { mutableStateOf<String?>(null) }
+    var confirmDelete by remember(item.path) { mutableStateOf(false) }
+
     LaunchedEffect(item.path) {
         val bmp = loader.loadFull(item)
         if (bmp != null) {
             bitmap = bmp
-            obfuscated = loader.isObfuscated(item.path) == true
+            val recognized = loader.isObfuscated(item.path) == true
+            obfuscated = recognized
+            mode = if (recognized) ObfuscateMode.DEOBFUSCATE else null
         } else {
             failed = true
         }
+        loading = false
     }
-    Box(Modifier.fillMaxSize().background(Color.Black)) {
-        val bmp = bitmap
-        when {
-            bmp != null -> Image(
-                bitmap = bmp.asImageBitmap(),
-                contentDescription = item.name,
-                contentScale = ContentScale.Fit,
-                modifier = Modifier.fillMaxSize().statusBarsPadding().padding(vertical = 52.dp),
-            )
-            failed -> Text(
-                "无法读取该图片",
-                color = Color.White,
-                modifier = Modifier.align(Alignment.Center),
-            )
-            else -> CircularProgressIndicator(
-                color = Color.White,
-                modifier = Modifier.align(Alignment.Center),
-            )
+    DisposableEffect(item.path) {
+        onDispose { runCatching { exportFile?.delete() } }
+    }
+
+    fun switchMode(newMode: ObfuscateMode?) {
+        if (loading || switching) return
+        if (newMode == mode && bitmap != null) return
+        switching = true
+        mode = newMode
+        exportFile?.let { runCatching { it.delete() } }
+        exportFile = null
+        scope.launch {
+            val decode: Boolean? = when (newMode) {
+                ObfuscateMode.OBFUSCATE -> false
+                ObfuscateMode.DEOBFUSCATE -> true
+                null -> null
+            }
+            val bmp = withContext(Dispatchers.IO) { loader.loadFullTransformed(item, decode) }
+            if (bmp != null) {
+                bitmap = bmp
+                failed = false
+            } else {
+                failed = true
+            }
+            switching = false
         }
-        IconButton(
-            onClick = onClose,
-            modifier = Modifier.align(Alignment.TopStart).statusBarsPadding().padding(8.dp),
-        ) {
-            Icon(Icons.Filled.Close, contentDescription = "关闭", tint = Color.White)
+    }
+
+    fun withExport(block: suspend (File) -> Unit) {
+        if (actionBusy != null) return
+        scope.launch {
+            val cached = exportFile?.takeIf { it.exists() && it.length() > 0L }
+            val file = cached ?: run {
+                actionBusy = "正在准备图片…"
+                val dir = File(context.cacheDir, "qq_chat_export").apply { mkdirs() }
+                val out = File(dir, "qq_${System.nanoTime()}.jpg")
+                val decode: Boolean? = when (mode) {
+                    ObfuscateMode.OBFUSCATE -> false
+                    ObfuscateMode.DEOBFUSCATE -> true
+                    null -> null
+                }
+                val ok = withContext(Dispatchers.IO) { loader.exportJpegTransformed(item, out, decode) }
+                actionBusy = null
+                if (ok) {
+                    exportFile = out
+                    out
+                } else {
+                    runCatching { out.delete() }
+                    null
+                }
+            }
+            if (file == null) {
+                Toast.makeText(context, "导出图片失败", Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            runCatching { block(file) }.onFailure {
+                Toast.makeText(context, "操作失败：${it.message ?: "未知错误"}", Toast.LENGTH_SHORT).show()
+            }
         }
-        val caption = if (obfuscated) "${item.name} · 已识别为混淆图，已解混淆显示" else item.name
-        Text(
-            caption,
-            color = Color.White.copy(alpha = 0.85f),
-            style = MaterialTheme.typography.bodySmall,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
+    }
+
+    fun saveCurrent() {
+        withExport { file ->
+            actionBusy = "正在保存…"
+            val ok = saveImageToGallery(context, file, "QQ_${item.name}.jpg")
+            actionBusy = null
+            Toast.makeText(
+                context,
+                if (ok) "已保存到相册" else "保存失败",
+                Toast.LENGTH_SHORT,
+            ).show()
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onClose,
+        sheetState = sheetState,
+        sheetMaxWidth = configuration.screenWidthDp.dp,
+        dragHandle = {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .blockSheetSwipe()
+                    .padding(top = 6.dp, bottom = 4.dp),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.CenterStart)
+                        .padding(start = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    ObfuscateMenuButton(
+                        activeMode = mode,
+                        busy = switching,
+                        enabled = !loading && !switching,
+                        onSelect = { switchMode(it) },
+                        onShowOriginal = { switchMode(null) },
+                    )
+                    Text(
+                        text = if (item.width > 0 && item.height > 0) "${item.width} × ${item.height}" else "",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(start = 2.dp),
+                    )
+                }
+                if (total > 1) {
+                    Text(
+                        "${index + 1} / $total",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .align(Alignment.CenterEnd)
+                            .padding(end = 20.dp),
+                    )
+                }
+            }
+        },
+    ) {
+        Box(
             modifier = Modifier
-                .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .background(Color.Black.copy(alpha = 0.45f))
-                .padding(horizontal = 16.dp, vertical = 10.dp),
+                .fillMaxHeight(0.90f)
+                .blockSheetSwipe(),
+        ) {
+            val imageContent: @Composable (Modifier) -> Unit = { modifier ->
+                Box(
+                    modifier = modifier
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    val bmp = bitmap
+                    when {
+                        bmp != null -> Image(
+                            bitmap = bmp.asImageBitmap(),
+                            contentDescription = item.name,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                        failed -> Text(
+                            "无法读取该图片",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        else -> CircularProgressIndicator()
+                    }
+                    if (switching || actionBusy != null) {
+                        Box(
+                            Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.25f)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+                        }
+                    }
+                }
+            }
+            val infoContent: @Composable () -> Unit = {
+                Column {
+                    Text(
+                        item.name,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        "大小：${formatQqSize(item.size)} · 修改时间：${formatQqTime(item.modifiedMs)}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    if (obfuscated) {
+                        Text(
+                            "已识别为混淆图，可在左上角切换解混淆 / 原图",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                    Text(
+                        "位置：${item.path}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val btnPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp)
+                        FilledTonalButton(
+                            onClick = {
+                                withExport { file -> setFileAsWallpaper(context, file) }
+                            },
+                            enabled = actionBusy == null,
+                            contentPadding = btnPadding,
+                            modifier = Modifier.height(36.dp),
+                        ) {
+                            Text("设为壁纸", style = MaterialTheme.typography.labelLarge)
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        OutlinedButton(
+                            onClick = {
+                                withExport { file ->
+                                    val uri = FileProvider.getUriForFile(
+                                        context,
+                                        context.packageName + ".fileprovider",
+                                        file,
+                                    )
+                                    sharePhoto(context, uri.toString())
+                                }
+                            },
+                            enabled = actionBusy == null,
+                            contentPadding = btnPadding,
+                            modifier = Modifier.height(36.dp),
+                        ) {
+                            Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("分享", style = MaterialTheme.typography.labelLarge)
+                        }
+                        Spacer(Modifier.weight(1f))
+                        TextButton(
+                            onClick = { saveCurrent() },
+                            enabled = actionBusy == null,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                        ) {
+                            Text(
+                                "保存",
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                        TextButton(
+                            onClick = { confirmDelete = true },
+                            enabled = actionBusy == null,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                        ) {
+                            Text(
+                                "删除",
+                                color = MaterialTheme.colorScheme.error,
+                                fontWeight = FontWeight.SemiBold,
+                            )
+                        }
+                    }
+                }
+            }
+            if (isLandscape) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 20.dp)
+                        .padding(bottom = 10.dp),
+                ) {
+                    imageContent(
+                        Modifier
+                            .weight(1.15f)
+                            .fillMaxHeight()
+                            .padding(bottom = 6.dp),
+                    )
+                    Spacer(Modifier.width(16.dp))
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .verticalScroll(rememberScrollState()),
+                    ) {
+                        infoContent()
+                        Spacer(Modifier.height(4.dp))
+                    }
+                }
+            } else {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 20.dp)
+                        .padding(bottom = 20.dp),
+                ) {
+                    imageContent(
+                        Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                            .padding(bottom = 8.dp),
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    infoContent()
+                }
+            }
+        }
+    }
+
+    if (confirmDelete) {
+        AlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            title = { Text("删除这张 QQ 图片？") },
+            text = { Text("将从 QQ 的聊天图片缓存目录永久删除该文件，聊天记录里对应图片可能无法再查看，且无法恢复。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmDelete = false
+                    if (actionBusy != null) return@TextButton
+                    scope.launch {
+                        actionBusy = "正在删除…"
+                        val deleted = withContext(Dispatchers.IO) {
+                            QqChatManager.deleteFiles(listOf(item.path))
+                        }
+                        actionBusy = null
+                        if (item.path in deleted) {
+                            loader.evict(item.path)
+                            exportFile?.let { runCatching { it.delete() } }
+                            exportFile = null
+                            Toast.makeText(context, "已删除", Toast.LENGTH_SHORT).show()
+                            onDeleted()
+                        } else {
+                            Toast.makeText(context, "删除失败", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }) {
+                    Text("删除", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDelete = false }) { Text("取消") }
+            },
         )
     }
 }
+
+private fun formatQqSize(bytes: Long): String = when {
+    bytes <= 0L -> "未知"
+    bytes >= 1024L * 1024L -> "%.1f MB".format(bytes / 1024.0 / 1024.0)
+    bytes >= 1024L -> "%.1f KB".format(bytes / 1024.0)
+    else -> "$bytes B"
+}
+
+private fun formatQqTime(millis: Long): String =
+    if (millis <= 0L) "未知"
+    else SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(millis))

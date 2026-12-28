@@ -204,6 +204,59 @@ class QqChatImageLoader(context: Context) {
         }
     }
 
+    /**
+     * 按指定方向重新加载大图：decode=null 看原图（不处理），true 解混淆，false 混淆。
+     * 用于详情弹窗左上角混淆/解混淆菜单切换。
+     */
+    suspend fun loadFullTransformed(item: QqChatImage, decode: Boolean?): Bitmap? = withContext(Dispatchers.IO) {
+        val key = md5(item.path)
+        val tmp = File(workDir, key + "_trans")
+        if (!copyMutex.withLock { QqChatManager.copyToLocal(item.path, tmp) }) return@withContext null
+        try {
+            if (decode == null) {
+                decodeScaled(tmp, FULL_MAX_SIDE)
+            } else {
+                val source = ImageObfuscator.decodeBitmap(tmp) ?: return@withContext null
+                val transformed = try {
+                    ImageObfuscator.transformBitmap(source, decode = decode)
+                } finally {
+                    source.recycle()
+                }
+                scaleBitmapToMax(transformed, FULL_MAX_SIDE)
+            }
+        } finally {
+            runCatching { tmp.delete() }
+        }
+    }
+
+    /** 按指定方向导出 JPEG：decode=null 保留原图画面，true 解混淆，false 混淆 */
+    suspend fun exportJpegTransformed(item: QqChatImage, outFile: File, decode: Boolean?): Boolean =
+        withContext(Dispatchers.IO) {
+            val key = md5(item.path)
+            val tmp = File(workDir, key + "_export_trans")
+            if (!copyMutex.withLock { QqChatManager.copyToLocal(item.path, tmp) }) return@withContext false
+            var bmp: Bitmap? = null
+            try {
+                bmp = if (decode == null) {
+                    decodeScaled(tmp, EXPORT_MAX_SIDE) ?: return@withContext false
+                } else {
+                    val source = ImageObfuscator.decodeBitmap(tmp) ?: return@withContext false
+                    try {
+                        ImageObfuscator.transformBitmap(source, decode = decode)
+                    } finally {
+                        source.recycle()
+                    }
+                }
+                outFile.parentFile?.mkdirs()
+                runCatching {
+                    outFile.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 92, it) }
+                }.getOrDefault(false)
+            } finally {
+                bmp?.recycle()
+                runCatching { tmp.delete() }
+            }
+        }
+
     /** 导出为 JPEG 文件（用于保存到系统相册）：混淆图导出解混淆后的画面 */
     suspend fun exportJpeg(item: QqChatImage, outFile: File): Boolean = withContext(Dispatchers.IO) {
         val key = md5(item.path)
