@@ -288,8 +288,8 @@ internal fun SaveToGalleryButton(
         modifier = modifier
             .size(30.dp)
             .clip(CircleShape)
-            .background(MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.95f))
-            .border(1.dp, MaterialTheme.colorScheme.outline, CircleShape)
+            .background(MaterialTheme.colorScheme.primary)
+            .border(1.dp, MaterialTheme.colorScheme.primary, CircleShape)
             .clickable(enabled = !saving) {
                 if (saving) return@clickable
                 saving = true
@@ -310,12 +310,12 @@ internal fun SaveToGalleryButton(
             CircularProgressIndicator(
                 modifier = Modifier.size(15.dp),
                 strokeWidth = 1.6.dp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = MaterialTheme.colorScheme.onPrimary,
             )
         } else {
             DownloadGlyph(
                 modifier = Modifier.size(19.dp),
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                tint = MaterialTheme.colorScheme.onPrimary,
             )
         }
     }
