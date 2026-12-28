@@ -24,15 +24,20 @@ class PhotoAnalyzer(context: Context) : AutoCloseable {
 class AnalyzerWorker internal constructor() : AutoCloseable {
 
     suspend fun analyze(resolver: ContentResolver, item: MediaItem): AnalysisResult {
-        val obfuscated = withContext(Dispatchers.IO) {
-            ImageObfuscator.detectObfuscated(
-                resolver,
-                item.uri,
-                restore = false,
-                widthHint = item.width,
-                heightHint = item.height,
-                filePath = item.dataPath,
-            ).obfuscated
+        // 带拍摄时间/GPS 的照片通常是相机原片（混淆工具会抹掉这些元数据），跳过像素解码检测
+        val obfuscated = if (item.looksLikeCameraOriginal) {
+            false
+        } else {
+            withContext(Dispatchers.IO) {
+                ImageObfuscator.detectObfuscated(
+                    resolver,
+                    item.uri,
+                    restore = false,
+                    widthHint = item.width,
+                    heightHint = item.height,
+                    filePath = item.dataPath,
+                ).obfuscated
+            }
         }
         val aspectRatio = if (item.height > 0) item.width.toFloat() / item.height else 0f
         return AnalysisResult(

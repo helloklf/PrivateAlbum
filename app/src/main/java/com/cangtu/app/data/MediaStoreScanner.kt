@@ -19,7 +19,15 @@ data class MediaItem(
     val height: Int,
     /** 媒体库里的实际文件路径；扫描时直接打开文件可省掉每张一次 ContentResolver 跨进程调用 */
     val dataPath: String? = null,
+    /** 媒体库索引的 GPS 坐标；没有则为 null */
+    val latitude: Double? = null,
+    val longitude: Double? = null,
 ) {
+    /** 是否像相机原片：带拍摄时间或 GPS 位置（混淆工具输出会抹掉这些元数据） */
+    val looksLikeCameraOriginal: Boolean
+        get() = dateTaken > 0L || (
+            latitude != null && longitude != null && !(latitude == 0.0 && longitude == 0.0)
+            )
     val signature: String get() = "$dateModified:$size:${width}x$height"
 
     /** 从文件名 / 相册名 / 分辨率看像手机截图（含微信、微博、QQ 转存后重新压缩过的截图） */
@@ -54,6 +62,8 @@ object MediaStoreScanner {
             MediaStore.Images.Media.DATE_TAKEN,
             MediaStore.Images.Media.SIZE,
             MediaStore.Images.Media.BUCKET_DISPLAY_NAME,
+            MediaStore.Images.Media.LATITUDE,
+            MediaStore.Images.Media.LONGITUDE,
         )
         @Suppress("DEPRECATION")
         projection += MediaStore.Images.Media.DATA
@@ -90,6 +100,8 @@ object MediaStoreScanner {
             val widthCol = c.getColumnIndex("width")
             val heightCol = c.getColumnIndex("height")
             val dataCol = c.getColumnIndex(MediaStore.Images.Media.DATA)
+            val latCol = c.getColumnIndex(MediaStore.Images.Media.LATITUDE)
+            val lonCol = c.getColumnIndex(MediaStore.Images.Media.LONGITUDE)
             val relPathCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 c.getColumnIndex(MediaStore.Images.Media.RELATIVE_PATH)
             } else {
@@ -118,6 +130,8 @@ object MediaStoreScanner {
                     width = if (widthCol >= 0) c.getInt(widthCol) else 0,
                     height = if (heightCol >= 0) c.getInt(heightCol) else 0,
                     dataPath = if (dataCol >= 0) c.getString(dataCol) else null,
+                    latitude = if (latCol >= 0 && !c.isNull(latCol)) c.getDouble(latCol) else null,
+                    longitude = if (lonCol >= 0 && !c.isNull(lonCol)) c.getDouble(lonCol) else null,
                 )
             }
         }

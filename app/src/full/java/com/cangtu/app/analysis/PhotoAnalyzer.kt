@@ -79,16 +79,20 @@ class AnalyzerWorker internal constructor(
     private val textRecognizer = TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
 
     suspend fun analyze(resolver: ContentResolver, item: MediaItem): AnalysisResult {
-        // 扫描时顺便识别是否为混淆图：元数据标记或像素特征命中时，用解混淆后的内容做分类
-        val check = withContext(Dispatchers.IO) {
-            ImageObfuscator.detectObfuscated(
-                resolver,
-                item.uri,
-                restore = true,
-                widthHint = item.width,
-                heightHint = item.height,
-                filePath = item.dataPath,
-            )
+        // 扫描时顺便识别是否为混淆图：带拍摄时间/GPS 的相机原片跳过像素检测，其余走元数据标记/像素特征
+        val check = if (item.looksLikeCameraOriginal) {
+            ImageObfuscator.ObfuscationResult(false)
+        } else {
+            withContext(Dispatchers.IO) {
+                ImageObfuscator.detectObfuscated(
+                    resolver,
+                    item.uri,
+                    restore = true,
+                    widthHint = item.width,
+                    heightHint = item.height,
+                    filePath = item.dataPath,
+                )
+            }
         }
         val restored = check.restored
         val bitmap = withContext(Dispatchers.IO) {
