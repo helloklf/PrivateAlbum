@@ -582,31 +582,44 @@ object ImageObfuscator {
         return maxOf(bestDimRatio(colDiff, w), bestDimRatio(rowDiff, h))
     }
 
-    /** 以 dim 折半的尺度统计边界位置均值 / 块内均值（边界线至少 3 条才计入，避免个别内容边缘误判） */
+    /**
+     * 按 dim 等分 2^k 份的尺度统计边界位置均值 / 块内均值（边界线至少 3 条才计入，避免个别内容边缘误判）。
+     * 尺寸不能被 2^k 整除时（如 1066×1783），递归分块的边界落在等分点取整后的位置，
+     * 而不是固定步长的整数倍；因此每档等分同时尝试向下取整 / 四舍五入 / 向上取整三组边界位置。
+     */
     private fun bestDimRatio(diff: LongArray, dim: Int): Float {
         var total = 0L
         for (i in 1 until dim) total += diff[i]
         if (total <= 0L) return 0f
         var best = 0f
-        var s = dim / 2
-        while (s >= 2) {
-            var boundarySum = 0L
-            var boundaryCount = 0
-            var pos = s
-            while (pos < dim) {
-                boundarySum += diff[pos]
-                boundaryCount++
-                pos += s
-            }
-            if (boundaryCount >= 3) {
-                val innerSum = total - boundarySum
-                val innerCount = (dim - 1) - boundaryCount
-                if (innerCount > 0 && innerSum > 0L) {
-                    val ratio = (boundarySum.toDouble() / boundaryCount) / (innerSum.toDouble() / innerCount)
-                    if (ratio > best) best = ratio.toFloat()
+        var parts = 2
+        while (parts <= dim / 2) {
+            // 0 = 向下取整，1 = 四舍五入，2 = 向上取整
+            for (mode in 0..2) {
+                var boundarySum = 0L
+                var boundaryCount = 0
+                for (k in 1 until parts) {
+                    val scaled = k * dim
+                    val pos = when (mode) {
+                        0 -> scaled / parts
+                        1 -> (scaled + parts / 2) / parts
+                        else -> (scaled + parts - 1) / parts
+                    }
+                    if (pos in 1 until dim) {
+                        boundarySum += diff[pos]
+                        boundaryCount++
+                    }
+                }
+                if (boundaryCount >= 3) {
+                    val innerSum = total - boundarySum
+                    val innerCount = (dim - 1) - boundaryCount
+                    if (innerCount > 0 && innerSum > 0L) {
+                        val ratio = (boundarySum.toDouble() / boundaryCount) / (innerSum.toDouble() / innerCount)
+                        if (ratio > best) best = ratio.toFloat()
+                    }
                 }
             }
-            s /= 2
+            parts *= 2
         }
         return best
     }

@@ -554,7 +554,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
                                 if (menuTransition.currentState || menuTransition.targetState) {
                                     val density = LocalDensity.current
                                     val menuWidth = (LocalConfiguration.current.screenWidthDp.dp - 24.dp)
-                                        .coerceAtMost(380.dp)
+                                        .coerceAtMost(320.dp)
                                     Popup(
                                         alignment = Alignment.TopEnd,
                                         offset = IntOffset(0, with(density) { 46.dp.roundToPx() }),
@@ -708,12 +708,12 @@ fun AlbumScreen(vm: AlbumViewModel) {
                                                         MenuRescanButton(
                                                             busy = progress.isBusy,
                                                             hasEngine = true,
-                                                            modifier = Modifier.width(88.dp),
+                                                            modifier = Modifier.width(76.dp),
                                                             onClick = onRescan,
                                                         )
                                                         MenuCleanupButton(
                                                             enabled = !opProgress.active,
-                                                            modifier = Modifier.width(88.dp),
+                                                            modifier = Modifier.width(76.dp),
                                                             onClick = onCleanup,
                                                         )
                                                         MenuStrictToggle(
@@ -1211,9 +1211,9 @@ private fun MenuStrictToggle(
         ),
     ) {
         Row(
-            modifier = Modifier.fillMaxSize().padding(start = 10.dp, end = 4.dp),
+            modifier = Modifier.fillMaxSize().padding(start = 8.dp, end = 0.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(

@@ -4,6 +4,39 @@
 
 > 本项目为个人自用 / 学习交流项目，与任何云盘服务商官方无关，不提供任何数据恢复或云服务可用性保证。
 
+## 界面预览
+
+<table>
+  <tr>
+    <td align="center" width="33%">
+      <img src="screenshots/1.jpg" width="100%" alt="功能菜单" /><br />
+      <sub>功能菜单：隐私相册、回收站、QQ / 微信 / 公众号图片</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="screenshots/2.jpg" width="100%" alt="混淆图识别与解混淆" /><br />
+      <sub>混淆图自动识别与一键解混淆</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="screenshots/3.jpg" width="100%" alt="本地离线分类" /><br />
+      <sub>本地离线分类，展示模型判断依据</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="33%">
+      <img src="screenshots/4.jpg" width="100%" alt="微信公众号图片" /><br />
+      <sub>微信公众号文章图片提取（需 ROOT）</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="screenshots/5.jpg" width="100%" alt="中移云盘备份" /><br />
+      <sub>中移云盘备份与双向同步</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="screenshots/6.jpg" width="100%" alt="隐私相册筛选" /><br />
+      <sub>隐私相册：本地 / 云端状态筛选</sub>
+    </td>
+  </tr>
+</table>
+
 ## 功能
 
 ### 本地分类
