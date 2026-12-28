@@ -11,6 +11,7 @@ import com.cangtu.app.data.AppDatabase
 import com.cangtu.app.data.ShizukuHelper
 import com.cangtu.app.ui.MediaThumbFetcher
 import com.cangtu.app.ui.MediaThumbKeyer
+import com.topjohnwu.superuser.Shell
 import java.io.File
 
 class CangTuApp : Application(), ImageLoaderFactory {
@@ -24,6 +25,11 @@ class CangTuApp : Application(), ImageLoaderFactory {
 
     override fun onCreate() {
         super.onCreate()
+        // KernelSU 的 root shell 默认继承 App 自己的挂载命名空间，看不到其它应用的 /data/data 目录
+        // （如微信 WebView 缓存）；强制使用全局挂载命名空间（等价 su -M）才能正常读取。
+        Shell.setDefaultBuilder(
+            Shell.Builder.create().setFlags(Shell.FLAG_MOUNT_MASTER),
+        )
         // 模型/字段变更时直接重建缓存表（分析结果可重新生成）
         database = Room.databaseBuilder(this, AppDatabase::class.java, "cangtu.db")
             .addMigrations(
