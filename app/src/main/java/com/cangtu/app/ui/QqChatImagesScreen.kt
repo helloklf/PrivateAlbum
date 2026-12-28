@@ -333,7 +333,7 @@ fun QqChatImagesScreen(
                                 imgCount == 0 -> "未找到图片"
                                 shapeFilter != ShapeFilter.ALL || sizeFilter != SizeFilter.ALL ->
                                     "筛选 ${filteredImages.size} / 共 $imgCount 张"
-                                else -> "共 $imgCount 张 · 原图 + 聊天图"
+                                else -> "共 $imgCount 张"
                             }
                             Text(
                                 subtitle,

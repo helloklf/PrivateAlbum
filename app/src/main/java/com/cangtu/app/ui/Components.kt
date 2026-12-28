@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -815,8 +816,9 @@ private fun SortChoiceChip(
 fun MenuLockIcon(
     modifier: Modifier = Modifier,
     tint: Color = LocalContentColor.current,
+    iconSize: Dp = 20.dp,
 ) {
-    Canvas(modifier.size(20.dp)) {
+    Canvas(modifier.size(iconSize)) {
         val s = size.width / 24f
         val stroke = 2.0f * s
         val style = Stroke(width = stroke, cap = StrokeCap.Round, join = StrokeJoin.Round)
@@ -851,8 +853,9 @@ fun MenuLockIcon(
 fun MenuTrashIcon(
     modifier: Modifier = Modifier,
     tint: Color = LocalContentColor.current,
+    iconSize: Dp = 20.dp,
 ) {
-    Canvas(modifier.size(20.dp)) {
+    Canvas(modifier.size(iconSize)) {
         val s = size.width / 24f
         val stroke = 2.0f * s
         val style = Stroke(width = stroke, cap = StrokeCap.Round, join = StrokeJoin.Round)
@@ -880,30 +883,135 @@ fun MenuTrashIcon(
     }
 }
 
-/** 设置菜单「回收空间」图标：斜放的扫把（线宽与菜单里其它线性图标一致） */
+/** 设置菜单「回收空间」图标：抽象扫把（斜手柄 + 简洁梯形扫把头，不画毛刷细节） */
 @Composable
 fun MenuBroomIcon(
     modifier: Modifier = Modifier,
     tint: Color = LocalContentColor.current,
 ) {
-    Canvas(modifier.size(20.dp)) {
+    Canvas(modifier.size(24.dp)) {
         val s = size.width / 24f
-        val stroke = 2.0f * s
+        val stroke = 2.4f * s
         val style = Stroke(width = stroke, cap = StrokeCap.Round, join = StrokeJoin.Round)
-        // 手柄：右上 → 左下，末端落在扫把头绑扎边中点
-        drawLine(tint, Offset(19.5f * s, 4.5f * s), Offset(12.8f * s, 11.2f * s), strokeWidth = stroke, cap = StrokeCap.Round)
-        // 扫把头：从绑扎处向下左方展开的梯形
+        // 手柄：右上 → 左下
+        drawLine(tint, Offset(19.8f * s, 4.6f * s), Offset(13.4f * s, 11.0f * s), strokeWidth = stroke, cap = StrokeCap.Round)
+        // 扫把头：简洁梯形，不加毛刷细节，线条更粗、整体略大
         val head = Path().apply {
-            moveTo(11.3f * s, 9.7f * s)
-            lineTo(14.3f * s, 12.7f * s)
-            lineTo(10.2f * s, 20.8f * s)
-            lineTo(3.6f * s, 14.2f * s)
+            moveTo(11.8f * s, 9.2f * s)
+            lineTo(15.2f * s, 12.6f * s)
+            lineTo(11.2f * s, 20.4f * s)
+            lineTo(3.8f * s, 13.0f * s)
             close()
         }
         drawPath(head, tint, style = style)
-        // 扫把毛内部的两根分缝短线
-        drawLine(tint, Offset(10.3f * s, 11.3f * s), Offset(7.2f * s, 16.2f * s), strokeWidth = 1.4f * s, cap = StrokeCap.Round)
-        drawLine(tint, Offset(12.2f * s, 13.2f * s), Offset(9.1f * s, 18.1f * s), strokeWidth = 1.4f * s, cap = StrokeCap.Round)
+    }
+}
+
+/** 设置菜单「QQ图片」图标：抽象企鹅（蛋形身体 + 眼睛 + 小嘴） */
+@Composable
+fun MenuQqIcon(
+    modifier: Modifier = Modifier,
+    tint: Color = LocalContentColor.current,
+) {
+    Canvas(modifier.size(24.dp)) {
+        val s = size.width / 24f
+        val stroke = 2.0f * s
+        val style = Stroke(width = stroke, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        // 企鹅身体轮廓（头身一体）
+        val body = Path().apply {
+            moveTo(12f * s, 3.2f * s)
+            cubicTo(15.7f * s, 3.2f * s, 18.2f * s, 6.2f * s, 18.2f * s, 10.0f * s)
+            cubicTo(18.2f * s, 11.2f * s, 17.8f * s, 12.3f * s, 17.3f * s, 13.1f * s)
+            cubicTo(19.4f * s, 14.3f * s, 20.2f * s, 16.8f * s, 19.4f * s, 19.1f * s)
+            cubicTo(18.4f * s, 21.5f * s, 15.5f * s, 22.0f * s, 12f * s, 22.0f * s)
+            cubicTo(8.5f * s, 22.0f * s, 5.6f * s, 21.5f * s, 4.6f * s, 19.1f * s)
+            cubicTo(3.8f * s, 16.8f * s, 4.6f * s, 14.3f * s, 6.7f * s, 13.1f * s)
+            cubicTo(6.2f * s, 12.3f * s, 5.8f * s, 11.2f * s, 5.8f * s, 10.0f * s)
+            cubicTo(5.8f * s, 6.2f * s, 8.3f * s, 3.2f * s, 12f * s, 3.2f * s)
+            close()
+        }
+        drawPath(body, tint, style = style)
+        // 眼睛
+        drawCircle(tint, radius = 0.9f * s, center = Offset(9.9f * s, 9.6f * s))
+        drawCircle(tint, radius = 0.9f * s, center = Offset(14.1f * s, 9.6f * s))
+        // 小嘴
+        val beak = Path().apply {
+            moveTo(10.8f * s, 11.2f * s)
+            lineTo(13.2f * s, 11.2f * s)
+            lineTo(12f * s, 13.0f * s)
+            close()
+        }
+        drawPath(beak, tint, style = Stroke(width = 1.5f * s, cap = StrokeCap.Round, join = StrokeJoin.Round))
+    }
+}
+
+/** 设置菜单「微信图片」图标：两个叠放的聊天气泡 */
+@Composable
+fun MenuWechatIcon(
+    modifier: Modifier = Modifier,
+    tint: Color = LocalContentColor.current,
+) {
+    val bg = MaterialTheme.colorScheme.surface
+    Canvas(modifier.size(24.dp)) {
+        val s = size.width / 24f
+        val stroke = 2.0f * s
+        val style = Stroke(width = stroke, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        // 后面的气泡（左上）及左下角尾巴
+        drawRoundRect(
+            color = tint,
+            topLeft = Offset(2.8f * s, 4.0f * s),
+            size = Size(13.0f * s, 10.0f * s),
+            cornerRadius = CornerRadius(4.8f * s, 4.8f * s),
+            style = style,
+        )
+        drawLine(tint, Offset(6.4f * s, 13.6f * s), Offset(5.0f * s, 16.5f * s), strokeWidth = stroke, cap = StrokeCap.Round)
+        drawLine(tint, Offset(5.0f * s, 16.5f * s), Offset(9.2f * s, 14.0f * s), strokeWidth = stroke, cap = StrokeCap.Round)
+        // 前面的气泡（右下）：先用卡片背景盖住后面气泡，再描边
+        drawRoundRect(
+            color = bg,
+            topLeft = Offset(9.2f * s, 9.2f * s),
+            size = Size(12.0f * s, 9.6f * s),
+            cornerRadius = CornerRadius(4.6f * s, 4.6f * s),
+        )
+        drawRoundRect(
+            color = tint,
+            topLeft = Offset(9.2f * s, 9.2f * s),
+            size = Size(12.0f * s, 9.6f * s),
+            cornerRadius = CornerRadius(4.6f * s, 4.6f * s),
+            style = style,
+        )
+        // 前面的尾巴（右下）
+        drawLine(tint, Offset(16.6f * s, 18.2f * s), Offset(18.4f * s, 20.8f * s), strokeWidth = stroke, cap = StrokeCap.Round)
+        drawLine(tint, Offset(18.4f * s, 20.8f * s), Offset(14.0f * s, 18.7f * s), strokeWidth = stroke, cap = StrokeCap.Round)
+    }
+}
+
+/** 设置菜单「微信公众号」图标：两片叶子 */
+@Composable
+fun MenuOfficialIcon(
+    modifier: Modifier = Modifier,
+    tint: Color = LocalContentColor.current,
+) {
+    Canvas(modifier.size(24.dp)) {
+        val s = size.width / 24f
+        val stroke = 2.0f * s
+        val style = Stroke(width = stroke, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        // 左叶：从底部中心向左上方展开
+        val leftLeaf = Path().apply {
+            moveTo(12f * s, 20f * s)
+            cubicTo(8.8f * s, 17.0f * s, 6.4f * s, 12.4f * s, 5.2f * s, 6.8f * s)
+            cubicTo(9.6f * s, 8.2f * s, 12.4f * s, 12.6f * s, 12f * s, 20f * s)
+            close()
+        }
+        drawPath(leftLeaf, tint, style = style)
+        // 右叶：与左叶对称，向右上方展开
+        val rightLeaf = Path().apply {
+            moveTo(12f * s, 20f * s)
+            cubicTo(15.2f * s, 17.0f * s, 17.6f * s, 12.4f * s, 18.8f * s, 6.8f * s)
+            cubicTo(14.4f * s, 8.2f * s, 11.6f * s, 12.6f * s, 12f * s, 20f * s)
+            close()
+        }
+        drawPath(rightLeaf, tint, style = style)
     }
 }
 

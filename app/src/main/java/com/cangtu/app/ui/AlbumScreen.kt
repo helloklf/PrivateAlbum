@@ -9,7 +9,15 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -52,8 +60,6 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.HorizontalDivider
@@ -92,17 +98,23 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupProperties
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
@@ -162,6 +174,8 @@ private val SelectedIdsSaver = listSaver<Set<Long>, Long>(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AlbumScreen(vm: AlbumViewModel) {
+    // 首页当前分组：提前放在子页面分支之前，进入隐私相册/回收站/聊天图片再返回后仍保留原分组
+    var selectedTab by rememberSaveable { mutableStateOf(0) }
     // 隐私相册 / 回收站页面
     var showPrivateAlbum by rememberSaveable { mutableStateOf(false) }
     if (showPrivateAlbum) {
@@ -207,6 +221,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
     }
 
     val context = LocalContext.current
+    val uriHandler = LocalUriHandler.current
     val photos by vm.photos.collectAsStateWithLifecycle()
     val progress by vm.progress.collectAsStateWithLifecycle()
     val opProgress by vm.opProgress.collectAsStateWithLifecycle()
@@ -239,7 +254,6 @@ fun AlbumScreen(vm: AlbumViewModel) {
 
     // 设置项"精准匹配"与首页排序方式都持久化保存在同一份 SharedPreferences 里
     val prefs = remember { context.getSharedPreferences("settings", android.content.Context.MODE_PRIVATE) }
-    var selectedTab by rememberSaveable { mutableStateOf(0) }
     var albumSortName by rememberSaveable {
         mutableStateOf(prefs.getString(KEY_ALBUM_SORT, AlbumSort.MODIFIED.name) ?: AlbumSort.MODIFIED.name)
     }
@@ -265,6 +279,9 @@ fun AlbumScreen(vm: AlbumViewModel) {
     var cleanupIds by remember { mutableStateOf<List<Long>>(emptyList()) }
     var cleanupBytes by remember { mutableStateOf(0L) }
     var showMenu by remember { mutableStateOf(false) }
+    // 菜单面板显示动画：从右上角设置按钮位置轻微缩放/下滑展开，关闭时淡出
+    val menuTransition = remember { MutableTransitionState(false) }
+    menuTransition.targetState = showMenu
     // 设置项"精准匹配"：更严格的分组——只有分组匹配度 100% 的照片留在原分组，其余归入"其它"；
     // 纯本地计算已有结果，不重新扫描。持久化保存。lite 版没有模型匹配度，始终关闭
     var strictGrouping by rememberSaveable {
@@ -534,171 +551,240 @@ fun AlbumScreen(vm: AlbumViewModel) {
                                 ) {
                                     Icon(Icons.Filled.Settings, contentDescription = "设置", modifier = Modifier.size(20.dp))
                                 }
-                                DropdownMenu(
-                                    expanded = showMenu,
-                                    onDismissRequest = { showMenu = false },
-                                    shape = RoundedCornerShape(18.dp),
-                                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                    tonalElevation = 0.dp,
-                                    shadowElevation = 10.dp,
-                                    modifier = Modifier.width(228.dp),
-                                ) {
-                                    MenuAction(
-                                        title = "隐私相册",
-                                        subtitle = "查看/恢复隐藏的图片",
-                                        icon = { MenuLockIcon() },
-                                        onClick = {
-                                            showMenu = false
-                                            showPrivateAlbum = true
-                                        },
-                                    )
-                                    HorizontalDivider(
-                                        modifier = Modifier.padding(horizontal = 16.dp),
-                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
-                                    )
-                                    MenuAction(
-                                        title = "回收站",
-                                        subtitle = "恢复或彻底删除照片",
-                                        icon = { MenuTrashIcon() },
-                                        onClick = {
-                                            showMenu = false
-                                            showRecycleBin = true
-                                        },
-                                    )
-                                    HorizontalDivider(
-                                        modifier = Modifier.padding(horizontal = 16.dp),
-                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
-                                    )
-                                    MenuAction(
-                                        title = "QQ聊天图片",
-                                        subtitle = "访问聊天记录需ROOT",
-                                        icon = { MenuChatIcon() },
-                                        onClick = {
-                                            showMenu = false
-                                            scope.launch {
-                                                val rootOk = withContext(Dispatchers.IO) { RootHelper.probeFresh() }
-                                                if (rootOk) {
-                                                    showQqChat = true
-                                                } else {
-                                                    Toast.makeText(context, "需要 root 权限才能查看 QQ 聊天图片", Toast.LENGTH_SHORT).show()
+                                if (menuTransition.currentState || menuTransition.targetState) {
+                                    val density = LocalDensity.current
+                                    val menuWidth = (LocalConfiguration.current.screenWidthDp.dp - 24.dp)
+                                        .coerceAtMost(380.dp)
+                                    Popup(
+                                        alignment = Alignment.TopEnd,
+                                        offset = IntOffset(0, with(density) { 46.dp.roundToPx() }),
+                                        onDismissRequest = { showMenu = false },
+                                        properties = PopupProperties(focusable = true),
+                                    ) {
+                                        androidx.compose.animation.AnimatedVisibility(
+                                            visibleState = menuTransition,
+                                            enter = fadeIn(tween(180)) +
+                                                scaleIn(
+                                                    initialScale = 0.8f,
+                                                    animationSpec = tween(260),
+                                                    transformOrigin = TransformOrigin(1f, 0f),
+                                                ) +
+                                                slideInVertically(animationSpec = tween(260)) { -it / 5 },
+                                            exit = fadeOut(tween(140)) +
+                                                scaleOut(
+                                                    targetScale = 0.92f,
+                                                    animationSpec = tween(160),
+                                                    transformOrigin = TransformOrigin(1f, 0f),
+                                                ),
+                                        ) {
+                                        Surface(
+                                            modifier = Modifier.width(menuWidth),
+                                            shape = RoundedCornerShape(24.dp),
+                                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                            shadowElevation = 10.dp,
+                                        ) {
+                                            Column(
+                                                modifier = Modifier.padding(12.dp),
+                                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                                            ) {
+                                                // 第一行：隐私相册 / 回收站
+                                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                                    MenuBigCard(
+                                                        title = "隐私相册",
+                                                        icon = { MenuLockIcon(iconSize = 24.dp) },
+                                                        modifier = Modifier.weight(1f),
+                                                        onClick = {
+                                                            showMenu = false
+                                                            showPrivateAlbum = true
+                                                        },
+                                                    )
+                                                    MenuBigCard(
+                                                        title = "回收站",
+                                                        icon = { MenuTrashIcon(iconSize = 24.dp) },
+                                                        modifier = Modifier.weight(1f),
+                                                        onClick = {
+                                                            showMenu = false
+                                                            showRecycleBin = true
+                                                        },
+                                                    )
                                                 }
-                                            }
-                                        },
-                                    )
-                                    HorizontalDivider(
-                                        modifier = Modifier.padding(horizontal = 16.dp),
-                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
-                                    )
-                                    MenuAction(
-                                        title = "微信聊天图片",
-                                        subtitle = "访问聊天记录需ROOT",
-                                        icon = { MenuChatIcon() },
-                                        onClick = {
-                                            showMenu = false
-                                            scope.launch {
-                                                val rootOk = withContext(Dispatchers.IO) { RootHelper.probeFresh() }
-                                                if (rootOk) {
-                                                    showWechatChat = true
-                                                } else {
-                                                    Toast.makeText(context, "需要 root 权限才能查看微信聊天图片", Toast.LENGTH_SHORT).show()
+                                                HorizontalDivider(
+                                                    modifier = Modifier.padding(horizontal = 4.dp),
+                                                    thickness = 1.dp,
+                                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f),
+                                                )
+                                                // 第二行：QQ / 微信 / 微信公众号
+                                                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                    Text(
+                                                        text = "应用数据(需ROOT)",
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        modifier = Modifier.padding(start = 4.dp),
+                                                    )
+                                                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                                    MenuRootCard(
+                                                        title = "QQ图片",
+                                                        icon = { MenuQqIcon() },
+                                                        modifier = Modifier.weight(1f),
+                                                        onClick = {
+                                                            showMenu = false
+                                                            scope.launch {
+                                                                val rootOk = withContext(Dispatchers.IO) { RootHelper.probeFresh() }
+                                                                if (rootOk) {
+                                                                    showQqChat = true
+                                                                } else {
+                                                                    Toast.makeText(context, "需要 root 权限才能查看 QQ 聊天图片", Toast.LENGTH_SHORT).show()
+                                                                }
+                                                            }
+                                                        },
+                                                    )
+                                                    MenuRootCard(
+                                                        title = "微信图片",
+                                                        icon = { MenuWechatIcon() },
+                                                        modifier = Modifier.weight(1f),
+                                                        onClick = {
+                                                            showMenu = false
+                                                            scope.launch {
+                                                                val rootOk = withContext(Dispatchers.IO) { RootHelper.probeFresh() }
+                                                                if (rootOk) {
+                                                                    showWechatChat = true
+                                                                } else {
+                                                                    Toast.makeText(context, "需要 root 权限才能查看微信聊天图片", Toast.LENGTH_SHORT).show()
+                                                                }
+                                                            }
+                                                        },
+                                                    )
+                                                    MenuRootCard(
+                                                        title = "微信公众号",
+                                                        icon = { MenuOfficialIcon() },
+                                                        modifier = Modifier.weight(1f),
+                                                        onClick = {
+                                                            showMenu = false
+                                                            scope.launch {
+                                                                val rootOk = withContext(Dispatchers.IO) { RootHelper.probeFresh() }
+                                                                if (rootOk) {
+                                                                    showWechatMp = true
+                                                                } else {
+                                                                    Toast.makeText(context, "需要 root 权限才能查看微信公众号图片", Toast.LENGTH_SHORT).show()
+                                                                }
+                                                            }
+                                                        },
+                                                    )
+                                                    }
                                                 }
-                                            }
-                                        },
-                                    )
-                                    HorizontalDivider(
-                                        modifier = Modifier.padding(horizontal = 16.dp),
-                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
-                                    )
-                                    MenuAction(
-                                        title = "微信公众号图片",
-                                        subtitle = "读取文章图片需ROOT",
-                                        icon = { MenuChatIcon() },
-                                        onClick = {
-                                            showMenu = false
-                                            scope.launch {
-                                                val rootOk = withContext(Dispatchers.IO) { RootHelper.probeFresh() }
-                                                if (rootOk) {
-                                                    showWechatMp = true
-                                                } else {
-                                                    Toast.makeText(context, "需要 root 权限才能查看微信公众号图片", Toast.LENGTH_SHORT).show()
+                                                HorizontalDivider(
+                                                    modifier = Modifier.padding(horizontal = 4.dp),
+                                                    thickness = 1.dp,
+                                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f),
+                                                )
+                                                // 第三行：重新分析 / 回收空间 / 精准匹配开关
+                                                val onRescan = {
+                                                    showMenu = false
+                                                    showRescanDialog = true
                                                 }
-                                            }
-                                        },
-                                    )
-                                    HorizontalDivider(
-                                        modifier = Modifier.padding(horizontal = 16.dp),
-                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
-                                    )
-                                    MenuAction(
-                                        title = "回收空间",
-                                        subtitle = "删除云盘已有副本的照片",
-                                        icon = { MenuBroomIcon() },
-                                        enabled = !opProgress.active,
-                                        onClick = {
-                                            showMenu = false
-                                            if (cloudAuth == null) {
-                                                Toast.makeText(context, "请先连接中移云盘，才能比对云端副本", Toast.LENGTH_SHORT).show()
-                                            } else {
-                                                vm.scanCloudBackedUpPhotos(photos) { r ->
-                                                    when {
-                                                        r.error != null -> Toast.makeText(context, r.error, Toast.LENGTH_LONG).show()
-                                                        r.ids.isEmpty() -> Toast.makeText(context, "没有找到云盘已有副本的照片", Toast.LENGTH_SHORT).show()
-                                                        else -> {
-                                                            cleanupIds = r.ids
-                                                            cleanupBytes = r.totalBytes
+                                                val onCleanup = {
+                                                    showMenu = false
+                                                    if (cloudAuth == null) {
+                                                        Toast.makeText(context, "请先连接中移云盘，才能比对云端副本", Toast.LENGTH_SHORT).show()
+                                                    } else {
+                                                        vm.scanCloudBackedUpPhotos(photos) { r ->
+                                                            when {
+                                                                r.error != null -> Toast.makeText(context, r.error, Toast.LENGTH_LONG).show()
+                                                                r.ids.isEmpty() -> Toast.makeText(context, "没有找到云盘已有副本的照片", Toast.LENGTH_SHORT).show()
+                                                                else -> {
+                                                                    cleanupIds = r.ids
+                                                                    cleanupBytes = r.totalBytes
+                                                                }
+                                                            }
                                                         }
                                                     }
                                                 }
+                                                if (AppFeatures.HAS_RECOGNITION_ENGINE) {
+                                                    Row(
+                                                        modifier = Modifier.fillMaxWidth(),
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                                    ) {
+                                                        MenuRescanButton(
+                                                            busy = progress.isBusy,
+                                                            hasEngine = true,
+                                                            modifier = Modifier.width(88.dp),
+                                                            onClick = onRescan,
+                                                        )
+                                                        MenuCleanupButton(
+                                                            enabled = !opProgress.active,
+                                                            modifier = Modifier.width(88.dp),
+                                                            onClick = onCleanup,
+                                                        )
+                                                        MenuStrictToggle(
+                                                            checked = strictGrouping,
+                                                            modifier = Modifier.weight(1f),
+                                                            onCheckedChange = {
+                                                                strictGrouping = it
+                                                                prefs.edit()
+                                                                    .putBoolean("strict_grouping", it)
+                                                                    .remove("perfect_match_only")
+                                                                    .apply()
+                                                            },
+                                                        )
+                                                    }
+                                                } else {
+                                                    // Lite 版只有两个按钮：各占 1/3（合计 2/3 宽度），靠左排列，右侧留 1/3 空位
+                                                    Row(
+                                                        modifier = Modifier.fillMaxWidth(),
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                                    ) {
+                                                        MenuRescanButton(
+                                                            busy = progress.isBusy,
+                                                            hasEngine = false,
+                                                            modifier = Modifier.weight(1f),
+                                                            onClick = onRescan,
+                                                        )
+                                                        MenuCleanupButton(
+                                                            enabled = !opProgress.active,
+                                                            modifier = Modifier.weight(1f),
+                                                            onClick = onCleanup,
+                                                        )
+                                                        Spacer(Modifier.weight(1f))
+                                                    }
+                                                }
+                                                HorizontalDivider(
+                                                    modifier = Modifier.padding(horizontal = 4.dp),
+                                                    thickness = 1.dp,
+                                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f),
+                                                )
+                                                // 菜单底部：开源信息，点击跳转 GitHub 仓库
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .clip(RoundedCornerShape(12.dp))
+                                                        .clickable {
+                                                            showMenu = false
+                                                            runCatching {
+                                                                uriHandler.openUri("https://github.com/helloklf/PrivateAlbum")
+                                                            }
+                                                        }
+                                                        .padding(vertical = 4.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.Center,
+                                                ) {
+                                                    Text(
+                                                        "GitHub 开源",
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = MaterialTheme.colorScheme.primary,
+                                                    )
+                                                    Text(
+                                                        " · helloklf/PrivateAlbum ↗",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    )
+                                                }
                                             }
-                                        },
-                                    )
-                                    HorizontalDivider(
-                                        modifier = Modifier.padding(horizontal = 16.dp),
-                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
-                                    )
-                                    if (AppFeatures.HAS_RECOGNITION_ENGINE) {
-                                        MenuAction(
-                                            title = "精准匹配",
-                                            subtitle = "更严格的分组",
-                                            icon = {
-                                                Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(20.dp))
-                                            },
-                                            checked = strictGrouping,
-                                            onClick = {
-                                                val v = !strictGrouping
-                                                strictGrouping = v
-                                                prefs.edit()
-                                                    .putBoolean("strict_grouping", v)
-                                                    .remove("perfect_match_only")
-                                                    .apply()
-                                                showMenu = false
-                                            },
-                                        )
-                                        HorizontalDivider(
-                                            modifier = Modifier.padding(horizontal = 16.dp),
-                                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
-                                        )
+                                        }
+                                        }
                                     }
-                                    MenuAction(
-                                        title = when {
-                                            progress.isBusy -> if (AppFeatures.HAS_RECOGNITION_ENGINE) "正在分析…" else "正在扫描…"
-                                            AppFeatures.HAS_RECOGNITION_ENGINE -> "重新分析"
-                                            else -> "重新扫描"
-                                        },
-                                        subtitle = when {
-                                            progress.isBusy -> if (AppFeatures.HAS_RECOGNITION_ENGINE) "识别进行中，请稍候" else "扫描进行中，请稍候"
-                                            AppFeatures.HAS_RECOGNITION_ENGINE -> "重新识别全部照片"
-                                            else -> "重新扫描全部照片"
-                                        },
-                                        icon = {
-                                            Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(20.dp))
-                                        },
-                                        enabled = !progress.isBusy,
-                                        onClick = {
-                                            showMenu = false
-                                            showRescanDialog = true
-                                        },
-                                    )
                                 }
                             }
                         }
@@ -948,48 +1034,212 @@ private fun HideDirSetupDialog(
     )
 }
 
-/** 设置菜单里的一项：图标 + 标题 + 说明 */
+/** 设置菜单第一行的大卡片：隐私相册 / 回收站 */
 @Composable
-private fun MenuAction(
+private fun MenuBigCard(
     title: String,
-    subtitle: String,
     icon: @Composable () -> Unit,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit,
-    enabled: Boolean = true,
-    checked: Boolean? = null,
 ) {
-    val contentColor = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
-    DropdownMenuItem(
-        trailingIcon = if (checked != null) {
-            {
-                Switch(
-                    checked = checked,
-                    onCheckedChange = { onClick() },
-                    enabled = enabled,
-                )
-            }
-        } else {
-            null
-        },
-        text = {
-            Column {
-                Text(title, style = MaterialTheme.typography.bodyLarge, fontWeight = FontWeight.Medium, color = contentColor)
-                Text(
-                    subtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (enabled) MaterialTheme.colorScheme.onSurfaceVariant else contentColor,
-                )
-            }
-        },
-        leadingIcon = {
-            CompositionLocalProvider(LocalContentColor provides if (enabled) MaterialTheme.colorScheme.primary else contentColor) {
-                icon()
-            }
-        },
-        enabled = enabled,
-        contentPadding = PaddingValues(horizontal = 18.dp, vertical = 4.dp),
+    Surface(
         onClick = onClick,
-    )
+        modifier = modifier.height(72.dp),
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxSize().padding(start = 16.dp, end = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.primaryContainer),
+                contentAlignment = Alignment.Center,
+            ) {
+                CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onPrimaryContainer) {
+                    icon()
+                }
+            }
+            // 标题在图标以外的剩余空间里水平居中
+            Text(
+                title,
+                modifier = Modifier.weight(1f),
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                textAlign = TextAlign.Center,
+            )
+        }
+    }
+}
+
+/** 设置菜单第二行的小卡片：QQ图片 / 微信图片 / 微信公众号 */
+@Composable
+private fun MenuRootCard(
+    title: String,
+    icon: @Composable () -> Unit,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    Surface(
+        onClick = onClick,
+        modifier = modifier.height(64.dp),
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surface,
+        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)),
+    ) {
+        Column(
+            modifier = Modifier.fillMaxSize().padding(horizontal = 4.dp),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            icon()
+            Spacer(Modifier.height(4.dp))
+            Text(
+                title,
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                textAlign = TextAlign.Center,
+            )
+        }
+    }
+}
+
+/** 设置菜单左下角圆形按钮：重新分析 / 重新扫描 */
+@Composable
+private fun MenuRescanButton(
+    busy: Boolean,
+    hasEngine: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    Surface(
+        onClick = onClick,
+        enabled = !busy,
+        modifier = modifier.height(64.dp),
+        shape = RoundedCornerShape(18.dp),
+        color = if (busy) {
+            MaterialTheme.colorScheme.surfaceContainerHighest
+        } else {
+            MaterialTheme.colorScheme.surface
+        },
+        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)),
+    ) {
+        Column(
+            modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(24.dp))
+            Spacer(Modifier.height(3.dp))
+            Text(
+                text = when {
+                    busy -> if (hasEngine) "分析中…" else "扫描中…"
+                    hasEngine -> "重新分析"
+                    else -> "重新扫描"
+                },
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Medium,
+                textAlign = TextAlign.Center,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+/** 设置菜单底部紧凑按钮：回收空间 */
+@Composable
+private fun MenuCleanupButton(
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit,
+) {
+    Surface(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = modifier.height(64.dp),
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surface,
+        contentColor = if (enabled) {
+            MaterialTheme.colorScheme.onSurfaceVariant
+        } else {
+            MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
+        },
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)),
+    ) {
+        Column(
+            modifier = Modifier.fillMaxSize(),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            MenuBroomIcon()
+            Spacer(Modifier.height(2.dp))
+            Text(
+                "回收空间",
+                style = MaterialTheme.typography.labelSmall,
+                maxLines = 1,
+            )
+        }
+    }
+}
+
+/** 设置菜单右下角开关卡片：精准匹配 */
+@Composable
+private fun MenuStrictToggle(
+    checked: Boolean,
+    modifier: Modifier = Modifier,
+    onCheckedChange: (Boolean) -> Unit,
+) {
+    Surface(
+        onClick = { onCheckedChange(!checked) },
+        modifier = modifier.height(64.dp),
+        shape = RoundedCornerShape(18.dp),
+        color = if (checked) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surface,
+        contentColor = if (checked) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurface,
+        border = BorderStroke(
+            1.dp,
+            if (checked) MaterialTheme.colorScheme.secondary.copy(alpha = 0.35f)
+            else MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f),
+        ),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxSize().padding(start = 10.dp, end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    "精准匹配",
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                )
+                Text(
+                    if (checked) "已开启" else "更严格分组",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (checked) {
+                        MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.75f)
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    maxLines = 1,
+                )
+            }
+            Switch(
+                checked = checked,
+                onCheckedChange = null,
+                modifier = Modifier.scale(0.82f),
+            )
+        }
+    }
 }
 
 /**
