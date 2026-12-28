@@ -20,6 +20,7 @@ import kotlin.math.roundToInt
 
 /** 聊天图片数据来源 */
 enum class ChatImageSource(
+    val shortName: String,
     val title: String,
     val rootDir: String,
     val thumbDirName: String,
@@ -27,6 +28,7 @@ enum class ChatImageSource(
     val prefsName: String,
 ) {
     QQ(
+        shortName = "QQ",
         title = "QQ聊天图片",
         rootDir = "/storage/emulated/0/Android/data/com.tencent.mobileqq/Tencent/MobileQQ/chatpic",
         thumbDirName = "qq_chat_thumbs",
@@ -34,6 +36,7 @@ enum class ChatImageSource(
         prefsName = "qq_chat_images_settings",
     ),
     WECHAT(
+        shortName = "微信",
         title = "微信聊天图片",
         rootDir = "/storage/emulated/0/Android/data/com.tencent.mm/MicroMsg",
         thumbDirName = "wechat_chat_thumbs",

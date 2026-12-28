@@ -329,7 +329,7 @@ fun QqChatImagesScreen(
                             val imgCount = images?.size
                             val subtitle = when {
                                 inSelection -> "点按照片继续选择 · 点左上角取消"
-                                imgCount == null -> "正在扫描 QQ 聊天目录…"
+                                imgCount == null -> "正在扫描${source.shortName}聊天目录…"
                                 imgCount == 0 -> "未找到图片"
                                 shapeFilter != ShapeFilter.ALL || sizeFilter != SizeFilter.ALL ->
                                     "筛选 ${filteredImages.size} / 共 $imgCount 张"
@@ -584,6 +584,7 @@ fun QqChatImagesScreen(
                 images = sortedImages,
                 initialPath = item.path,
                 loader = loader,
+                source = source,
                 onCurrentChange = { viewingPath = it.path },
                 onSaved = { savedItem -> savedHashes = savedHashes + QqChatManager.savedHash(savedItem) },
                 onClose = { viewingPath = null },
@@ -601,7 +602,7 @@ fun QqChatImagesScreen(
             onDismissRequest = { confirmDelete = false },
             title = { Text("删除选中的 ${selectedPaths.size} 张图片？") },
             text = {
-                Text("将从 QQ 的聊天图片缓存目录永久删除这些文件，聊天记录里对应图片可能无法再查看，且无法恢复。")
+                Text("将从${source.shortName}的聊天图片缓存目录永久删除这些文件，聊天记录里对应图片可能无法再查看，且无法恢复。")
             },
             confirmButton = {
                 TextButton(onClick = { deleteSelected() }) {
@@ -831,6 +832,7 @@ private fun QqChatImageViewer(
     images: List<QqChatImage>,
     initialPath: String,
     loader: QqChatImageLoader,
+    source: ChatImageSource,
     onCurrentChange: (QqChatImage) -> Unit,
     onSaved: (QqChatImage) -> Unit,
     onClose: () -> Unit,
@@ -967,6 +969,7 @@ private fun QqChatImageViewer(
                     state = states[item.path],
                     isLandscape = isLandscape,
                     loader = loader,
+                    source = source,
                     onSaved = onSaved,
                     onDeleted = onDeleted,
                 )
@@ -981,6 +984,7 @@ private fun QqChatDetailPage(
     state: QqDetailImageState?,
     isLandscape: Boolean,
     loader: QqChatImageLoader,
+    source: ChatImageSource,
     onSaved: (QqChatImage) -> Unit,
     onDeleted: (QqChatImage) -> Unit,
 ) {
@@ -1289,8 +1293,8 @@ private fun QqChatDetailPage(
     if (confirmDelete) {
         AlertDialog(
             onDismissRequest = { confirmDelete = false },
-            title = { Text("删除这张 QQ 图片？") },
-            text = { Text("将从 QQ 的聊天图片缓存目录永久删除该文件，聊天记录里对应图片可能无法再查看，且无法恢复。") },
+            title = { Text("删除这张${source.shortName}图片？") },
+            text = { Text("将从${source.shortName}的聊天图片缓存目录永久删除该文件，聊天记录里对应图片可能无法再查看，且无法恢复。") },
             confirmButton = {
                 TextButton(onClick = {
                     confirmDelete = false
