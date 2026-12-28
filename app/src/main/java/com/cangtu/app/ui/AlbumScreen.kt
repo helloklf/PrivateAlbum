@@ -554,7 +554,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
                                         onClick = {
                                             showMenu = false
                                             scope.launch {
-                                                val rootOk = withContext(Dispatchers.IO) { RootHelper.isRootAvailable() }
+                                                val rootOk = withContext(Dispatchers.IO) { RootHelper.probeFresh() }
                                                 if (rootOk) {
                                                     showQqChat = true
                                                 } else {

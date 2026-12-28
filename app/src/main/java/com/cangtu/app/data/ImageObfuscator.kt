@@ -456,6 +456,20 @@ object ImageObfuscator {
             }
             direct ?: resolver.openInputStream(uri)
         }
+        return detectObfuscatedInternal(open, restore, widthHint, heightHint, filePath)
+    }
+
+    /** 本地已可读文件（如从 QQ 私有目录 root 复制出来的临时文件）的混淆识别 */
+    fun detectObfuscated(file: File, restore: Boolean = false): ObfuscationResult =
+        detectObfuscatedInternal({ file.inputStream() }, restore, 0, 0, null)
+
+    private fun detectObfuscatedInternal(
+        open: () -> InputStream?,
+        restore: Boolean,
+        widthHint: Int,
+        heightHint: Int,
+        filePath: String?,
+    ): ObfuscationResult {
         var w = widthHint
         var h = heightHint
         if (w < 16 || h < 16) {

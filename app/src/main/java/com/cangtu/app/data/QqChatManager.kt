@@ -12,6 +12,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -22,6 +23,9 @@ data class QqChatImage(
     /** 修改时间（毫秒），用于按时间倒序展示 */
     val modifiedMs: Long,
     val size: Long,
+    /** 图片宽高（通过 root 的 file 命令读取文件头得到；未知为 0） */
+    val width: Int = 0,
+    val height: Int = 0,
 )
 
 /**
@@ -36,25 +40,41 @@ object QqChatManager {
     /** 用于展示的子目录：原图 + 聊天图（排除 chatthumb 缩略图与 Temp） */
     private val SCAN_DIRS = listOf("chatraw", "chatimg")
 
+    private val DIM_RE = Regex("(\\d+)\\s*x\\s*(\\d+)")
+
     /** root 列出全部 QQ 聊天图片，按修改时间倒序 */
     fun listImages(): List<QqChatImage> {
         val dirs = SCAN_DIRS.joinToString(" ") { "$CHATPIC_DIR/$it" }
-        // 先尝试带 mtime/size；stat 输出格式：秒|字节数|路径
-        val statCmd = "find $dirs -type f 2>/dev/null | while IFS= read -r p; do stat -c '%Y|%s|%n' \"\$p\" 2>/dev/null; done"
-        val statOut = RootHelper.run(statCmd)?.second.orEmpty()
+        // find + stat（mtime/大小）+ file（文件头尺寸），一次 root shell 循环完成
+        val cmd = "find $dirs -type f 2>/dev/null | while IFS= read -r p; do " +
+            "s=\$(stat -c '%Y|%s' \"\$p\" 2>/dev/null); " +
+            "f=\$(file \"\$p\" 2>/dev/null); " +
+            "echo \"\$s|\$p|\$f\"; done"
+        val out = RootHelper.run(cmd)?.second.orEmpty()
         val parsed = ArrayList<QqChatImage>()
-        for (line in statOut.lineSequence()) {
-            val parts = line.split('|', limit = 3)
+        for (line in out.lineSequence()) {
+            val parts = line.split('|', limit = 4)
             if (parts.size < 3) continue
             val sec = parts[0].toLongOrNull() ?: continue
             val size = parts[1].toLongOrNull() ?: 0L
             val path = parts[2]
             if (!path.startsWith(CHATPIC_DIR)) continue
-            parsed += QqChatImage(path, path.substringAfterLast('/'), sec * 1000L, size)
+            val fileOut = parts.getOrElse(3) { "" }
+            val dim = DIM_RE.find(fileOut)
+            val width = dim?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
+            val height = dim?.groupValues?.getOrNull(2)?.toIntOrNull() ?: 0
+            parsed += QqChatImage(
+                path = path,
+                name = path.substringAfterLast('/'),
+                modifiedMs = sec * 1000L,
+                size = size,
+                width = width,
+                height = height,
+            )
         }
         if (parsed.isNotEmpty()) return parsed.sortedByDescending { it.modifiedMs }
 
-        // stat 不可用时的兜底：只列路径
+        // stat/file 不可用时的兜底：只列路径
         val listOut = RootHelper.run("find $dirs -type f 2>/dev/null")?.second.orEmpty()
         return listOut.lineSequence()
             .map { it.trim() }
@@ -62,6 +82,20 @@ object QqChatManager {
             .map { path -> QqChatImage(path, path.substringAfterLast('/'), 0L, 0L) }
             .toList()
             .sortedByDescending { it.name }
+    }
+
+    /** 用 root 删除 QQ 聊天目录里的文件，返回成功删除的路径集合（命令整体失败时返回空） */
+    fun deleteFiles(paths: List<String>): Set<String> {
+        if (paths.isEmpty()) return emptySet()
+        val deleted = HashSet<String>()
+        for (chunk in paths.chunked(50)) {
+            val cmd = "rm -f " + chunk.joinToString(" ") { shQuote(it) } + " && echo __QQ_DELETED__"
+            val res = RootHelper.run(cmd) ?: continue
+            if (res.first && res.second.contains("__QQ_DELETED__")) {
+                deleted += chunk
+            }
+        }
+        return deleted
     }
 
     /** 用 root 把 QQ 私有目录里的文件复制到 App 可读的位置，并改回 App 自己的 uid/权限 */
@@ -82,7 +116,11 @@ object QqChatManager {
     private fun shQuote(s: String): String = "'" + s.replace("'", "'\\''") + "'"
 }
 
-/** QQ 聊天图片的缩略图/大图加载：root 复制到缓存 → 解码 → 缩略图落盘缓存 */
+/**
+ * QQ 聊天图片的缩略图/大图加载：
+ * root 复制到缓存 → 识别是否混淆（混淆图先解混淆）→ 解码 → 缩略图落盘缓存；
+ * 混淆识别结果以 .flag 文件记录，后续打开直接复用，不做重复检测。
+ */
 class QqChatImageLoader(context: Context) {
 
     private val thumbDir = File(context.cacheDir, "qq_chat_thumbs").apply { mkdirs() }
@@ -91,51 +129,154 @@ class QqChatImageLoader(context: Context) {
     private val memory = object : LruCache<String, Bitmap>(48 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
     }
+    private val obfuscated = ConcurrentHashMap<String, Boolean>()
 
     /** 串行化 root 复制，避免同一时间并发请求多条 root 命令 */
     private val copyMutex = Mutex()
 
     fun cached(path: String): Bitmap? = memory.get(path)
 
+    /** 该图是否已识别为混淆图；还没检测过返回 null */
+    fun isObfuscated(path: String): Boolean? = obfuscated[path] ?: readFlag(path)
+
     suspend fun loadThumb(item: QqChatImage): Bitmap? = withContext(Dispatchers.IO) {
         memory.get(item.path)?.let { return@withContext it }
         val key = md5(item.path)
         val thumbFile = File(thumbDir, "$key.jpg")
-        var bmp = if (thumbFile.exists() && thumbFile.length() > 0L) {
+        val known = readFlag(item.path)
+        val diskBitmap = if (known != null && thumbFile.exists() && thumbFile.length() > 0L) {
             runCatching { BitmapFactory.decodeFile(thumbFile.absolutePath) }.getOrNull()
         } else {
             null
         }
-        if (bmp == null) {
-            val tmp = File(workDir, key)
-            val copied = copyMutex.withLock { QqChatManager.copyToLocal(item.path, tmp) }
-            if (!copied) return@withContext null
-            try {
-                bmp = decodeScaled(tmp, THUMB_MAX_SIDE)
-                if (bmp != null) {
-                    runCatching {
-                        thumbFile.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 85, it) }
-                    }
-                }
-            } finally {
-                runCatching { tmp.delete() }
-            }
+        if (diskBitmap != null) {
+            memory.put(item.path, diskBitmap)
+            return@withContext diskBitmap
         }
-        if (bmp != null) memory.put(item.path, bmp)
-        bmp
-    }
-
-    /** 查看大图：root 复制原文件到临时缓存后按屏幕尺寸解码，解码完删除临时文件 */
-    suspend fun loadFull(item: QqChatImage): Bitmap? = withContext(Dispatchers.IO) {
-        val key = md5(item.path) + "_full"
+        // 需要重新生成：复制原图 → 识别混淆图（命中时拿到解混淆后的位图）
         val tmp = File(workDir, key)
-        val copied = copyMutex.withLock { QqChatManager.copyToLocal(item.path, tmp) }
-        if (!copied) return@withContext null
+        if (!copyMutex.withLock { QqChatManager.copyToLocal(item.path, tmp) }) return@withContext null
         try {
-            decodeScaled(tmp, FULL_MAX_SIDE)
+            val check = ImageObfuscator.detectObfuscated(tmp, restore = true)
+            writeFlag(item.path, check.obfuscated)
+            val bitmap = if (check.obfuscated && check.restored != null) {
+                scaleBitmapToMax(check.restored, THUMB_MAX_SIDE)
+            } else {
+                check.restored?.recycle()
+                decodeScaled(tmp, THUMB_MAX_SIDE)
+            }
+            if (bitmap != null) {
+                runCatching {
+                    thumbFile.outputStream().use { bitmap.compress(Bitmap.CompressFormat.JPEG, 85, it) }
+                }
+                memory.put(item.path, bitmap)
+            }
+            bitmap
         } finally {
             runCatching { tmp.delete() }
         }
+    }
+
+    /** 查看大图：root 复制原文件到临时缓存后按屏幕尺寸解码（混淆图先解混淆），解码完删除临时文件 */
+    suspend fun loadFull(item: QqChatImage): Bitmap? = withContext(Dispatchers.IO) {
+        val key = md5(item.path)
+        val tmp = File(workDir, key + "_full")
+        if (!copyMutex.withLock { QqChatManager.copyToLocal(item.path, tmp) }) return@withContext null
+        try {
+            val obf = readFlag(item.path) ?: run {
+                val check = ImageObfuscator.detectObfuscated(tmp, restore = false)
+                writeFlag(item.path, check.obfuscated)
+                check.obfuscated
+            }
+            if (obf) {
+                val source = ImageObfuscator.decodeBitmap(tmp) ?: return@withContext null
+                val restored = try {
+                    ImageObfuscator.transformBitmap(source, decode = true)
+                } finally {
+                    source.recycle()
+                }
+                scaleBitmapToMax(restored, FULL_MAX_SIDE)
+            } else {
+                decodeScaled(tmp, FULL_MAX_SIDE)
+            }
+        } finally {
+            runCatching { tmp.delete() }
+        }
+    }
+
+    /** 导出为 JPEG 文件（用于保存到系统相册）：混淆图导出解混淆后的画面 */
+    suspend fun exportJpeg(item: QqChatImage, outFile: File): Boolean = withContext(Dispatchers.IO) {
+        val key = md5(item.path)
+        val tmp = File(workDir, key + "_export")
+        if (!copyMutex.withLock { QqChatManager.copyToLocal(item.path, tmp) }) return@withContext false
+        var bmp: Bitmap? = null
+        try {
+            val obf = readFlag(item.path) ?: run {
+                val check = ImageObfuscator.detectObfuscated(tmp, restore = false)
+                writeFlag(item.path, check.obfuscated)
+                check.obfuscated
+            }
+            bmp = if (obf) {
+                val source = ImageObfuscator.decodeBitmap(tmp) ?: return@withContext false
+                try {
+                    ImageObfuscator.transformBitmap(source, decode = true)
+                } finally {
+                    source.recycle()
+                }
+            } else {
+                decodeScaled(tmp, EXPORT_MAX_SIDE) ?: return@withContext false
+            }
+            outFile.parentFile?.mkdirs()
+            runCatching {
+                outFile.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 92, it) }
+            }.getOrDefault(false)
+        } finally {
+            bmp?.recycle()
+            runCatching { tmp.delete() }
+        }
+    }
+
+    /** 删除/移除某个条目的缩略图缓存与识别标记 */
+    fun evict(path: String) {
+        memory.remove(path)
+        obfuscated.remove(path)
+        val key = md5(path)
+        runCatching { File(thumbDir, "$key.jpg").delete() }
+        runCatching { File(thumbDir, "$key.flag").delete() }
+    }
+
+    private fun flagFile(path: String): File = File(thumbDir, md5(path) + ".flag")
+
+    private fun readFlag(path: String): Boolean? {
+        obfuscated[path]?.let { return it }
+        return runCatching {
+            val f = flagFile(path)
+            if (!f.exists()) return@runCatching null
+            val v = f.readText().trim() == "1"
+            obfuscated[path] = v
+            v
+        }.getOrNull()
+    }
+
+    private fun writeFlag(path: String, value: Boolean) {
+        obfuscated[path] = value
+        runCatching { flagFile(path).writeText(if (value) "1" else "0") }
+    }
+
+    private fun scaleBitmapToMax(source: Bitmap, maxSide: Int): Bitmap {
+        val w = source.width
+        val h = source.height
+        val longest = max(w, h)
+        if (longest <= maxSide) return source
+        val scale = maxSide.toFloat() / longest
+        val scaled = Bitmap.createScaledBitmap(
+            source,
+            max(1, (w * scale).roundToInt()),
+            max(1, (h * scale).roundToInt()),
+            true,
+        )
+        if (scaled !== source) source.recycle()
+        return scaled
     }
 
     private fun decodeScaled(file: File, maxSide: Int): Bitmap? = runCatching {
@@ -163,5 +304,6 @@ class QqChatImageLoader(context: Context) {
     private companion object {
         const val THUMB_MAX_SIDE = 480
         const val FULL_MAX_SIDE = 2048
+        const val EXPORT_MAX_SIDE = 4096
     }
 }
