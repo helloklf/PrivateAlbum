@@ -205,7 +205,7 @@ object QqChatManager {
         val cmds = ArrayList<String>()
         srcDirs.forEachIndexed { i, src ->
             val dst = File(mirror, "c$i").apply { mkdirs() }
-            cmds += "if [ -d ${shQuote(src)} ]; then cp -p ${shQuote(src)}/. ${shQuote(dst.absolutePath)}/ 2>/dev/null; fi"
+            cmds += "if [ -d ${shQuote(src)} ]; then cp -rp ${shQuote(src)}/. ${shQuote(dst.absolutePath)}/ 2>/dev/null; fi"
         }
         cmds += "chown -R $uid:$uid ${shQuote(mirror.absolutePath)} 2>/dev/null; chmod -R u+rwX ${shQuote(mirror.absolutePath)} 2>/dev/null"
         RootHelper.run(*cmds.toTypedArray())
