@@ -199,6 +199,12 @@ fun AlbumScreen(vm: AlbumViewModel) {
         QqChatImagesScreen(source = ChatImageSource.WECHAT, onBack = { showWechatChat = false })
         return
     }
+    // 微信公众号文章图片查看页（需要 root，解析微信 WebView 缓存）
+    var showWechatMp by rememberSaveable { mutableStateOf(false) }
+    if (showWechatMp) {
+        QqChatImagesScreen(source = ChatImageSource.WECHAT_MP, onBack = { showWechatMp = false })
+        return
+    }
 
     val context = LocalContext.current
     val photos by vm.photos.collectAsStateWithLifecycle()
@@ -595,6 +601,26 @@ fun AlbumScreen(vm: AlbumViewModel) {
                                                     showWechatChat = true
                                                 } else {
                                                     Toast.makeText(context, "需要 root 权限才能查看微信聊天图片", Toast.LENGTH_SHORT).show()
+                                                }
+                                            }
+                                        },
+                                    )
+                                    HorizontalDivider(
+                                        modifier = Modifier.padding(horizontal = 16.dp),
+                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                                    )
+                                    MenuAction(
+                                        title = "微信公众号图片",
+                                        subtitle = "读取文章图片需ROOT",
+                                        icon = { MenuChatIcon() },
+                                        onClick = {
+                                            showMenu = false
+                                            scope.launch {
+                                                val rootOk = withContext(Dispatchers.IO) { RootHelper.probeFresh() }
+                                                if (rootOk) {
+                                                    showWechatMp = true
+                                                } else {
+                                                    Toast.makeText(context, "需要 root 权限才能查看微信公众号图片", Toast.LENGTH_SHORT).show()
                                                 }
                                             }
                                         },

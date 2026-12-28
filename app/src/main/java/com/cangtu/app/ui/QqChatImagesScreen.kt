@@ -329,7 +329,7 @@ fun QqChatImagesScreen(
                             val imgCount = images?.size
                             val subtitle = when {
                                 inSelection -> "点按照片继续选择 · 点左上角取消"
-                                imgCount == null -> "正在扫描${source.shortName}聊天目录…"
+                                imgCount == null -> "正在扫描${source.title}…"
                                 imgCount == 0 -> "未找到图片"
                                 shapeFilter != ShapeFilter.ALL || sizeFilter != SizeFilter.ALL ->
                                     "筛选 ${filteredImages.size} / 共 $imgCount 张"
