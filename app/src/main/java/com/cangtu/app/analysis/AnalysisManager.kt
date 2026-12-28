@@ -136,7 +136,10 @@ class AnalysisManager(
 
                                 val d = done.incrementAndGet()
                                 if (result.error != null) failed.incrementAndGet()
-                                _progress.value = _progress.value.copy(done = d, failed = failed.get(), currentName = item.displayName)
+                                // 进度每 50 张刷新一次（最后一张必刷），避免高速扫描时每张都触发界面重组
+                                if (d % PROGRESS_STEP == 0 || d == total) {
+                                    _progress.value = _progress.value.copy(done = d, failed = failed.get(), currentName = item.displayName)
+                                }
                                 if (d % 25 == 0 || d == total) {
                                     Log.i(TAG, "进度 $d/$total 失败=${failed.get()} 最新=${item.displayName} -> ${result.category.label} (${fmt2(result.confidence)})")
                                 }
@@ -179,6 +182,8 @@ class AnalysisManager(
     companion object {
         private const val TAG = "CangTu"
         private const val BATCH_SIZE = 10
+        /** 进度界面刷新间隔（张）：高速扫描时降低界面重组频率 */
+        private const val PROGRESS_STEP = 50
     }
 }
 
