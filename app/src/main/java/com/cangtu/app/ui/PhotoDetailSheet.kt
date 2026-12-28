@@ -9,6 +9,7 @@ import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -34,6 +35,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -56,6 +59,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -372,14 +376,24 @@ private fun PhotoPageInfo(
     activeMode: ObfuscateMode? = null,
     transformedFile: File? = null,
 ) {
+    // 改标签先更新本地选中态，再异步写库：写库 + 整表刷新回来前界面就能立刻响应
+    var pendingCategory by remember(photo.mediaId) { mutableStateOf<PhotoCategory?>(null) }
+    LaunchedEffect(photo.mediaId, photo.effectiveCategory, pendingCategory) {
+        if (pendingCategory != null && pendingCategory == photo.effectiveCategory) {
+            pendingCategory = null
+        }
+    }
+    val shownCategory = pendingCategory ?: photo.effectiveCategory
+    val showsCorrected = shownCategory != photo.machineCategory
+
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        CategoryBadge(photo.effectiveCategory, large = true)
+        CategoryBadge(shownCategory, large = true)
         Text(
-            text = if (photo.corrected) {
+            text = if (showsCorrected) {
                 "模型判为「${photo.machineCategory.label}」"
             } else {
                 "模型判断：${photo.machineCategory.label}"
@@ -397,24 +411,47 @@ private fun PhotoPageInfo(
         )
     }
 
+    // 判断依据默认收起，点标签列表末尾的小箭头展开/收起
+    var reasonsExpanded by rememberSaveable(photo.mediaId) { mutableStateOf(false) }
+    val reasons = photo.reasonsList
+
     Spacer(Modifier.height(12.dp))
     FlowRow(
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         PhotoCategory.entries.forEach { category ->
-            val selected = photo.effectiveCategory == category
+            val selected = shownCategory == category
             CompactCategoryChip(
                 label = category.label,
                 selected = selected,
                 onClick = {
                     // 点模型原本的类别 = 认同模型 / 撤销校正
+                    pendingCategory = category
                     onSetLabel(photo.mediaId, if (category == photo.machineCategory) null else category)
                 },
             )
         }
+        if (reasons.isNotEmpty()) {
+            // 标签选项列表末尾的小箭头：无边框，点击展开/收起「判断依据」
+            Box(
+                modifier = Modifier
+                    .height(30.dp)
+                    .width(30.dp)
+                    .clip(RoundedCornerShape(50))
+                    .clickable { reasonsExpanded = !reasonsExpanded },
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = if (reasonsExpanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown,
+                    contentDescription = if (reasonsExpanded) "收起判断依据" else "展开判断依据",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp),
+                )
+            }
+        }
     }
-    if (photo.corrected) {
+    if (showsCorrected) {
         Spacer(Modifier.height(6.dp))
         Text(
             "已记为人工校正；点模型原本的类别可撤销。",
@@ -423,18 +460,20 @@ private fun PhotoPageInfo(
         )
     }
 
-    Spacer(Modifier.height(14.dp))
-    Surface(
-        shape = RoundedCornerShape(12.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-    ) {
-        Column(
-            modifier = Modifier.fillMaxWidth().padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(5.dp),
+    if (reasonsExpanded && reasons.isNotEmpty()) {
+        Spacer(Modifier.height(14.dp))
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
         ) {
-            Text("判断依据", style = MaterialTheme.typography.labelLarge)
-            photo.reasonsList.forEach { line ->
-                Text(line, style = MaterialTheme.typography.bodySmall)
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                Text("判断依据", style = MaterialTheme.typography.labelLarge)
+                reasons.forEach { line ->
+                    Text(line, style = MaterialTheme.typography.bodySmall)
+                }
             }
         }
     }

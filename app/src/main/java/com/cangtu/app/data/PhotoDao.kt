@@ -37,6 +37,10 @@ interface PhotoDao {
     @Query("DELETE FROM photos")
     suspend fun clear()
 
+    /** 只取模型判断的类别：改标签时用来判断是否等价于撤销校正，避免整表读取 */
+    @Query("SELECT category FROM photos WHERE mediaId = :mediaId LIMIT 1")
+    suspend fun getCategoryOf(mediaId: Long): String?
+
     @Query("UPDATE photos SET userLabel = :label, userLabelAt = :at WHERE mediaId = :mediaId")
     suspend fun setUserLabel(mediaId: Long, label: String?, at: Long?)
 

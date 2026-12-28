@@ -13,6 +13,7 @@ import coil.decode.DataSource
 import coil.fetch.DrawableResult
 import coil.fetch.FetchResult
 import coil.fetch.Fetcher
+import coil.key.Keyer
 import coil.request.Options
 import kotlinx.coroutines.CancellationException
 import kotlin.math.max
@@ -24,6 +25,16 @@ import kotlin.math.roundToInt
  * [attempt] 由界面在加载失败后递增，用来让 Coil 重新发起请求（否则同一个 data 会一直停在失败态）。
  */
 data class MediaThumb(val uri: Uri, val sizePx: Int, val attempt: Int = 0)
+
+/**
+ * 给 [MediaThumb] 提供缓存 key，让 Coil 内存缓存生效：
+ * 切分组或滚回已经看过的照片时直接复用解码好的缩略图，不用再走一遍 loadThumbnail。
+ * [MediaThumb.attempt] 不参与 key，失败重试时仍然是同一张图。
+ */
+class MediaThumbKeyer : Keyer<MediaThumb> {
+    override fun key(data: MediaThumb, options: Options): String =
+        "mediathumb-${data.uri}-${data.sizePx}"
+}
 
 class MediaThumbFetcher(
     private val data: MediaThumb,

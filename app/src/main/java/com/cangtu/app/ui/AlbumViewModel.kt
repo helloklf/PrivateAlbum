@@ -93,17 +93,27 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
 
     fun startAnalysis(force: Boolean = false) = manager.start(force)
 
+    private val labelMutex = Mutex()
+
     /**
      * 人工校正。label 与模型判断一致时等价于"撤销校正"（存 null）。
      * 传 null 直接清除校正。
      */
     fun setUserLabel(mediaId: Long, label: PhotoCategory?) {
         viewModelScope.launch(Dispatchers.IO) {
-            val current = dao.getAll().firstOrNull { it.mediaId == mediaId }
-            if (label == null || label.key == current?.category) {
-                dao.setUserLabel(mediaId, null, null)
-            } else {
-                dao.setUserLabel(mediaId, label.key, System.currentTimeMillis())
+            // 连续点多个标签时按顺序写库，避免并发查询/更新乱序覆盖
+            labelMutex.withLock {
+                if (label == null) {
+                    dao.setUserLabel(mediaId, null, null)
+                } else {
+                    // 只查这一张的模型类别，不再把整张照片表读一遍
+                    val machineCategory = dao.getCategoryOf(mediaId)
+                    if (label.key == machineCategory) {
+                        dao.setUserLabel(mediaId, null, null)
+                    } else {
+                        dao.setUserLabel(mediaId, label.key, System.currentTimeMillis())
+                    }
+                }
             }
         }
     }

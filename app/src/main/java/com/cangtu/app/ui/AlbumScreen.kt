@@ -353,15 +353,25 @@ fun AlbumScreen(vm: AlbumViewModel) {
     BackHandler(enabled = inSelection) { selectedIds = emptySet() }
 
     // 开启"精准匹配"时按严格分组展示现有分析结果：全部仍是全部，不匹配的归入"其它"，不触发重新扫描
-    val counts = remember(photos, strictGrouping) {
-        val categoryOf: (PhotoEntity) -> PhotoCategory = { if (strictGrouping) it.strictCategory else it.effectiveCategory }
-        PhotoCategory.entries.associateWith { c -> photos.count { categoryOf(it) == c } }
+    // 一次遍历同时算出每张照片的归属分组和分组计数，避免改标签/切分组时对每张照片重复计算 strictCategory
+    val categoryIndex = remember(photos, strictGrouping) {
+        val byId = HashMap<Long, PhotoCategory>(photos.size * 2)
+        val counts = PhotoCategory.entries.associateWith { 0 }.toMutableMap()
+        for (p in photos) {
+            val c = if (strictGrouping) p.strictCategory else p.effectiveCategory
+            byId[p.mediaId] = c
+            counts[c] = (counts[c] ?: 0) + 1
+        }
+        byId to counts.toMap()
     }
+    val counts = categoryIndex.second
     val correctedCount = remember(photos) { photos.count { it.corrected } }
-    val filtered = remember(photos, selectedTab, strictGrouping, albumSort, albumSortDescending) {
-        val categoryOf: (PhotoEntity) -> PhotoCategory = { if (strictGrouping) it.strictCategory else it.effectiveCategory }
+    val filtered = remember(photos, selectedTab, albumSort, albumSortDescending, categoryIndex) {
         val base = if (selectedTab == 0) photos
-        else photos.filter { categoryOf(it) == PhotoCategory.entries[selectedTab - 1] }
+        else {
+            val target = PhotoCategory.entries[selectedTab - 1]
+            photos.filter { categoryIndex.first[it.mediaId] == target }
+        }
         sortAlbumPhotos(base, albumSort, albumSortDescending)
     }
     val photoById = remember(photos) { photos.associateBy { it.mediaId } }

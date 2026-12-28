@@ -81,12 +81,16 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.drawscope.Fill
 import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.Velocity
 import kotlin.math.abs
 
 /** 每个分组的主题色（用于圆点/强调色） */
@@ -641,11 +645,27 @@ fun FilterIcon(
 }
 
 /**
+ * 弹窗内容里如果有可垂直滚动的子容器（如横屏详情右侧信息栏的 verticalScroll），
+ * 子容器滚到边界后剩下的滚动会通过嵌套滚动传给 ModalBottomSheet，把弹窗跟着往下拖甚至关闭；
+ * 这里在内容区这一层把剩余的垂直滚动和惯性全部吃掉，不再继续往弹窗传。
+ */
+private val BlockSheetSwipeNestedScroll = object : NestedScrollConnection {
+    override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+        return Offset(0f, available.y)
+    }
+
+    override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+        return Velocity(0f, available.y)
+    }
+}
+
+/**
  * 屏蔽底部详情弹窗内容区的下滑关闭手势（Material3 1.3 还没有 sheetGesturesEnabled 参数）：
  * 直接垂直拖动会被 pointerInput 消费掉，弹窗本身不会随下滑移动；返回键、点遮罩和底部按钮仍可正常关闭。
  * 注意要加在包着 HorizontalPager 的外层 Box 上，直接加在 Pager 的 Modifier 上会干扰其翻页。
  */
 fun Modifier.blockSheetSwipe(): Modifier = this
+    .nestedScroll(BlockSheetSwipeNestedScroll)
     .pointerInput(Unit) {
         detectVerticalDragGestures { change, _ -> change.consume() }
     }

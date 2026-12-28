@@ -10,6 +10,7 @@ import com.cangtu.app.analysis.PhotoAnalyzer
 import com.cangtu.app.data.AppDatabase
 import com.cangtu.app.data.ShizukuHelper
 import com.cangtu.app.ui.MediaThumbFetcher
+import com.cangtu.app.ui.MediaThumbKeyer
 import java.io.File
 
 class CangTuApp : Application(), ImageLoaderFactory {
@@ -41,7 +42,10 @@ class CangTuApp : Application(), ImageLoaderFactory {
      * 磁盘缓存上限比 Coil 默认的 250MB 放宽，让整本云端相册的缩略图都能留在本地。
      */
     override fun newImageLoader(): ImageLoader = ImageLoader.Builder(this)
-        .components { add(MediaThumbFetcher.Factory()) }
+        .components {
+            add(MediaThumbFetcher.Factory())
+            add(MediaThumbKeyer())
+        }
         .respectCacheHeaders(false)
         .diskCache {
             DiskCache.Builder()
