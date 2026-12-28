@@ -393,7 +393,7 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
         val hasMissing = withContext(Dispatchers.IO) {
             newIds.any { id -> !hiddenPreviewFile(context, id).exists() }
         }
-        if (hasMissing) vm.ensureHiddenPreviews { previewTick++ }
+        if (hasMissing) vm.ensureHiddenPreviews(onDone = { previewTick++ }, onProgress = { previewTick++ })
     }
 
     // 列表变化后去掉已不存在的选中项
@@ -1104,7 +1104,7 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                                 PrivateCell(
                                     item = item,
                                     previewFile = hiddenPreviewFile(context, item.mediaId),
-                                    previewKey = "hidden-${item.mediaId}-$previewTick",
+                                    previewTick = previewTick,
                                     cloudBackedUp = cloudInventory.loaded &&
                                         CloudBackupManager.localKeysOf(item, backupById[item.mediaId]).any { it in cloudIdentifiers },
                                     selected = item.hiddenPath in selectedPaths,
@@ -2340,7 +2340,7 @@ private fun hiddenPreviewFile(context: Context, mediaId: Long): File =
 private fun PrivateCell(
     item: HiddenPhotoEntity,
     previewFile: File,
-    previewKey: String,
+    previewTick: Int,
     cloudBackedUp: Boolean,
     selected: Boolean,
     selectionMode: Boolean,
@@ -2349,6 +2349,15 @@ private fun PrivateCell(
 ) {
     val context = LocalContext.current
     val interaction = remember { MutableInteractionSource() }
+    // 预览图可能在后台补生成：文件出现后改变 cache key 让 Coil 重新加载；
+    // 还未生成时保持同一个 key，不反复重试。
+    val previewKey = remember(previewFile, previewTick) {
+        if (previewFile.exists() && previewFile.length() > 0) {
+            "hidden-${item.mediaId}-${previewFile.length()}-${previewFile.lastModified()}"
+        } else {
+            "hidden-${item.mediaId}-missing"
+        }
+    }
     Box(
         modifier = Modifier
             .aspectRatio(1f)

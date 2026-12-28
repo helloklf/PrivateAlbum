@@ -1291,12 +1291,20 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
         }
     }
 
-    /** 给还缺预览图的隐藏照片补生成预览（root 拷贝到缓存后解码缩小），完成后回调补生成数量 */
-    fun ensureHiddenPreviews(onDone: (generated: Int) -> Unit) {
+    /**
+     * 给还缺预览图的隐藏照片补生成预览（SAF 读取隐藏文件后解码缩小）。
+     * 每生成一批通过 [onProgress] 通知界面刷新缩略图，全部完成后回调 [onDone] 补生成数量。
+     */
+    fun ensureHiddenPreviews(
+        onDone: (generated: Int) -> Unit,
+        onProgress: () -> Unit = {},
+    ) {
         viewModelScope.launch {
             val items = dao.getHidden()
             val generated = if (items.any { !privateAlbum.previewFile(it.mediaId).exists() }) {
-                privateAlbum.ensurePreviews(items)
+                privateAlbum.ensurePreviews(items) {
+                    withContext(Dispatchers.Main.immediate) { onProgress() }
+                }
             } else {
                 0
             }

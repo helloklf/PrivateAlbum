@@ -133,8 +133,14 @@ class PrivateAlbumManager(
         }
     }
 
-    /** 给缺预览图的隐藏照片补生成预览（需要已授权 Pictures 目录，走 SAF 读取隐藏文件） */
-    suspend fun ensurePreviews(items: List<HiddenPhotoEntity>): Int {
+    /**
+     * 给缺预览图的隐藏照片补生成预览（需要已授权 Pictures 目录，走 SAF 读取隐藏文件）。
+     * 每生成 [PREVIEW_PROGRESS_STEP] 张回调一次进度，界面可以边生成边刷新缩略图。
+     */
+    suspend fun ensurePreviews(
+        items: List<HiddenPhotoEntity>,
+        onProgress: (suspend (generated: Int) -> Unit)? = null,
+    ): Int {
         if (savedTreeUri() == null) return 0
         val missing = items.filter { !previewFile(it.mediaId).exists() }
         if (missing.isEmpty()) return 0
@@ -148,6 +154,7 @@ class PrivateAlbumManager(
                     }
                 } catch (_: Exception) {
                 }
+                if (ok > 0 && ok % PREVIEW_PROGRESS_STEP == 0) onProgress?.invoke(ok)
             }
             ok
         }
@@ -2556,6 +2563,8 @@ class PrivateAlbumManager(
     companion object {
         /** 隐私相册预览图的最大边长（像素） */
         const val PREVIEW_MAX_SIDE = 800
+        /** 补生成预览时每多少张回调一次进度，让界面边生成边显示缩略图 */
+        private const val PREVIEW_PROGRESS_STEP = 16
         /** 隐藏目录（相对 /storage/emulated/0/），以 "." 开头的目录媒体库不索引 */
         const val HIDDEN_ROOT_REL = "Pictures/.PrivateAlbum"
         const val ROOT_PREFIX = "/storage/emulated/0/"
