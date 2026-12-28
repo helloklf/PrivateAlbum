@@ -145,15 +145,15 @@ object QqChatManager {
         return bytes.joinToString("") { "%02x".format(it) }
     }
 
-    fun savedFileName(item: QqChatImage): String = "${savedHash(item)}.jpg"
+    fun savedFileName(item: QqChatImage, ext: String = "jpg"): String = "${savedHash(item)}.$ext"
 
-    /** 校验这张 QQ 图片是否已经保存到相册（按哈希文件名 + Pictures/藏图 目录查询） */
+    /** 校验这张 QQ 图片是否已经保存到相册（按哈希文件名前缀 + Pictures/藏图 目录查询，不限于扩展名） */
     fun isSaved(context: Context, item: QqChatImage): Boolean = runCatching {
         val resolver = context.contentResolver
-        val selection = "${MediaStore.Images.Media.DISPLAY_NAME} = ? AND " +
+        val selection = "${MediaStore.Images.Media.DISPLAY_NAME} LIKE ? AND " +
             "${MediaStore.Images.Media.RELATIVE_PATH} LIKE ?"
         val args = arrayOf(
-            savedFileName(item),
+            "${savedHash(item)}.%",
             "${Environment.DIRECTORY_PICTURES}/藏图%",
         )
         resolver.query(
@@ -164,6 +164,26 @@ object QqChatManager {
             null,
         )?.use { it.moveToFirst() } == true
     }.getOrDefault(false)
+
+    /** 图片文件格式（扩展名 + MIME），按文件头魔数判断 */
+    data class ImageFormat(val ext: String, val mime: String)
+
+    fun probeImageFormat(file: File): ImageFormat {
+        val head = ByteArray(16)
+        val n = runCatching { file.inputStream().use { it.read(head) } }.getOrDefault(0)
+        fun at(i: Int): Int = if (i < n) head[i].toInt() and 0xFF else -1
+        return when {
+            at(0) == 0xFF && at(1) == 0xD8 -> ImageFormat("jpg", "image/jpeg")
+            at(0) == 0x89 && at(1) == 0x50 && at(2) == 0x4E && at(3) == 0x47 -> ImageFormat("png", "image/png")
+            at(0) == 0x47 && at(1) == 0x49 && at(2) == 0x46 -> ImageFormat("gif", "image/gif")
+            at(0) == 0x42 && at(1) == 0x4D -> ImageFormat("bmp", "image/bmp")
+            at(0) == 0x52 && at(1) == 0x49 && at(2) == 0x46 && at(3) == 0x46 &&
+                at(8) == 0x57 && at(9) == 0x45 && at(10) == 0x42 && at(11) == 0x50 ->
+                ImageFormat("webp", "image/webp")
+            at(4) == 0x66 && at(5) == 0x74 && at(6) == 0x79 && at(7) == 0x70 -> ImageFormat("heic", "image/heic")
+            else -> ImageFormat("jpg", "image/jpeg")
+        }
+    }
 
     /** 用 root 把 QQ 私有目录里的文件复制到 App 可读的位置，并改回 App 自己的 uid/权限 */
     fun copyToLocal(srcPath: String, dst: File): Boolean {
@@ -342,6 +362,19 @@ class QqChatImageLoader(context: Context) {
                 runCatching { tmp.delete() }
             }
         }
+
+    /** 导出原始文件（不处理像素，保留原格式），用于底部「保存」保存原图 */
+    suspend fun exportOriginal(item: QqChatImage, outFile: File): Boolean = withContext(Dispatchers.IO) {
+        val key = md5(item.path)
+        val tmp = File(workDir, key + "_orig")
+        if (!copyMutex.withLock { QqChatManager.copyToLocal(item.path, tmp) }) return@withContext false
+        try {
+            outFile.parentFile?.mkdirs()
+            runCatching { tmp.copyTo(outFile, overwrite = true) }.isSuccess && outFile.length() > 0L
+        } finally {
+            runCatching { tmp.delete() }
+        }
+    }
 
     /** 导出为 JPEG 文件（用于保存到系统相册）：混淆图导出解混淆后的画面 */
     suspend fun exportJpeg(item: QqChatImage, outFile: File): Boolean = withContext(Dispatchers.IO) {

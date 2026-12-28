@@ -344,14 +344,19 @@ internal fun transformedGalleryName(displayName: String, mode: ObfuscateMode): S
     return "${base}_${mode.label}_$ts.jpg"
 }
 
-/** 把处理后的 JPEG 文件写入系统相册 Pictures/藏图，失败时回滚插入的记录 */
-internal suspend fun saveImageToGallery(context: Context, source: File, fileName: String): Boolean =
+/** 把文件写入系统相册 Pictures/藏图，失败时回滚插入的记录 */
+internal suspend fun saveImageToGallery(
+    context: Context,
+    source: File,
+    fileName: String,
+    mimeType: String = "image/jpeg",
+): Boolean =
     withContext(Dispatchers.IO) {
         if (!source.exists() || source.length() <= 0) return@withContext false
         val resolver = context.contentResolver
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
-            put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+            put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
             put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/藏图")
             put(MediaStore.MediaColumns.IS_PENDING, 1)
         }

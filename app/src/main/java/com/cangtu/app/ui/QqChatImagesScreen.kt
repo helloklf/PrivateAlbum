@@ -237,10 +237,16 @@ fun QqChatImagesScreen(onBack: () -> Unit) {
                     skipped++
                     return@forEachIndexed
                 }
-                val out = File(outDir, "qq_save_${System.nanoTime()}.jpg")
-                val exported = loader.exportJpeg(item, out)
+                val out = File(outDir, "qq_save_${System.nanoTime()}")
+                val exported = loader.exportOriginal(item, out)
                 if (exported) {
-                    val saved = saveImageToGallery(context, out, QqChatManager.savedFileName(item))
+                    val fmt = withContext(Dispatchers.IO) { QqChatManager.probeImageFormat(out) }
+                    val saved = saveImageToGallery(
+                        context,
+                        out,
+                        QqChatManager.savedFileName(item, fmt.ext),
+                        fmt.mime,
+                    )
                     if (saved) ok++ else if (withContext(Dispatchers.IO) { QqChatManager.isSaved(context, item) }) skipped++
                 }
                 runCatching { out.delete() }
@@ -929,12 +935,29 @@ private fun QqChatDetailPage(
     LaunchedEffect(item.path) {
         saved = withContext(Dispatchers.IO) { QqChatManager.isSaved(context, item) }
     }
-    // 模式切换后旧导出文件作废，避免把原模式画面保存/分享出去
-    LaunchedEffect(mode) {
-        if (exportMode != mode) {
-            exportFile?.let { runCatching { it.delete() } }
-            exportFile = null
+    // 模式切换后旧导出文件作废；处于混淆/解混淆模式时提前生成处理后的文件，供图片右下角保存图标使用
+    LaunchedEffect(mode, state?.loading) {
+        if (state?.loading == true) return@LaunchedEffect
+        if (mode == null) {
+            if (exportMode != null || exportFile != null) {
+                exportFile?.let { runCatching { it.delete() } }
+                exportFile = null
+                exportMode = null
+            }
+            return@LaunchedEffect
+        }
+        if (exportMode == mode && exportFile?.exists() == true) return@LaunchedEffect
+        exportFile?.let { runCatching { it.delete() } }
+        exportFile = null
+        val dir = File(context.cacheDir, "qq_chat_export").apply { mkdirs() }
+        val out = File(dir, "qq_trans_${System.nanoTime()}.jpg")
+        val decode = mode == ObfuscateMode.DEOBFUSCATE
+        val ok = withContext(Dispatchers.IO) { loader.exportJpegTransformed(item, out, decode) }
+        if (ok) {
+            exportFile = out
             exportMode = mode
+        } else {
+            runCatching { out.delete() }
         }
     }
     DisposableEffect(item.path) {
@@ -976,18 +999,30 @@ private fun QqChatDetailPage(
         }
     }
 
-    fun saveCurrent() {
-        if (saved == true) return
-        withExport { file ->
+    fun saveOriginal() {
+        if (saved == true || actionBusy != null) return
+        scope.launch {
             actionBusy = "正在保存…"
+            val dir = File(context.cacheDir, "qq_chat_work").apply { mkdirs() }
+            val out = File(dir, "qq_orig_${System.nanoTime()}")
+            val exported = withContext(Dispatchers.IO) { loader.exportOriginal(item, out) }
+            if (!exported) {
+                actionBusy = null
+                runCatching { out.delete() }
+                Toast.makeText(context, "保存失败", Toast.LENGTH_SHORT).show()
+                return@launch
+            }
             if (withContext(Dispatchers.IO) { QqChatManager.isSaved(context, item) }) {
                 actionBusy = null
                 saved = true
+                runCatching { out.delete() }
                 Toast.makeText(context, "已保存过，无需重复保存", Toast.LENGTH_SHORT).show()
-                return@withExport
+                return@launch
             }
-            val ok = saveImageToGallery(context, file, QqChatManager.savedFileName(item))
+            val fmt = withContext(Dispatchers.IO) { QqChatManager.probeImageFormat(out) }
+            val ok = saveImageToGallery(context, out, QqChatManager.savedFileName(item, fmt.ext), fmt.mime)
             actionBusy = null
+            runCatching { out.delete() }
             if (ok) {
                 saved = true
                 Toast.makeText(context, "已保存到相册", Toast.LENGTH_SHORT).show()
@@ -1026,6 +1061,18 @@ private fun QqChatDetailPage(
                 ) {
                     CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
                 }
+            }
+            // 左上角选中混淆/解混淆时，图片右下角显示保存处理结果的图标（与其他详情弹窗一致）
+            val saveFile = exportFile
+            if (mode != null && saveFile != null && exportMode == mode && state?.loading == false) {
+                SaveToGalleryButton(
+                    file = saveFile,
+                    displayName = item.name,
+                    mode = mode,
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(10.dp),
+                )
             }
         }
     }
@@ -1103,7 +1150,7 @@ private fun QqChatDetailPage(
                 val alreadySaved = saved == true
                 // 与隐私相册云盘详情的「已下载」按钮一致：禁用态 TextButton 直接显示状态文字
                 TextButton(
-                    onClick = { saveCurrent() },
+                    onClick = { saveOriginal() },
                     enabled = !alreadySaved && actionBusy == null && state != null && !state.loading,
                     contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                     modifier = Modifier.height(36.dp),
