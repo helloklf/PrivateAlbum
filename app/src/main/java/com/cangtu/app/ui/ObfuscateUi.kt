@@ -108,6 +108,7 @@ internal fun ObfuscateMenuButton(
     modifier: Modifier = Modifier,
 ) {
     var expanded by remember { mutableStateOf(false) }
+    val active = activeMode != null
     Box(modifier) {
         IconButton(
             onClick = { expanded = true },
@@ -121,11 +122,20 @@ internal fun ObfuscateMenuButton(
                     color = MaterialTheme.colorScheme.primary,
                 )
             } else {
-                MaskIcon(
-                    modifier = Modifier.size(20.dp),
-                    tint = if (activeMode != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                    cutoutColor = MaterialTheme.colorScheme.surfaceContainerLow,
-                )
+                // 启用混淆/解混淆时显示实心紫色圆形高亮，避免只改图标颜色看不出来
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(CircleShape)
+                        .background(if (active) MaterialTheme.colorScheme.primary else Color.Transparent),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    MaskIcon(
+                        modifier = Modifier.size(19.dp),
+                        tint = if (active) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        cutoutColor = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerLow,
+                    )
+                }
             }
         }
         DropdownMenu(

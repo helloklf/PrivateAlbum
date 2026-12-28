@@ -12,29 +12,33 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 
 private val LightColors = lightColorScheme(
-    primary = Color(0xFF4355B9),
+    // 亮紫色强调色，替换原先偏灰的靛蓝
+    primary = Color(0xFF7C4DFF),
     onPrimary = Color.White,
-    primaryContainer = Color(0xFFDDE1FF),
-    onPrimaryContainer = Color(0xFF00105C),
-    secondary = Color(0xFF5B5D72),
-    secondaryContainer = Color(0xFFE0E1F9),
-    onSecondaryContainer = Color(0xFF181A2C),
+    primaryContainer = Color(0xFFEADDFF),
+    onPrimaryContainer = Color(0xFF25005A),
+    secondary = Color(0xFF6650A4),
+    onSecondary = Color.White,
+    secondaryContainer = Color(0xFFE8DEF8),
+    onSecondaryContainer = Color(0xFF21005D),
 )
 
 private val DarkColors = darkColorScheme(
-    primary = Color(0xFFB9C3FF),
-    onPrimary = Color(0xFF102478),
-    primaryContainer = Color(0xFF2A3C8F),
-    onPrimaryContainer = Color(0xFFDDE1FF),
-    secondary = Color(0xFFC4C5DD),
-    secondaryContainer = Color(0xFF434659),
-    onSecondaryContainer = Color(0xFFE0E1F9),
+    primary = Color(0xFFD2BCFF),
+    onPrimary = Color(0xFF3A1D8A),
+    primaryContainer = Color(0xFF5A3FD6),
+    onPrimaryContainer = Color(0xFFF0E6FF),
+    secondary = Color(0xFFCCC2DC),
+    onSecondary = Color(0xFF332D41),
+    secondaryContainer = Color(0xFF4A4458),
+    onSecondaryContainer = Color(0xFFE8DEF8),
 )
 
 @Composable
 fun CangTuTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
-    dynamicColor: Boolean = true,
+    // 固定使用自定义亮紫色方案，不再跟随系统壁纸动态取色
+    dynamicColor: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     val colorScheme = when {
