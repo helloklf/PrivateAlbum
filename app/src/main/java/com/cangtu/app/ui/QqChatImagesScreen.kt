@@ -28,6 +28,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.PagerDefaults
+import androidx.compose.foundation.pager.PagerSnapDistance
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -62,6 +66,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -214,24 +219,31 @@ fun QqChatImagesScreen(onBack: () -> Unit) {
         if (targets.isEmpty() || busyText != null) return
         scope.launch {
             var ok = 0
+            var skipped = 0
             val outDir = File(context.cacheDir, "qq_chat_work").apply { mkdirs() }
             targets.forEachIndexed { index, item ->
                 busyText = "正在保存 ${index + 1}/${targets.size}…"
+                if (withContext(Dispatchers.IO) { QqChatManager.isSaved(context, item) }) {
+                    skipped++
+                    return@forEachIndexed
+                }
                 val out = File(outDir, "qq_save_${System.nanoTime()}.jpg")
                 val exported = loader.exportJpeg(item, out)
                 if (exported) {
-                    val saved = saveImageToGallery(context, out, "QQ_${item.name}.jpg")
-                    if (saved) ok++
+                    val saved = saveImageToGallery(context, out, QqChatManager.savedFileName(item))
+                    if (saved) ok++ else if (withContext(Dispatchers.IO) { QqChatManager.isSaved(context, item) }) skipped++
                 }
                 runCatching { out.delete() }
             }
             busyText = null
             if (thenClear) selectedPaths = emptySet()
-            Toast.makeText(
-                context,
-                if (ok == targets.size) "已保存 $ok 张到相册" else "已保存 $ok 张，失败 ${targets.size - ok} 张",
-                Toast.LENGTH_SHORT,
-            ).show()
+            val msg = buildString {
+                append("已保存 $ok 张")
+                if (skipped > 0) append("，跳过 $skipped 张已保存")
+                val failed = targets.size - ok - skipped
+                if (failed > 0) append("，失败 $failed 张")
+            }
+            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -512,16 +524,14 @@ fun QqChatImagesScreen(onBack: () -> Unit) {
         }
 
         viewing?.let { item ->
-            val index = sortedImages.indexOfFirst { it.path == item.path }
             QqChatImageViewer(
-                item = item,
-                index = if (index >= 0) index else 0,
-                total = sortedImages.size,
+                images = sortedImages,
+                initialPath = item.path,
                 loader = loader,
                 onClose = { viewing = null },
-                onDeleted = {
-                    images = images?.filterNot { it.path == item.path }
-                    selectedPaths = selectedPaths - item.path
+                onDeleted = { deleted ->
+                    images = images?.filterNot { it.path == deleted.path }
+                    selectedPaths = selectedPaths - deleted.path
                     viewing = null
                 },
             )
@@ -736,55 +746,58 @@ private fun QqChatCell(
     }
 }
 
+private data class QqDetailImageState(
+    val loading: Boolean = true,
+    val bitmap: Bitmap? = null,
+    val failed: Boolean = false,
+    val mode: ObfuscateMode? = null,
+    val obfuscated: Boolean = false,
+)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun QqChatImageViewer(
-    item: QqChatImage,
-    index: Int,
-    total: Int,
+    images: List<QqChatImage>,
+    initialPath: String,
     loader: QqChatImageLoader,
     onClose: () -> Unit,
-    onDeleted: () -> Unit,
+    onDeleted: (QqChatImage) -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val configuration = LocalConfiguration.current
     val isLandscape = configuration.screenWidthDp > configuration.screenHeightDp
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val initialPage = remember(initialPath, images) {
+        images.indexOfFirst { it.path == initialPath }.coerceAtLeast(0)
+    }
+    val pagerState = rememberPagerState(initialPage = initialPage) { images.size }
+    val pagerFling = PagerDefaults.flingBehavior(
+        state = pagerState,
+        pagerSnapDistance = PagerSnapDistance.atMost(1),
+    )
+    val states = remember { mutableStateMapOf<String, QqDetailImageState>() }
 
-    var bitmap by remember(item.path) { mutableStateOf<Bitmap?>(null) }
-    var obfuscated by remember(item.path) { mutableStateOf(loader.isObfuscated(item.path) == true) }
-    var mode by remember(item.path) { mutableStateOf<ObfuscateMode?>(null) }
-    var loading by remember(item.path) { mutableStateOf(true) }
-    var switching by remember(item.path) { mutableStateOf(false) }
-    var failed by remember(item.path) { mutableStateOf(false) }
-    var exportFile by remember(item.path) { mutableStateOf<File?>(null) }
-    var actionBusy by remember(item.path) { mutableStateOf<String?>(null) }
-    var confirmDelete by remember(item.path) { mutableStateOf(false) }
-
-    LaunchedEffect(item.path) {
-        val bmp = loader.loadFull(item)
-        if (bmp != null) {
-            bitmap = bmp
+    fun loadPage(item: QqChatImage) {
+        if (states[item.path] != null) return
+        states[item.path] = QqDetailImageState(loading = true)
+        scope.launch {
+            val bmp = withContext(Dispatchers.IO) { loader.loadFull(item) }
             val recognized = loader.isObfuscated(item.path) == true
-            obfuscated = recognized
-            mode = if (recognized) ObfuscateMode.DEOBFUSCATE else null
-        } else {
-            failed = true
+            states[item.path] = QqDetailImageState(
+                loading = false,
+                bitmap = bmp,
+                failed = bmp == null,
+                mode = if (recognized) ObfuscateMode.DEOBFUSCATE else null,
+                obfuscated = recognized,
+            )
         }
-        loading = false
-    }
-    DisposableEffect(item.path) {
-        onDispose { runCatching { exportFile?.delete() } }
     }
 
-    fun switchMode(newMode: ObfuscateMode?) {
-        if (loading || switching) return
-        if (newMode == mode && bitmap != null) return
-        switching = true
-        mode = newMode
-        exportFile?.let { runCatching { it.delete() } }
-        exportFile = null
+    fun switchMode(item: QqChatImage, newMode: ObfuscateMode?) {
+        val st = states[item.path] ?: return
+        if (st.loading || st.mode == newMode) return
+        states[item.path] = st.copy(loading = true, mode = newMode)
         scope.launch {
             val decode: Boolean? = when (newMode) {
                 ObfuscateMode.OBFUSCATE -> false
@@ -792,61 +805,20 @@ private fun QqChatImageViewer(
                 null -> null
             }
             val bmp = withContext(Dispatchers.IO) { loader.loadFullTransformed(item, decode) }
-            if (bmp != null) {
-                bitmap = bmp
-                failed = false
-            } else {
-                failed = true
-            }
-            switching = false
+            val cur = states[item.path] ?: return@launch
+            if (cur.mode != newMode) return@launch
+            states[item.path] = cur.copy(
+                loading = false,
+                bitmap = bmp ?: cur.bitmap,
+                failed = bmp == null,
+            )
         }
     }
 
-    fun withExport(block: suspend (File) -> Unit) {
-        if (actionBusy != null) return
-        scope.launch {
-            val cached = exportFile?.takeIf { it.exists() && it.length() > 0L }
-            val file = cached ?: run {
-                actionBusy = "正在准备图片…"
-                val dir = File(context.cacheDir, "qq_chat_export").apply { mkdirs() }
-                val out = File(dir, "qq_${System.nanoTime()}.jpg")
-                val decode: Boolean? = when (mode) {
-                    ObfuscateMode.OBFUSCATE -> false
-                    ObfuscateMode.DEOBFUSCATE -> true
-                    null -> null
-                }
-                val ok = withContext(Dispatchers.IO) { loader.exportJpegTransformed(item, out, decode) }
-                actionBusy = null
-                if (ok) {
-                    exportFile = out
-                    out
-                } else {
-                    runCatching { out.delete() }
-                    null
-                }
-            }
-            if (file == null) {
-                Toast.makeText(context, "导出图片失败", Toast.LENGTH_SHORT).show()
-                return@launch
-            }
-            runCatching { block(file) }.onFailure {
-                Toast.makeText(context, "操作失败：${it.message ?: "未知错误"}", Toast.LENGTH_SHORT).show()
-            }
-        }
-    }
-
-    fun saveCurrent() {
-        withExport { file ->
-            actionBusy = "正在保存…"
-            val ok = saveImageToGallery(context, file, "QQ_${item.name}.jpg")
-            actionBusy = null
-            Toast.makeText(
-                context,
-                if (ok) "已保存到相册" else "保存失败",
-                Toast.LENGTH_SHORT,
-            ).show()
-        }
-    }
+    val currentItem = images.getOrNull(
+        pagerState.currentPage.coerceIn(0, maxOf(0, images.size - 1)),
+    ) ?: return
+    val currentState = states[currentItem.path]
 
     ModalBottomSheet(
         onDismissRequest = onClose,
@@ -866,22 +838,26 @@ private fun QqChatImageViewer(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     ObfuscateMenuButton(
-                        activeMode = mode,
-                        busy = switching,
-                        enabled = !loading && !switching,
-                        onSelect = { switchMode(it) },
-                        onShowOriginal = { switchMode(null) },
+                        activeMode = currentState?.mode,
+                        busy = currentState?.loading == true,
+                        enabled = currentState != null && !currentState.loading,
+                        onSelect = { mode -> switchMode(currentItem, mode) },
+                        onShowOriginal = { switchMode(currentItem, null) },
                     )
                     Text(
-                        text = if (item.width > 0 && item.height > 0) "${item.width} × ${item.height}" else "",
+                        text = if (currentItem.width > 0 && currentItem.height > 0) {
+                            "${currentItem.width} × ${currentItem.height}"
+                        } else {
+                            ""
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(start = 2.dp),
                     )
                 }
-                if (total > 1) {
+                if (images.size > 1) {
                     Text(
-                        "${index + 1} / $total",
+                        "${pagerState.currentPage + 1} / ${images.size}",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier
@@ -898,170 +874,300 @@ private fun QqChatImageViewer(
                 .fillMaxHeight(0.90f)
                 .blockSheetSwipe(),
         ) {
-            val imageContent: @Composable (Modifier) -> Unit = { modifier ->
+            HorizontalPager(
+                state = pagerState,
+                flingBehavior = pagerFling,
+                modifier = Modifier.fillMaxSize(),
+                pageSpacing = 16.dp,
+            ) { page ->
+                val item = images.getOrNull(page) ?: return@HorizontalPager
+                LaunchedEffect(item.path) { loadPage(item) }
+                QqChatDetailPage(
+                    item = item,
+                    state = states[item.path],
+                    isLandscape = isLandscape,
+                    loader = loader,
+                    onDeleted = onDeleted,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun QqChatDetailPage(
+    item: QqChatImage,
+    state: QqDetailImageState?,
+    isLandscape: Boolean,
+    loader: QqChatImageLoader,
+    onDeleted: (QqChatImage) -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var exportFile by remember(item.path) { mutableStateOf<File?>(null) }
+    var exportMode by remember(item.path) { mutableStateOf<ObfuscateMode?>(null) }
+    var actionBusy by remember(item.path) { mutableStateOf<String?>(null) }
+    var saved by remember(item.path) { mutableStateOf<Boolean?>(null) }
+    var confirmDelete by remember(item.path) { mutableStateOf(false) }
+
+    val mode = state?.mode
+    LaunchedEffect(item.path) {
+        saved = withContext(Dispatchers.IO) { QqChatManager.isSaved(context, item) }
+    }
+    // 模式切换后旧导出文件作废，避免把原模式画面保存/分享出去
+    LaunchedEffect(mode) {
+        if (exportMode != mode) {
+            exportFile?.let { runCatching { it.delete() } }
+            exportFile = null
+            exportMode = mode
+        }
+    }
+    DisposableEffect(item.path) {
+        onDispose { runCatching { exportFile?.delete() } }
+    }
+
+    fun withExport(block: suspend (File) -> Unit) {
+        if (actionBusy != null) return
+        scope.launch {
+            val cached = exportFile?.takeIf { it.exists() && it.length() > 0L && exportMode == mode }
+            val file = cached ?: run {
+                actionBusy = "正在准备图片…"
+                val dir = File(context.cacheDir, "qq_chat_export").apply { mkdirs() }
+                val out = File(dir, "qq_${System.nanoTime()}.jpg")
+                val decode: Boolean? = when (mode) {
+                    ObfuscateMode.OBFUSCATE -> false
+                    ObfuscateMode.DEOBFUSCATE -> true
+                    null -> null
+                }
+                val ok = withContext(Dispatchers.IO) { loader.exportJpegTransformed(item, out, decode) }
+                actionBusy = null
+                if (ok) {
+                    exportFile?.let { runCatching { it.delete() } }
+                    exportFile = out
+                    exportMode = mode
+                    out
+                } else {
+                    runCatching { out.delete() }
+                    null
+                }
+            }
+            if (file == null) {
+                Toast.makeText(context, "导出图片失败", Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            runCatching { block(file) }.onFailure {
+                Toast.makeText(context, "操作失败：${it.message ?: "未知错误"}", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    fun saveCurrent() {
+        if (saved == true) return
+        withExport { file ->
+            actionBusy = "正在保存…"
+            if (withContext(Dispatchers.IO) { QqChatManager.isSaved(context, item) }) {
+                actionBusy = null
+                saved = true
+                Toast.makeText(context, "已保存过，无需重复保存", Toast.LENGTH_SHORT).show()
+                return@withExport
+            }
+            val ok = saveImageToGallery(context, file, QqChatManager.savedFileName(item))
+            actionBusy = null
+            if (ok) {
+                saved = true
+                Toast.makeText(context, "已保存到相册", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(context, "保存失败", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    val imageContent: @Composable (Modifier) -> Unit = { modifier ->
+        Box(
+            modifier = modifier
+                .clip(RoundedCornerShape(14.dp))
+                .background(MaterialTheme.colorScheme.surfaceVariant),
+            contentAlignment = Alignment.Center,
+        ) {
+            val bmp = state?.bitmap
+            when {
+                bmp != null -> Image(
+                    bitmap = bmp.asImageBitmap(),
+                    contentDescription = item.name,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxSize(),
+                )
+                state?.failed == true -> Text(
+                    "无法读取该图片",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                else -> CircularProgressIndicator()
+            }
+            if (state?.loading == true || actionBusy != null) {
                 Box(
-                    modifier = modifier
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(MaterialTheme.colorScheme.surfaceVariant),
+                    Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.25f)),
                     contentAlignment = Alignment.Center,
                 ) {
-                    val bmp = bitmap
-                    when {
-                        bmp != null -> Image(
-                            bitmap = bmp.asImageBitmap(),
-                            contentDescription = item.name,
-                            contentScale = ContentScale.Fit,
-                            modifier = Modifier.fillMaxSize(),
-                        )
-                        failed -> Text(
-                            "无法读取该图片",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        else -> CircularProgressIndicator()
-                    }
-                    if (switching || actionBusy != null) {
-                        Box(
-                            Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.25f)),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
-                        }
-                    }
+                    CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
                 }
             }
-            val infoContent: @Composable () -> Unit = {
-                Column {
-                    Text(
-                        item.name,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        "大小：${formatQqSize(item.size)} · 修改时间：${formatQqTime(item.modifiedMs)}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    if (obfuscated) {
+        }
+    }
+
+    val infoContent: @Composable () -> Unit = {
+        Column {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    item.name,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (saved == true) {
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                    ) {
                         Text(
-                            "已识别为混淆图，可在左上角切换解混淆 / 原图",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.primary,
+                            "已保存",
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer,
                         )
                     }
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            Text(
+                "大小：${formatQqSize(item.size)} · 修改时间：${formatQqTime(item.modifiedMs)}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (state?.obfuscated == true) {
+                Text(
+                    "已识别为混淆图，可在左上角切换解混淆 / 原图",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
+            Text(
+                "位置：${item.path}",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 3,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(10.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                val btnPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp)
+                FilledTonalButton(
+                    onClick = { withExport { file -> setFileAsWallpaper(context, file) } },
+                    enabled = actionBusy == null && state != null && !state.loading,
+                    contentPadding = btnPadding,
+                    modifier = Modifier.height(36.dp),
+                ) {
+                    Text("设为壁纸", style = MaterialTheme.typography.labelLarge)
+                }
+                Spacer(Modifier.width(8.dp))
+                OutlinedButton(
+                    onClick = {
+                        withExport { file ->
+                            val uri = FileProvider.getUriForFile(
+                                context,
+                                context.packageName + ".fileprovider",
+                                file,
+                            )
+                            sharePhoto(context, uri.toString())
+                        }
+                    },
+                    enabled = actionBusy == null && state != null && !state.loading,
+                    contentPadding = btnPadding,
+                    modifier = Modifier.height(36.dp),
+                ) {
+                    Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("分享", style = MaterialTheme.typography.labelLarge)
+                }
+                Spacer(Modifier.weight(1f))
+                val alreadySaved = saved == true
+                TextButton(
+                    onClick = { saveCurrent() },
+                    enabled = !alreadySaved && actionBusy == null && state != null && !state.loading,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                ) {
                     Text(
-                        "位置：${item.path}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
+                        if (alreadySaved) "已保存" else "保存",
+                        color = if (alreadySaved) {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        } else {
+                            MaterialTheme.colorScheme.primary
+                        },
+                        fontWeight = FontWeight.SemiBold,
                     )
-                    Spacer(Modifier.height(10.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        val btnPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp)
-                        FilledTonalButton(
-                            onClick = {
-                                withExport { file -> setFileAsWallpaper(context, file) }
-                            },
-                            enabled = actionBusy == null,
-                            contentPadding = btnPadding,
-                            modifier = Modifier.height(36.dp),
-                        ) {
-                            Text("设为壁纸", style = MaterialTheme.typography.labelLarge)
-                        }
-                        Spacer(Modifier.width(8.dp))
-                        OutlinedButton(
-                            onClick = {
-                                withExport { file ->
-                                    val uri = FileProvider.getUriForFile(
-                                        context,
-                                        context.packageName + ".fileprovider",
-                                        file,
-                                    )
-                                    sharePhoto(context, uri.toString())
-                                }
-                            },
-                            enabled = actionBusy == null,
-                            contentPadding = btnPadding,
-                            modifier = Modifier.height(36.dp),
-                        ) {
-                            Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("分享", style = MaterialTheme.typography.labelLarge)
-                        }
-                        Spacer(Modifier.weight(1f))
-                        TextButton(
-                            onClick = { saveCurrent() },
-                            enabled = actionBusy == null,
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                        ) {
-                            Text(
-                                "保存",
-                                color = MaterialTheme.colorScheme.primary,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                        }
-                        TextButton(
-                            onClick = { confirmDelete = true },
-                            enabled = actionBusy == null,
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
-                        ) {
-                            Text(
-                                "删除",
-                                color = MaterialTheme.colorScheme.error,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                        }
-                    }
+                }
+                TextButton(
+                    onClick = { confirmDelete = true },
+                    enabled = actionBusy == null && state != null && !state.loading,
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                ) {
+                    Text(
+                        "删除",
+                        color = MaterialTheme.colorScheme.error,
+                        fontWeight = FontWeight.SemiBold,
+                    )
                 }
             }
-            if (isLandscape) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(horizontal = 20.dp)
-                        .padding(bottom = 10.dp),
-                ) {
-                    imageContent(
-                        Modifier
-                            .weight(1.15f)
-                            .fillMaxHeight()
-                            .padding(bottom = 6.dp),
-                    )
-                    Spacer(Modifier.width(16.dp))
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxHeight()
-                            .verticalScroll(rememberScrollState()),
-                    ) {
-                        infoContent()
-                        Spacer(Modifier.height(4.dp))
-                    }
-                }
-            } else {
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(horizontal = 20.dp)
-                        .padding(bottom = 20.dp),
-                ) {
-                    imageContent(
-                        Modifier
-                            .fillMaxWidth()
-                            .weight(1f)
-                            .padding(bottom = 8.dp),
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    infoContent()
-                }
+        }
+    }
+
+    if (isLandscape) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 10.dp),
+        ) {
+            imageContent(
+                Modifier
+                    .weight(1.15f)
+                    .fillMaxHeight()
+                    .padding(bottom = 6.dp),
+            )
+            Spacer(Modifier.width(16.dp))
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .verticalScroll(rememberScrollState()),
+            ) {
+                infoContent()
+                Spacer(Modifier.height(4.dp))
             }
+        }
+    } else {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 20.dp),
+        ) {
+            imageContent(
+                Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .padding(bottom = 8.dp),
+            )
+            Spacer(Modifier.height(6.dp))
+            infoContent()
         }
     }
 
@@ -1085,7 +1191,7 @@ private fun QqChatImageViewer(
                             exportFile?.let { runCatching { it.delete() } }
                             exportFile = null
                             Toast.makeText(context, "已删除", Toast.LENGTH_SHORT).show()
-                            onDeleted()
+                            onDeleted(item)
                         } else {
                             Toast.makeText(context, "删除失败", Toast.LENGTH_SHORT).show()
                         }

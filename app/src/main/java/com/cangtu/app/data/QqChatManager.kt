@@ -4,7 +4,9 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
+import android.os.Environment
 import android.os.Process
+import android.provider.MediaStore
 import android.util.LruCache
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
@@ -97,6 +99,40 @@ object QqChatManager {
         }
         return deleted
     }
+
+    /**
+     * 保存到相册时使用的哈希文件名（带 .jpg）：
+     * 取 QQ 文件名里的哈希部分（Cache_<hash>），非典型哈希则退化为路径 MD5。
+     */
+    fun savedHash(item: QqChatImage): String {
+        val raw = item.name.removePrefix("Cache_").removeSuffix("_hd").trimStart('-')
+        if (raw.isNotEmpty() && raw.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) {
+            return raw.lowercase()
+        }
+        val bytes = java.security.MessageDigest.getInstance("MD5")
+            .digest(item.path.toByteArray(Charsets.UTF_8))
+        return bytes.joinToString("") { "%02x".format(it) }
+    }
+
+    fun savedFileName(item: QqChatImage): String = "${savedHash(item)}.jpg"
+
+    /** 校验这张 QQ 图片是否已经保存到相册（按哈希文件名 + Pictures/藏图 目录查询） */
+    fun isSaved(context: Context, item: QqChatImage): Boolean = runCatching {
+        val resolver = context.contentResolver
+        val selection = "${MediaStore.Images.Media.DISPLAY_NAME} = ? AND " +
+            "${MediaStore.Images.Media.RELATIVE_PATH} LIKE ?"
+        val args = arrayOf(
+            savedFileName(item),
+            "${Environment.DIRECTORY_PICTURES}/藏图%",
+        )
+        resolver.query(
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+            arrayOf(MediaStore.Images.Media._ID),
+            selection,
+            args,
+            null,
+        )?.use { it.moveToFirst() } == true
+    }.getOrDefault(false)
 
     /** 用 root 把 QQ 私有目录里的文件复制到 App 可读的位置，并改回 App 自己的 uid/权限 */
     fun copyToLocal(srcPath: String, dst: File): Boolean {
