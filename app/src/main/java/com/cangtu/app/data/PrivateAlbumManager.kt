@@ -7,13 +7,13 @@ import android.content.Intent
 import android.database.sqlite.SQLiteConstraintException
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.util.Base64
-import com.cangtu.app.analysis.BitmapLoader
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
@@ -48,7 +48,7 @@ import kotlin.math.roundToInt
  * - 恢复：需要用户一次性用 SAF 授权 `Pictures` 目录（只为读取隐藏目录里的原文件）；
  *   恢复时把文件内容读出来，通过 MediaStore 插回原目录（Pictures/DCIM/Download 等标准相册目录），
  *   再删掉隐藏文件。原目录是根目录自建相册（如 /sdcard/QQ）的，回退恢复到 Pictures/。
- * - 预览图：网格/详情显示 App 私有目录里的 800px 预览（隐藏后 App 无法按路径读隐藏文件）。
+ * - 预览图：网格/详情显示 App 私有目录里的正方形预览（最短边最多 400px，居中裁剪；隐藏后 App 无法按路径读隐藏文件）。
  */
 internal enum class HideMoveMode { ROOT, SHIZUKU, MEDIASTORE, SAF }
 
@@ -120,17 +120,55 @@ class PrivateAlbumManager(
         return File(dir, "$mediaId.jpg")
     }
 
-    /** 隐藏前：通过 MediaStore content URI 解一张缩小的预览图存到私有目录 */
+    /**
+     * 隐藏前：通过 MediaStore content URI 解码并生成正方形预览图存到私有目录。
+     * 最短边缩到 min(400, 原最短边)，再居中裁成正方形：
+     * 例如 800×1600 -> 0.5 倍后裁 400×400；200×800 不放大，裁 200×200。
+     */
     private suspend fun generatePreviewFromUri(mediaId: Long): Boolean = withContext(Dispatchers.IO) {
         try {
             val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, mediaId)
-            val bmp = BitmapLoader.decode(context.contentResolver, uri, PREVIEW_MAX_SIDE) ?: return@withContext false
-            previewFile(mediaId).outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 82, it) }
-            bmp.recycle()
+            val source = ImageDecoder.createSource(context.contentResolver, uri)
+            var targetSide = PREVIEW_SIZE
+            val bmp = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                val w = info.size.width
+                val h = info.size.height
+                if (w > 0 && h > 0) {
+                    val shortSide = minOf(w, h)
+                    targetSide = minOf(PREVIEW_SIZE, shortSide)
+                    val scale = targetSide.toFloat() / shortSide
+                    decoder.setTargetSize(
+                        max(1, (w * scale).roundToInt()),
+                        max(1, (h * scale).roundToInt()),
+                    )
+                }
+            } ?: return@withContext false
+            val square = cropCenterSquare(bmp, targetSide)
+            previewFile(mediaId).outputStream().use { square.compress(Bitmap.CompressFormat.JPEG, 82, it) }
+            square.recycle()
             true
         } catch (e: Exception) {
             false
         }
+    }
+
+    /** 从位图居中裁出正方形并缩放到 [target]×[target]；会回收传入的位图，返回新的位图 */
+    private fun cropCenterSquare(source: Bitmap, target: Int): Bitmap {
+        val w = source.width
+        val h = source.height
+        val side = minOf(w, h)
+        val left = (w - side) / 2
+        val top = (h - side) / 2
+        val square = if (left == 0 && top == 0 && side == w && side == h) {
+            source
+        } else {
+            Bitmap.createBitmap(source, left, top, side, side).also { source.recycle() }
+        }
+        if (square.width == target) return square
+        val scaled = Bitmap.createScaledBitmap(square, target, target, true)
+        if (scaled !== square) square.recycle()
+        return scaled
     }
 
     /**
@@ -167,29 +205,19 @@ class PrivateAlbumManager(
             if (bytes.isEmpty()) return false
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-            val longest = max(bounds.outWidth, bounds.outHeight)
-            if (longest <= 0) return false
+            val shortSide = minOf(bounds.outWidth, bounds.outHeight)
+            if (shortSide <= 0) return false
+            val targetSide = minOf(PREVIEW_SIZE, shortSide)
+            // 按最短边采样，保证解码后的短边不小于目标尺寸
             var sample = 1
-            while (longest / (sample * 2) >= PREVIEW_MAX_SIDE) sample *= 2
+            while (shortSide / (sample * 2) >= targetSide) sample *= 2
             val decoded = BitmapFactory.decodeByteArray(
                 bytes, 0, bytes.size,
                 BitmapFactory.Options().apply { inSampleSize = sample },
             ) ?: return false
-            val bmp = if (max(decoded.width, decoded.height) > PREVIEW_MAX_SIDE) {
-                val scale = PREVIEW_MAX_SIDE.toFloat() / max(decoded.width, decoded.height)
-                val scaled = Bitmap.createScaledBitmap(
-                    decoded,
-                    max(1, (decoded.width * scale).roundToInt()),
-                    max(1, (decoded.height * scale).roundToInt()),
-                    true,
-                )
-                if (scaled !== decoded) decoded.recycle()
-                scaled
-            } else {
-                decoded
-            }
-            dst.outputStream().use { bmp.compress(Bitmap.CompressFormat.JPEG, 82, it) }
-            bmp.recycle()
+            val square = cropCenterSquare(decoded, targetSide)
+            dst.outputStream().use { square.compress(Bitmap.CompressFormat.JPEG, 82, it) }
+            square.recycle()
             true
         } catch (e: Throwable) {
             false
@@ -2561,8 +2589,8 @@ class PrivateAlbumManager(
     }
 
     companion object {
-        /** 隐私相册预览图的最大边长（像素） */
-        const val PREVIEW_MAX_SIDE = 800
+        /** 隐私相册正方形预览图的边长上限（像素）；原图最短边更小时按原最短边 */
+        const val PREVIEW_SIZE = 400
         /** 补生成预览时每多少张回调一次进度，让界面边生成边显示缩略图 */
         private const val PREVIEW_PROGRESS_STEP = 16
         /** 隐藏目录（相对 /storage/emulated/0/），以 "." 开头的目录媒体库不索引 */

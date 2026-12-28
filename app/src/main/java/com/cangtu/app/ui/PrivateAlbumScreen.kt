@@ -759,42 +759,53 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                                 overflow = TextOverflow.Ellipsis,
                             )
                         } else {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            ) {
-                                // 进度条按 5% 一格，向下取整（如 99.999% 显示 95%）
-                                val uploadFraction = if (items.isEmpty()) {
-                                    0f
-                                } else {
-                                    (backedUpCount.toLong() * 20 / items.size).toInt() / 20f
-                                }
-                                // 用 Box 自己画轨道和填充，保证未上传部分的底色一定可见
-                                val clampedFraction = uploadFraction.coerceIn(0f, 1f)
-                                Box(
-                                    modifier = Modifier
-                                        .width(56.dp)
-                                        .height(6.dp)
-                                        .clip(RoundedCornerShape(50))
-                                        .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)),
-                                ) {
-                                    if (clampedFraction > 0f) {
-                                        Box(
-                                            modifier = Modifier
-                                                .fillMaxWidth(clampedFraction)
-                                                .fillMaxHeight()
-                                                .clip(RoundedCornerShape(50))
-                                                .background(MaterialTheme.colorScheme.primary),
-                                        )
-                                    }
-                                }
+                            if (cloudAuth == null) {
+                                // 未连接云盘时没有上传进度可言，只显示总数和未上传状态
                                 Text(
-                                    "已上传${backedUpCount}/${items.size}张",
+                                    "共${items.size}张，未上传",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
+                            } else {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    // 进度条按 5% 一格，向下取整（如 99.999% 显示 95%）
+                                    val uploadFraction = if (items.isEmpty()) {
+                                        0f
+                                    } else {
+                                        (backedUpCount.toLong() * 20 / items.size).toInt() / 20f
+                                    }
+                                    // 用 Box 自己画轨道和填充，保证未上传部分的底色一定可见
+                                    val clampedFraction = uploadFraction.coerceIn(0f, 1f)
+                                    Box(
+                                        modifier = Modifier
+                                            .width(56.dp)
+                                            .height(6.dp)
+                                            .clip(RoundedCornerShape(50))
+                                            .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)),
+                                    ) {
+                                        if (clampedFraction > 0f) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxWidth(clampedFraction)
+                                                    .fillMaxHeight()
+                                                    .clip(RoundedCornerShape(50))
+                                                    .background(MaterialTheme.colorScheme.primary),
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        "已上传${backedUpCount}/${items.size}张",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                             }
                         }
                     }

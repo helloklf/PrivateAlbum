@@ -1300,7 +1300,8 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
         onProgress: () -> Unit = {},
     ) {
         viewModelScope.launch {
-            val items = dao.getHidden()
+            // 按界面默认顺序（隐藏时间倒序）补生成，先让当前可见的靠前照片出缩略图
+            val items = dao.getHidden().sortedByDescending { it.hiddenAt }
             val generated = if (items.any { !privateAlbum.previewFile(it.mediaId).exists() }) {
                 privateAlbum.ensurePreviews(items) {
                     withContext(Dispatchers.Main.immediate) { onProgress() }
