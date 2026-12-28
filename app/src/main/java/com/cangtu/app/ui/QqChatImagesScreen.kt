@@ -156,6 +156,9 @@ fun QqChatImagesScreen(onBack: () -> Unit) {
     val scope = rememberCoroutineScope()
     val loader = remember { QqChatImageLoader.get(context.applicationContext) }
     val gridState = rememberLazyGridState()
+    fun scrollGridToTop() {
+        scope.launch { gridState.scrollToItem(0) }
+    }
 
     // 标记本页面是否已经扫描过：旋转屏幕时 rememberSaveable 保留，直接复用快照；
     // 退出后重新进入会重新扫描 QQ 目录，检查文件列表变化。
@@ -166,8 +169,16 @@ fun QqChatImagesScreen(onBack: () -> Unit) {
     var error by remember { mutableStateOf<String?>(null) }
     var viewingPath by rememberSaveable { mutableStateOf<String?>(null) }
     var selectedPaths by remember { mutableStateOf(emptySet<String>()) }
-    var sortName by rememberSaveable { mutableStateOf(QqSort.MODIFIED.name) }
-    var sortDescending by rememberSaveable { mutableStateOf(true) }
+    // QQ 聊天相册的排序设置单独存一份 SharedPreferences，不和首页/隐私相册的 settings 共享
+    val qqPrefs = remember {
+        context.getSharedPreferences("qq_chat_images_settings", android.content.Context.MODE_PRIVATE)
+    }
+    var sortName by rememberSaveable {
+        mutableStateOf(qqPrefs.getString("sort_name", QqSort.MODIFIED.name) ?: QqSort.MODIFIED.name)
+    }
+    var sortDescending by rememberSaveable {
+        mutableStateOf(qqPrefs.getBoolean("sort_desc", QqSort.MODIFIED.defaultDescending))
+    }
     var shapeName by rememberSaveable { mutableStateOf(ShapeFilter.ALL.name) }
     var sizeName by rememberSaveable { mutableStateOf(SizeFilter.ALL.name) }
     var confirmDelete by remember { mutableStateOf(false) }
@@ -370,6 +381,7 @@ fun QqChatImagesScreen(onBack: () -> Unit) {
                                                 sizeMenuExpanded = false
                                                 sizeName = filter.name
                                                 selectedPaths = emptySet()
+                                                scrollGridToTop()
                                             },
                                         )
                                     }
@@ -443,6 +455,7 @@ fun QqChatImagesScreen(onBack: () -> Unit) {
                                     onClick = {
                                         shapeName = filter.name
                                         selectedPaths = emptySet()
+                                        scrollGridToTop()
                                     },
                                 )
                             }
@@ -461,9 +474,18 @@ fun QqChatImagesScreen(onBack: () -> Unit) {
                                 if (picked != null && picked != sort) {
                                     sortName = picked.name
                                     sortDescending = picked.defaultDescending
+                                    qqPrefs.edit()
+                                        .putString("sort_name", picked.name)
+                                        .putBoolean("sort_desc", picked.defaultDescending)
+                                        .apply()
+                                    scrollGridToTop()
                                 }
                             },
-                            onDescendingChange = { sortDescending = it },
+                            onDescendingChange = {
+                                sortDescending = it
+                                qqPrefs.edit().putBoolean("sort_desc", it).apply()
+                                scrollGridToTop()
+                            },
                         )
                     }
                     if (sortedImages.isEmpty()) {

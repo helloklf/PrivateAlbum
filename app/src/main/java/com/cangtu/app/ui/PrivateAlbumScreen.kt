@@ -688,6 +688,13 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
         sortCloudItems(base, cloudSort, cloudSortDescending)
     }
     val cloudGridState = rememberLazyGridState()
+    /** 切换筛选/排序/分组后回到对应列表顶部 */
+    fun scrollLocalGridToTop() {
+        scope.launch { gridState.scrollToItem(0) }
+    }
+    fun scrollCloudGridToTop() {
+        scope.launch { cloudGridState.scrollToItem(0) }
+    }
     val pendingUpload = (items.size - backedUpCount).coerceAtLeast(0)
     val pendingDownload = (cloudCount - downloadedCount).coerceAtLeast(0)
     val lastBackupAt = remember(items, backupById) {
@@ -857,6 +864,7 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                                     hiddenFilterName = option.name
                                     showFilterMenu = false
                                     selectedPaths = emptySet()
+                                    if (option.isCloud) scrollCloudGridToTop() else scrollLocalGridToTop()
                                     if (option.isCloud && cloudAuth != null && !cloudInventory.loading) {
                                         vm.refreshCloudInventory()
                                     }
@@ -982,7 +990,10 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                                     total = cloudFilterItems.size,
                                     counts = cloudCounts,
                                     selected = cloudSelectedTab,
-                                    onSelect = { cloudSelectedTab = it },
+                                    onSelect = {
+                                        cloudSelectedTab = it
+                                        scrollCloudGridToTop()
+                                    },
                                 )
                             }
                             VerticalDivider(
@@ -1000,9 +1011,13 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                                     val picked = CloudSort.entries.firstOrNull { it.name == key }
                                     if (picked != null && picked != cloudSort) {
                                         updateCloudSort(picked.name, picked.defaultDescending)
+                                        scrollCloudGridToTop()
                                     }
                                 },
-                                onDescendingChange = { updateCloudSort(cloudSortName, it) },
+                                onDescendingChange = {
+                                    updateCloudSort(cloudSortName, it)
+                                    scrollCloudGridToTop()
+                                },
                             )
                         }
                         if (cloudFiltered.isEmpty()) {
@@ -1063,7 +1078,11 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                             counts = counts,
                             selected = selectedTab,
                             categories = visibleCategories,
-                            onSelect = { selectedPaths = emptySet(); selectedTab = it },
+                            onSelect = {
+                                selectedPaths = emptySet()
+                                selectedTab = it
+                                scrollLocalGridToTop()
+                            },
                         )
                     }
                     VerticalDivider(
@@ -1081,9 +1100,13 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                             val picked = HiddenSort.entries.firstOrNull { it.name == key }
                             if (picked != null && picked != hiddenSort) {
                                 updateHiddenSort(picked.name, picked.defaultDescending)
+                                scrollLocalGridToTop()
                             }
                         },
-                        onDescendingChange = { updateHiddenSort(hiddenSortName, it) },
+                        onDescendingChange = {
+                            updateHiddenSort(hiddenSortName, it)
+                            scrollLocalGridToTop()
+                        },
                     )
                 }
                 if (statusItems.isEmpty()) {
