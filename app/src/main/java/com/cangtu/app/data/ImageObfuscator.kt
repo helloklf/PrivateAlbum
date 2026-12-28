@@ -39,13 +39,10 @@ object ImageObfuscator {
     private const val PIXEL_DETECT_RATIO = 1.25
 
     /**
-     * 降采样初筛阈值：按 2 的幂次网格统计块边界梯度比，混淆图的垂直/水平边界梯度明显高于块内。
-     * 实测自然照片（含截图）最高约 1.3，混淆图降采样后仍有 1.9~4.0，取 1.7 作为初筛门槛。
+     * 降采样初筛阈值：按「尺寸 / 2^k」的块边界网格统计梯度比，混淆图的边界梯度明显高于块内。
+     * 实测混淆图（竖图、方图）约 5~6.4，自然照片/截图 ≤1.4，取 1.7 作为初筛门槛。
      */
     private const val PREFILTER_BLOCKINESS = 1.7f
-
-    /** 初筛检查的块边界尺度（降采样空间下的 2 的幂次） */
-    private val BLOCK_SCALES = intArrayOf(2, 4, 8)
 
     /** 生成 Gilbert 曲线经过的像素下标序列（长度 width*height，每个像素出现一次） */
     fun gilbertOrder(width: Int, height: Int): IntArray {
@@ -531,7 +528,11 @@ object ImageObfuscator {
         }
     }
 
-    /** 亮度网格的块边界梯度比（水平、垂直、尺度 2/4/8 取最大） */
+    /**
+     * 块边界梯度比：Gilbert 曲线按长宽二分递归分块，块边界对齐在「尺寸 / 2^k」的整数倍位置
+     * （如 1920×1920 对齐到 15/30/60… 的倍数，2048 高对齐到 2/4/8… 的倍数）。
+     * 对宽、高分别按尺寸折半取尺度，比较边界位置与块内的平均相邻亮度差，取最大值。
+     */
     private fun blockinessScore(bitmap: Bitmap): Float {
         val w = bitmap.width
         val h = bitmap.height
@@ -541,71 +542,59 @@ object ImageObfuscator {
         // 原地转成亮度，后续只读亮度值
         for (i in px.indices) px[i] = lumaOf(px[i])
 
-        // 水平方向一次遍历：总梯度 + 2/4/8 尺度边界梯度同时累计
-        var totalH = 0L
-        var b2h = 0L
-        var b4h = 0L
-        var b8h = 0L
+        // colDiff[x]：x 与 x-1 两列之间所有行的亮度差之和（列边界位置 x = 1..w-1）
+        val colDiff = LongArray(w)
         for (y in 0 until h) {
             val row = y * w
             var prev = px[row]
             for (x in 1 until w) {
                 val cur = px[row + x]
-                val d = if (cur >= prev) cur - prev else prev - cur
+                colDiff[x] += if (cur >= prev) cur - prev else prev - cur
                 prev = cur
-                totalH += d
-                if ((x and 1) == 0) b2h += d
-                if ((x and 3) == 0) b4h += d
-                if ((x and 7) == 0) b8h += d
             }
         }
-        // 垂直方向：每行先算整行梯度，再按行号归到各尺度边界
-        var totalV = 0L
-        var b2v = 0L
-        var b4v = 0L
-        var b8v = 0L
+        // rowDiff[y]：y 与 y-1 两行之间所有列的亮度差之和（行边界位置 y = 1..h-1）
+        val rowDiff = LongArray(h)
         for (y in 1 until h) {
             val row = y * w
             val prevRow = row - w
-            var rowSum = 0L
+            var sum = 0L
             for (x in 0 until w) {
-                val diff = px[row + x] - px[prevRow + x]
-                rowSum += if (diff >= 0) diff else -diff
+                val d = px[row + x] - px[prevRow + x]
+                sum += if (d >= 0) d else -d
             }
-            totalV += rowSum
-            if ((y and 1) == 0) b2v += rowSum
-            if ((y and 3) == 0) b4v += rowSum
-            if ((y and 7) == 0) b8v += rowSum
+            rowDiff[y] = sum
         }
-
-        val hPairs = h.toLong() * (w - 1)
-        val vPairs = (h - 1).toLong() * w
-        var best = 0f
-        for (s in BLOCK_SCALES) {
-            val hBoundaryCount = (w - 1) / s * h.toLong()
-            val vBoundaryCount = (h - 1) / s * w.toLong()
-            val hb = when (s) {
-                2 -> b2h
-                4 -> b4h
-                else -> b8h
-            }
-            val vb = when (s) {
-                2 -> b2v
-                4 -> b4v
-                else -> b8v
-            }
-            best = maxOf(best, boundaryRatio(hb, hBoundaryCount, totalH - hb, hPairs - hBoundaryCount))
-            best = maxOf(best, boundaryRatio(vb, vBoundaryCount, totalV - vb, vPairs - vBoundaryCount))
-        }
-        return best
+        return maxOf(bestDimRatio(colDiff, w), bestDimRatio(rowDiff, h))
     }
 
-    private fun boundaryRatio(boundarySum: Long, boundaryCount: Long, innerSum: Long, innerCount: Long): Float {
-        if (boundaryCount == 0L || innerCount == 0L || innerSum == 0L) return 0f
-        val b = boundarySum.toDouble() / boundaryCount
-        val i = innerSum.toDouble() / innerCount
-        if (i <= 0.0) return 0f
-        return (b / i).toFloat()
+    /** 以 dim 折半的尺度统计边界位置均值 / 块内均值（边界线至少 3 条才计入，避免个别内容边缘误判） */
+    private fun bestDimRatio(diff: LongArray, dim: Int): Float {
+        var total = 0L
+        for (i in 1 until dim) total += diff[i]
+        if (total <= 0L) return 0f
+        var best = 0f
+        var s = dim / 2
+        while (s >= 2) {
+            var boundarySum = 0L
+            var boundaryCount = 0
+            var pos = s
+            while (pos < dim) {
+                boundarySum += diff[pos]
+                boundaryCount++
+                pos += s
+            }
+            if (boundaryCount >= 3) {
+                val innerSum = total - boundarySum
+                val innerCount = (dim - 1) - boundaryCount
+                if (innerCount > 0 && innerSum > 0L) {
+                    val ratio = (boundarySum.toDouble() / boundaryCount) / (innerSum.toDouble() / innerCount)
+                    if (ratio > best) best = ratio.toFloat()
+                }
+            }
+            s /= 2
+        }
+        return best
     }
 
     /** 混淆图片并保存（分享用） */
