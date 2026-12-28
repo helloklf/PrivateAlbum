@@ -40,6 +40,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
@@ -1029,19 +1030,6 @@ private fun QqChatDetailPage(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                if (saved == true) {
-                    Surface(
-                        shape = RoundedCornerShape(50),
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                    ) {
-                        Text(
-                            "已保存",
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onPrimaryContainer,
-                        )
-                    }
-                }
             }
             Spacer(Modifier.height(6.dp))
             Text(
@@ -1099,31 +1087,34 @@ private fun QqChatDetailPage(
                 }
                 Spacer(Modifier.weight(1f))
                 val alreadySaved = saved == true
+                // 与隐私相册云盘详情的「已下载」按钮一致：禁用态 TextButton 直接显示状态文字
                 TextButton(
                     onClick = { saveCurrent() },
                     enabled = !alreadySaved && actionBusy == null && state != null && !state.loading,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    modifier = Modifier.height(36.dp),
                 ) {
                     Text(
-                        if (alreadySaved) "已保存" else "保存",
-                        color = if (alreadySaved) {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        } else {
-                            MaterialTheme.colorScheme.primary
+                        when {
+                            alreadySaved -> "已保存"
+                            actionBusy == "正在保存…" -> "保存中…"
+                            else -> "保存"
                         },
-                        fontWeight = FontWeight.SemiBold,
+                        style = MaterialTheme.typography.labelLarge,
                     )
                 }
                 TextButton(
                     onClick = { confirmDelete = true },
                     enabled = actionBusy == null && state != null && !state.loading,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    colors = androidx.compose.material3.ButtonDefaults.textButtonColors(
+                        contentColor = MaterialTheme.colorScheme.error,
+                    ),
+                    modifier = Modifier.height(36.dp),
                 ) {
-                    Text(
-                        "删除",
-                        color = MaterialTheme.colorScheme.error,
-                        fontWeight = FontWeight.SemiBold,
-                    )
+                    Icon(Icons.Filled.Delete, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("删除", style = MaterialTheme.typography.labelLarge)
                 }
             }
         }
