@@ -147,6 +147,26 @@ object QqChatManager {
 
     fun savedFileName(item: QqChatImage, ext: String = "jpg"): String = "${savedHash(item)}.$ext"
 
+    /** 一次性取出 Pictures/藏图 里按哈希命名保存过的图片哈希集合（用于列表批量显示「已保存」） */
+    fun loadSavedHashes(context: Context): Set<String> = runCatching {
+        val out = HashSet<String>()
+        context.contentResolver.query(
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+            arrayOf(MediaStore.Images.Media.DISPLAY_NAME),
+            "${MediaStore.Images.Media.RELATIVE_PATH} LIKE ?",
+            arrayOf("${Environment.DIRECTORY_PICTURES}/藏图%"),
+            null,
+        )?.use { c ->
+            while (c.moveToNext()) {
+                val name = c.getString(0) ?: continue
+                val base = name.substringBefore('.').lowercase()
+                // 只收纯哈希文件名（<hash>.jpg/png…），排除带 _混淆/_解混淆 后缀的转换结果
+                if (base.length >= 8 && base.all { it in '0'..'9' || it in 'a'..'f' }) out += base
+            }
+        }
+        out
+    }.getOrDefault(emptySet())
+
     /** 校验这张 QQ 图片是否已经保存到相册（按哈希文件名前缀 + Pictures/藏图 目录查询，不限于扩展名） */
     fun isSaved(context: Context, item: QqChatImage): Boolean = runCatching {
         val resolver = context.contentResolver

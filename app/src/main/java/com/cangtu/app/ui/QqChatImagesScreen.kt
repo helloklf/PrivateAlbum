@@ -169,6 +169,8 @@ fun QqChatImagesScreen(onBack: () -> Unit) {
     var error by remember { mutableStateOf<String?>(null) }
     var viewingPath by rememberSaveable { mutableStateOf<String?>(null) }
     var selectedPaths by remember { mutableStateOf(emptySet<String>()) }
+    // 已保存哈希集合：进入页面一次性查询，列表格子直接内存判断
+    var savedHashes by remember { mutableStateOf(emptySet<String>()) }
     // QQ 聊天相册的排序设置单独存一份 SharedPreferences，不和首页/隐私相册的 settings 共享
     val qqPrefs = remember {
         context.getSharedPreferences("qq_chat_images_settings", android.content.Context.MODE_PRIVATE)
@@ -204,6 +206,12 @@ fun QqChatImagesScreen(onBack: () -> Unit) {
         if (sortDescending) sorted.asReversed() else sorted
     }
     val inSelection = selectedPaths.isNotEmpty()
+
+    LaunchedEffect(Unit) {
+        savedHashes = withContext(Dispatchers.IO) {
+            runCatching { QqChatManager.loadSavedHashes(context.applicationContext) }.getOrDefault(emptySet())
+        }
+    }
 
     LaunchedEffect(Unit) {
         if (listInitialized && images != null) return@LaunchedEffect
@@ -264,6 +272,7 @@ fun QqChatImagesScreen(onBack: () -> Unit) {
             }
             busyText = null
             if (thenClear) selectedPaths = emptySet()
+            savedHashes = withContext(Dispatchers.IO) { QqChatManager.loadSavedHashes(context) }
             val msg = buildString {
                 append("已保存 $ok 张")
                 if (skipped > 0) append("，跳过 $skipped 张已保存")
@@ -522,6 +531,7 @@ fun QqChatImagesScreen(onBack: () -> Unit) {
                                     loader = loader,
                                     selectionMode = inSelection,
                                     selected = item.path in selectedPaths,
+                                    saved = savedHashes.contains(QqChatManager.savedHash(item)),
                                     onClick = {
                                         if (inSelection) {
                                             selectedPaths = if (item.path in selectedPaths) {
@@ -569,6 +579,7 @@ fun QqChatImagesScreen(onBack: () -> Unit) {
                 initialPath = item.path,
                 loader = loader,
                 onCurrentChange = { viewingPath = it.path },
+                onSaved = { savedItem -> savedHashes = savedHashes + QqChatManager.savedHash(savedItem) },
                 onClose = { viewingPath = null },
                 onDeleted = { deleted ->
                     images = images?.filterNot { it.path == deleted.path }
@@ -700,6 +711,7 @@ private fun QqChatCell(
     loader: QqChatImageLoader,
     selectionMode: Boolean,
     selected: Boolean,
+    saved: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
 ) {
@@ -746,6 +758,24 @@ private fun QqChatCell(
                     .align(Alignment.TopStart)
                     .padding(4.dp),
             )
+        }
+        if (saved) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(4.dp)
+                    .size(18.dp)
+                    .clip(CircleShape)
+                    .background(Color(0xFF2E7D32)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    Icons.Filled.Check,
+                    contentDescription = "已保存",
+                    tint = Color.White,
+                    modifier = Modifier.size(12.dp),
+                )
+            }
         }
         if (selectionMode) {
             if (selected) {
@@ -796,6 +826,7 @@ private fun QqChatImageViewer(
     initialPath: String,
     loader: QqChatImageLoader,
     onCurrentChange: (QqChatImage) -> Unit,
+    onSaved: (QqChatImage) -> Unit,
     onClose: () -> Unit,
     onDeleted: (QqChatImage) -> Unit,
 ) {
@@ -930,6 +961,7 @@ private fun QqChatImageViewer(
                     state = states[item.path],
                     isLandscape = isLandscape,
                     loader = loader,
+                    onSaved = onSaved,
                     onDeleted = onDeleted,
                 )
             }
@@ -943,6 +975,7 @@ private fun QqChatDetailPage(
     state: QqDetailImageState?,
     isLandscape: Boolean,
     loader: QqChatImageLoader,
+    onSaved: (QqChatImage) -> Unit,
     onDeleted: (QqChatImage) -> Unit,
 ) {
     val context = LocalContext.current
@@ -1037,6 +1070,7 @@ private fun QqChatDetailPage(
             if (withContext(Dispatchers.IO) { QqChatManager.isSaved(context, item) }) {
                 actionBusy = null
                 saved = true
+                onSaved(item)
                 runCatching { out.delete() }
                 Toast.makeText(context, "已保存过，无需重复保存", Toast.LENGTH_SHORT).show()
                 return@launch
@@ -1047,6 +1081,7 @@ private fun QqChatDetailPage(
             runCatching { out.delete() }
             if (ok) {
                 saved = true
+                onSaved(item)
                 Toast.makeText(context, "已保存到相册", Toast.LENGTH_SHORT).show()
             } else {
                 Toast.makeText(context, "保存失败", Toast.LENGTH_SHORT).show()
