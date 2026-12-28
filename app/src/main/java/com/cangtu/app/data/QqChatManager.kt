@@ -93,13 +93,15 @@ object QqChatManager {
         ChatImageSource.QQ ->
             "find ${source.rootDir}/chatraw ${source.rootDir}/chatimg -type f 2>/dev/null"
         ChatImageSource.WECHAT ->
-            "find ${source.rootDir} -type f 2>/dev/null | grep '/image/'"
+            "find ${source.rootDir} -type f 2>/dev/null | grep -E '/(image|web_preload_image)/'"
     }
 
     private fun isValidPath(source: ChatImageSource, path: String): Boolean = when (source) {
         ChatImageSource.QQ ->
             path.startsWith("${source.rootDir}/chatraw/") || path.startsWith("${source.rootDir}/chatimg/")
-        ChatImageSource.WECHAT -> path.startsWith(source.rootDir) && path.contains("/image/")
+        ChatImageSource.WECHAT ->
+            path.startsWith(source.rootDir) &&
+                (path.contains("/image/") || path.contains("/web_preload_image/"))
     }
 
     private fun scanImages(source: ChatImageSource): List<QqChatImage> {

@@ -251,10 +251,6 @@ fun AlbumScreen(vm: AlbumViewModel) {
     }
     val gridState = rememberLazyGridState()
     val scope = rememberCoroutineScope()
-    /** 切换分组/排序/筛选后回到列表顶部 */
-    fun scrollGridToTop() {
-        scope.launch { gridState.scrollToItem(0) }
-    }
     var selectedId by rememberSaveable { mutableStateOf<Long?>(null) }
     // 打开详情时冻结的浏览序列（当前筛选结果的 id 顺序），用于详情弹窗左右横滑切换上一张/下一张
     var detailIds by remember { mutableStateOf<List<Long>>(emptyList()) }
@@ -270,6 +266,15 @@ fun AlbumScreen(vm: AlbumViewModel) {
             AppFeatures.HAS_RECOGNITION_ENGINE &&
                 prefs.getBoolean("strict_grouping", prefs.getBoolean("perfect_match_only", false)),
         )
+    }
+    // 切换分组/排序/筛选后，等列表按新条件重组完成再滚动到顶部（避免 LazyGrid key 锚定把位置拉回去）
+    val listKey = "$selectedTab|$albumSortName|$albumSortDescending|$strictGrouping"
+    var handledListKey by rememberSaveable { mutableStateOf(listKey) }
+    LaunchedEffect(listKey) {
+        if (listKey != handledListKey) {
+            handledListKey = listKey
+            gridState.scrollToItem(0)
+        }
     }
 
     // ---- 多选状态 ----
@@ -641,7 +646,6 @@ fun AlbumScreen(vm: AlbumViewModel) {
                                                     .remove("perfect_match_only")
                                                     .apply()
                                                 showMenu = false
-                                                scrollGridToTop()
                                             },
                                         )
                                         HorizontalDivider(
@@ -721,7 +725,6 @@ fun AlbumScreen(vm: AlbumViewModel) {
                                     // 切换分组时清空选择，避免误删不在当前视野里的照片
                                     selectedIds = emptySet()
                                     selectedTab = it
-                                    scrollGridToTop()
                                 },
                             )
                         }
@@ -740,13 +743,9 @@ fun AlbumScreen(vm: AlbumViewModel) {
                                 val picked = AlbumSort.entries.firstOrNull { it.name == key }
                                 if (picked != null && picked != albumSort) {
                                     updateAlbumSort(picked.name, picked.defaultDescending)
-                                    scrollGridToTop()
                                 }
                             },
-                            onDescendingChange = {
-                                updateAlbumSort(albumSortName, it)
-                                scrollGridToTop()
-                            },
+                            onDescendingChange = { updateAlbumSort(albumSortName, it) },
                         )
                     }
                 }

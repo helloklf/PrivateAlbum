@@ -160,9 +160,6 @@ fun QqChatImagesScreen(
     val scope = rememberCoroutineScope()
     val loader = remember { QqChatImageLoader.get(context.applicationContext, source) }
     val gridState = rememberLazyGridState()
-    fun scrollGridToTop() {
-        scope.launch { gridState.scrollToItem(0) }
-    }
 
     // 标记本页面是否已经扫描过：旋转屏幕时 rememberSaveable 保留，直接复用快照；
     // 退出后重新进入会重新扫描目录，检查文件列表变化。
@@ -188,6 +185,15 @@ fun QqChatImagesScreen(
     var shapeName by rememberSaveable { mutableStateOf(ShapeFilter.ALL.name) }
     var sizeName by rememberSaveable { mutableStateOf(SizeFilter.ALL.name) }
     var confirmDelete by remember { mutableStateOf(false) }
+    // 排序/筛选变化后等列表按新条件重组完成，再滚动到顶部（直接改状态前调用会被 LazyGrid 的 key 锚定拉回原位置）
+    val listKey = "$sortName|$sortDescending|$shapeName|$sizeName"
+    var handledListKey by rememberSaveable { mutableStateOf(listKey) }
+    LaunchedEffect(listKey) {
+        if (listKey != handledListKey) {
+            handledListKey = listKey
+            gridState.scrollToItem(0)
+        }
+    }
     var busyText by remember { mutableStateOf<String?>(null) }
     var sizeMenuExpanded by remember { mutableStateOf(false) }
 
@@ -394,7 +400,6 @@ fun QqChatImagesScreen(
                                                 sizeMenuExpanded = false
                                                 sizeName = filter.name
                                                 selectedPaths = emptySet()
-                                                scrollGridToTop()
                                             },
                                         )
                                     }
@@ -468,7 +473,6 @@ fun QqChatImagesScreen(
                                     onClick = {
                                         shapeName = filter.name
                                         selectedPaths = emptySet()
-                                        scrollGridToTop()
                                     },
                                 )
                             }
@@ -491,13 +495,11 @@ fun QqChatImagesScreen(
                                         .putString("sort_name", picked.name)
                                         .putBoolean("sort_desc", picked.defaultDescending)
                                         .apply()
-                                    scrollGridToTop()
                                 }
                             },
                             onDescendingChange = {
                                 sortDescending = it
                                 qqPrefs.edit().putBoolean("sort_desc", it).apply()
-                                scrollGridToTop()
                             },
                         )
                     }
