@@ -552,8 +552,8 @@ fun AlbumScreen(vm: AlbumViewModel) {
                                         color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
                                     )
                                     MenuAction(
-                                        title = "QQ 聊天图片",
-                                        subtitle = "查看 QQ 聊天记录里的图片（需 root）",
+                                        title = "QQ聊天图片",
+                                        subtitle = "访问聊天记录需ROOT",
                                         icon = { MenuChatIcon() },
                                         onClick = {
                                             showMenu = false
