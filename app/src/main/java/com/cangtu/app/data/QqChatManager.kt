@@ -96,6 +96,14 @@ object QqChatManager {
             "find ${source.rootDir} -type f 2>/dev/null | grep -E '/(image|web_preload_image)/'"
     }
 
+    /** 以 NUL 分隔输出路径，供 xargs -0 批量交给 stat/file，避免每张图各起两个外部进程 */
+    private fun findPathsNullCommand(source: ChatImageSource): String = when (source) {
+        ChatImageSource.QQ ->
+            "find ${source.rootDir}/chatraw ${source.rootDir}/chatimg -type f -print0 2>/dev/null"
+        ChatImageSource.WECHAT ->
+            "find ${source.rootDir} -type f \\( -path '*/image/*' -o -path '*/web_preload_image/*' \\) -print0 2>/dev/null"
+    }
+
     private fun isValidPath(source: ChatImageSource, path: String): Boolean = when (source) {
         ChatImageSource.QQ ->
             path.startsWith("${source.rootDir}/chatraw/") || path.startsWith("${source.rootDir}/chatimg/")
@@ -105,38 +113,47 @@ object QqChatManager {
     }
 
     private fun scanImages(source: ChatImageSource): List<QqChatImage> {
-        val findCmd = findPathsCommand(source)
-        // find + stat（mtime/大小）+ file（文件头尺寸），一次 root shell 循环完成
-        val cmd = "$findCmd | while IFS= read -r p; do " +
-            "s=\$(stat -c '%Y|%s' \"\$p\" 2>/dev/null); " +
-            "f=\$(file \"\$p\" 2>/dev/null); " +
-            "echo \"\$s|\$p|\$f\"; done"
-        val out = RootHelper.run(cmd)?.second.orEmpty()
+        val findNull = findPathsNullCommand(source)
+        // 批量调用 stat/file：xargs 每次传 100 个路径，880 张图从上千次进程启动降到十几次
+        val statOut = RootHelper.run(
+            "$findNull | xargs -0 -r -n 100 stat -c '%Y|%s|%n' 2>/dev/null",
+        )?.second.orEmpty()
+        val fileOut = RootHelper.run(
+            "$findNull | xargs -0 -r -n 100 file 2>/dev/null",
+        )?.second.orEmpty()
+        val dims = HashMap<String, Pair<Int, Int>>()
+        for (line in fileOut.lineSequence()) {
+            val colon = line.indexOf(": ")
+            if (colon <= 0) continue
+            val path = line.substring(0, colon)
+            if (!isValidPath(source, path)) continue
+            val dim = DIM_RE.find(line.substring(colon + 2)) ?: continue
+            val width = dim.groupValues.getOrNull(1)?.toIntOrNull() ?: 0
+            val height = dim.groupValues.getOrNull(2)?.toIntOrNull() ?: 0
+            dims[path] = width to height
+        }
         val parsed = ArrayList<QqChatImage>()
-        for (line in out.lineSequence()) {
-            val parts = line.split('|', limit = 4)
+        for (line in statOut.lineSequence()) {
+            val parts = line.split('|', limit = 3)
             if (parts.size < 3) continue
             val sec = parts[0].toLongOrNull() ?: continue
             val size = parts[1].toLongOrNull() ?: 0L
             val path = parts[2]
             if (!isValidPath(source, path)) continue
-            val fileOut = parts.getOrElse(3) { "" }
-            val dim = DIM_RE.find(fileOut)
-            val width = dim?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
-            val height = dim?.groupValues?.getOrNull(2)?.toIntOrNull() ?: 0
+            val wh = dims[path]
             parsed += QqChatImage(
                 path = path,
                 name = path.substringAfterLast('/'),
                 modifiedMs = sec * 1000L,
                 size = size,
-                width = width,
-                height = height,
+                width = wh?.first ?: 0,
+                height = wh?.second ?: 0,
             )
         }
         if (parsed.isNotEmpty()) return parsed.sortedByDescending { it.modifiedMs }
 
         // stat/file 不可用时的兜底：只列路径
-        val listOut = RootHelper.run(findCmd)?.second.orEmpty()
+        val listOut = RootHelper.run(findPathsCommand(source))?.second.orEmpty()
         return listOut.lineSequence()
             .map { it.trim() }
             .filter { isValidPath(source, it) }
