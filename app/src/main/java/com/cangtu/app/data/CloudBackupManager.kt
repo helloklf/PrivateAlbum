@@ -50,10 +50,23 @@ class CloudBackupManager(
 
     data class CloudDeleteResult(val deleted: Int, val failed: Int, val message: String, val deletedFileIds: List<String> = emptyList())
 
-    /** 首页「回收空间」扫描结果：ids 为云端存在同哈希副本的本地照片，totalBytes 为这些照片总大小 */
+    /** 首页「相册瘦身」扫描结果：ids 为云端存在同哈希副本的本地照片，totalBytes 为这些照片总大小 */
     data class LocalCloudCopyResult(
         val ids: List<Long>,
         val totalBytes: Long,
+        val error: String? = null,
+        val authExpired: Boolean = false,
+    )
+
+    /** 从云端「藏图备份」整理出的哈希索引，供「相册瘦身」先拉列表、选完操作方式后再比对本地照片 */
+    data class CloudCopyIndex(
+        val cloudHashes: Set<String>,
+        val cloudSizes: Set<Long>,
+        val hasUnknownSize: Boolean,
+    )
+
+    data class CloudCopyIndexResult(
+        val index: CloudCopyIndex? = null,
         val error: String? = null,
         val authExpired: Boolean = false,
     )
@@ -93,34 +106,29 @@ class CloudBackupManager(
         }
     }
 
-    // ---------------- 首页「回收空间」（本地 → 按云端哈希比对） ----------------
+    // ---------------- 首页「相册瘦身」（本地 → 按云端哈希比对） ----------------
 
     /**
-     * 找出首页相册里「云盘已有副本」的照片：云端文件按 <sha256>.<扩展名> 命名，取文件名里的 SHA-256；
-     * 本地照片先按文件大小预筛（内容相同必然同大小），再并发计算内容 SHA-256 与云端哈希比对。
-     * 只读取和比对，不修改本地或云端任何数据。
+     * 只加载云端「藏图备份」的文件列表并整理成哈希索引（不比对本地照片）。
+     * 「相册瘦身」弹窗打开时先调这个，让用户在等待云端列表时看到加载进度，列表就绪后再选择操作方式。
      */
-    suspend fun findLocalPhotosWithCloudCopy(
-        photos: List<PhotoEntity>,
-        onProgress: (done: Int, total: Int) -> Unit = { _, _ -> },
-    ): LocalCloudCopyResult = withContext(Dispatchers.IO) {
-        if (photos.isEmpty()) return@withContext LocalCloudCopyResult(emptyList(), 0)
+    suspend fun loadCloudCopyIndex(): CloudCopyIndexResult = withContext(Dispatchers.IO) {
         val auth = store.load()
-            ?: return@withContext LocalCloudCopyResult(emptyList(), 0, "请先连接中移云盘")
+            ?: return@withContext CloudCopyIndexResult(error = "请先连接中移云盘")
         val client = Cloud139Client(auth.token, onTokenRefreshed = { t, exp -> store.updateToken(t, exp) })
         try {
             client.prepare()
         } catch (e: Cloud139Client.AuthExpiredException) {
-            return@withContext LocalCloudCopyResult(emptyList(), 0, "中移云盘授权已过期，请重新连接", authExpired = true)
+            return@withContext CloudCopyIndexResult(error = "中移云盘授权已过期，请重新连接", authExpired = true)
         } catch (e: Exception) {
-            return@withContext LocalCloudCopyResult(emptyList(), 0, "连接中移云盘失败：${e.message ?: "网络错误"}")
+            return@withContext CloudCopyIndexResult(error = "连接中移云盘失败：${e.message ?: "网络错误"}")
         }
         val cloudFiles = try {
             listCloudFiles(client)
         } catch (e: Cloud139Client.AuthExpiredException) {
-            return@withContext LocalCloudCopyResult(emptyList(), 0, "中移云盘授权已过期，请重新连接", authExpired = true)
+            return@withContext CloudCopyIndexResult(error = "中移云盘授权已过期，请重新连接", authExpired = true)
         } catch (e: Exception) {
-            return@withContext LocalCloudCopyResult(emptyList(), 0, "读取云端文件列表失败：${e.message ?: "网络错误"}")
+            return@withContext CloudCopyIndexResult(error = "读取云端文件列表失败：${e.message ?: "网络错误"}")
         }
         // 云端只有哈希命名的文件才能按内容对应；体积用于预筛，避免对明显不在云端的照片逐张算哈希
         val cloudHashes = HashSet<String>()
@@ -132,9 +140,30 @@ class CloudBackupManager(
             if (cf.size > 0) cloudSizes.add(cf.size) else hasUnknownSize = true
         }
         if (cloudHashes.isEmpty()) {
-            return@withContext LocalCloudCopyResult(emptyList(), 0, "云端「藏图备份」里没有按哈希命名的照片")
+            return@withContext CloudCopyIndexResult(error = "云端「藏图备份」里没有按哈希命名的照片")
         }
-        val candidates = photos.filter { it.size > 0 && (hasUnknownSize || it.size in cloudSizes) }
+        CloudCopyIndexResult(index = CloudCopyIndex(cloudHashes, cloudSizes, hasUnknownSize))
+    }
+
+    /**
+     * 找出首页相册里「云盘已有副本」的照片：云端文件按 <sha256>.<扩展名> 命名，取文件名里的 SHA-256；
+     * 本地照片先按文件大小预筛（内容相同必然同大小），再并发计算内容 SHA-256 与云端哈希比对。
+     * 只读取和比对，不修改本地或云端任何数据。
+     * [preloadedIndex] 为弹窗打开时预先加载好的云端哈希索引；为空时按老逻辑自行拉取。
+     */
+    suspend fun findLocalPhotosWithCloudCopy(
+        photos: List<PhotoEntity>,
+        preloadedIndex: CloudCopyIndex? = null,
+        onProgress: (done: Int, total: Int) -> Unit = { _, _ -> },
+    ): LocalCloudCopyResult = withContext(Dispatchers.IO) {
+        if (photos.isEmpty()) return@withContext LocalCloudCopyResult(emptyList(), 0)
+        val index = preloadedIndex ?: run {
+            val r = loadCloudCopyIndex()
+            r.index ?: return@withContext LocalCloudCopyResult(emptyList(), 0, r.error, r.authExpired)
+        }
+        val cloudHashes = index.cloudHashes
+        val cloudSizes = index.cloudSizes
+        val candidates = photos.filter { it.size > 0 && (index.hasUnknownSize || it.size in cloudSizes) }
         if (candidates.isEmpty()) return@withContext LocalCloudCopyResult(emptyList(), 0)
 
         val matchedIds = Collections.synchronizedList(ArrayList<Long>())
@@ -622,7 +651,7 @@ class CloudBackupManager(
         // 上传 4 并发、下载 8 并发（之前上传降为 2 并发是误以为是中移云盘限流，实际是 04010327 错误码被误判为授权过期）
         private const val UPLOAD_CONCURRENCY = 4
         private const val DOWNLOAD_CONCURRENCY = 8
-        // 首页「回收空间」计算本地照片哈希的并发数
+        // 首页「相册瘦身」计算本地照片哈希的并发数
         private const val HASH_CONCURRENCY = 4
 
         // ---- 本地照片与云端文件的对应关系（供 UI 计数与上传/下载判断共用） ----

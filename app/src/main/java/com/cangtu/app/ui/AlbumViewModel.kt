@@ -29,6 +29,7 @@ import com.cangtu.app.data.ShizukuHelper
 import com.cangtu.app.data.ReportExporter
 import com.cangtu.app.data.TrashScanner
 import com.cangtu.app.data.TrashedPhoto
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -930,10 +931,16 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
                 onError("$skipped 张照片已不存在或无法访问")
                 return@launch
             }
-            _opProgress.value = OpProgress(active = true, title = "正在复制到隐私相册", done = 0, total = valid.size)
+            _opProgress.value = OpProgress(active = true, title = "正在准备隐私相册", indeterminate = true)
             val prep = try {
                 privateAlbum.prepareHideCopy(valid, skipped) { done, total ->
-                    _opProgress.value = _opProgress.value.copy(done = done, total = total)
+                    val cur = _opProgress.value
+                    _opProgress.value = if (cur.indeterminate) {
+                        // 预览/哈希准备阶段完成，开始真正复制才切到确定进度
+                        OpProgress(active = true, title = "正在复制到隐私相册", done = done, total = total)
+                    } else {
+                        cur.copy(done = done, total = total)
+                    }
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "prepareHideCopy 失败", e)
@@ -999,25 +1006,45 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
     }
 
     /**
-     * 首页「回收空间」：拉取云端实时文件列表，按 SHA-256 哈希找出云盘已有副本的本地照片。
-     * 期间通过 opProgress 上报进度，完成后回调比对结果（ids 为空且 error 为空表示没有可清理的照片）。
+     * 首页「相册瘦身」：弹窗打开后一次完成「加载云端文件列表 -> 比对本地照片得到匹配列表」，
+     * 比对完成后弹窗再显示操作方式；用户选择方式并二次确认时直接复用结果，不再重新计算。
+     * 期间通过 opProgress 上报进度，支持取消。
      */
+    private var cleanupScanJob: Job? = null
+
     fun scanCloudBackedUpPhotos(photos: List<PhotoEntity>, onResult: (CloudBackupManager.LocalCloudCopyResult) -> Unit) {
-        viewModelScope.launch {
-            // 先拉云端文件列表（耗时不定，走不定态进度条），拿到列表算哈希时再切到确定进度
+        cleanupScanJob?.cancel()
+        cleanupScanJob = viewModelScope.launch {
             _opProgress.value = OpProgress(active = true, title = "正在获取云端文件列表", indeterminate = true)
             val r = try {
-                cloudBackupManager.findLocalPhotosWithCloudCopy(photos) { done, total ->
-                    _opProgress.value = OpProgress(active = true, title = "正在比对云端副本", done = done, total = total)
+                val indexResult = cloudBackupManager.loadCloudCopyIndex()
+                val index = indexResult.index
+                if (index == null) {
+                    CloudBackupManager.LocalCloudCopyResult(emptyList(), 0, indexResult.error, indexResult.authExpired)
+                } else {
+                    _opProgress.value = OpProgress(active = true, title = "正在比对云端副本", indeterminate = true)
+                    cloudBackupManager.findLocalPhotosWithCloudCopy(photos, index) { done, total ->
+                        _opProgress.value = OpProgress(active = true, title = "正在比对云端副本", done = done, total = total)
+                    }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.w(TAG, "比对云端副本失败", e)
                 CloudBackupManager.LocalCloudCopyResult(emptyList(), 0, "比对失败：${e.message ?: "未知错误"}")
             } finally {
                 _opProgress.value = OpProgress()
+                cleanupScanJob = null
             }
             onResult(r)
         }
+    }
+
+    /** 取消「相册瘦身」的云端列表/本地比对扫描 */
+    fun cancelCloudBackedUpScan() {
+        cleanupScanJob?.cancel()
+        cleanupScanJob = null
+        _opProgress.value = OpProgress()
     }
 
     /**

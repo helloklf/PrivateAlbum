@@ -883,7 +883,7 @@ fun MenuTrashIcon(
     }
 }
 
-/** 设置菜单「回收空间」图标：抽象扫把（斜手柄 + 简洁梯形扫把头，不画毛刷细节） */
+/** 设置菜单「相册瘦身」图标：抽象扫把（斜手柄 + 简洁梯形扫把头，不画毛刷细节） */
 @Composable
 fun MenuBroomIcon(
     modifier: Modifier = Modifier,

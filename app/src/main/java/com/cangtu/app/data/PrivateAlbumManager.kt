@@ -951,7 +951,6 @@ class PrivateAlbumManager(
             val total = plans.size
             val failedCount = AtomicInteger(failed)
             val finished = AtomicInteger(0)
-            onProgress(0, total)
             val semaphore = Semaphore(6)
 
             fun srcPathOf(plan: HidePlan): String = "$ROOT_PREFIX${plan.originalRelPath}${plan.originalName}"
@@ -984,12 +983,13 @@ class PrivateAlbumManager(
                 if (plan.sha256 == null || hashName == null) {
                     failedCount.incrementAndGet()
                     finished.incrementAndGet()
-                    onProgress(finished.get(), total)
                     android.util.Log.w("CangTu", "prepareHideCopy 计算哈希失败 id=${plan.id} name=${plan.originalName}")
                 } else {
                     groups.getOrPut(hashName) { ArrayList() }.add(plan)
                 }
             }
+            // 预览图/哈希准备完成、即将开始复制，这时才切到确定进度，避免准备阶段长时间卡在 0%
+            onProgress(finished.get(), total)
 
             val rows = Collections.synchronizedList(ArrayList<HiddenPhotoEntity>())
             val trashIds = Collections.synchronizedList(ArrayList<Long>())

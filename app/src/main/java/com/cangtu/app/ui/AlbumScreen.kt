@@ -47,6 +47,7 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -114,6 +115,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupProperties
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -141,6 +143,12 @@ private enum class AlbumSort(val label: String, val defaultDescending: Boolean) 
     FILE_SIZE("文件大小", true),
 }
 
+/** 「相册瘦身」的回收方式：移入系统回收站 / 移入隐私相册 */
+private enum class CleanupMode { TRASH, PRIVATE_ALBUM }
+
+/** 相册瘦身弹窗的连续阶段：检索/比对 -> 选择方式 -> 确认 -> 执行 -> 结果提示 */
+private enum class CleanupStage { HIDDEN, SELECT, SCANNING, CONFIRM, EXECUTING, MESSAGE }
+
 // 首页排序方式上次选择（排序字段 + 方向分开存，与隐私相册互不影响）
 private const val KEY_ALBUM_SORT = "album_sort"
 private const val KEY_ALBUM_SORT_DESC = "album_sort_desc"
@@ -157,7 +165,7 @@ private fun sortAlbumPhotos(items: List<PhotoEntity>, sort: AlbumSort, descendin
     return items.sortedWith(directed.thenBy { it.mediaId })
 }
 
-/** 「回收空间」时展示待清理照片的总大小 */
+/** 「相册瘦身」时展示待清理照片的总大小 */
 private fun formatCleanupSize(bytes: Long): String = when {
     bytes >= 1024L * 1024L * 1024L -> String.format(Locale.US, "%.2f GB", bytes / 1024f / 1024f / 1024f)
     bytes >= 1024L * 1024L -> String.format(Locale.US, "%.1f MB", bytes / 1024f / 1024f)
@@ -275,9 +283,17 @@ fun AlbumScreen(vm: AlbumViewModel) {
     // 打开详情时冻结的浏览序列（当前筛选结果的 id 顺序），用于详情弹窗左右横滑切换上一张/下一张
     var detailIds by remember { mutableStateOf<List<Long>>(emptyList()) }
     var showRescanDialog by remember { mutableStateOf(false) }
-    // 「回收空间」比对结果：待清理的照片 id 与总大小（ids 为空表示没有待清理项）
+    // 「相册瘦身」全流程共用一个弹窗，随阶段切换内容：检索比对 -> 选择方式 -> 确认 -> 执行 -> 结果提示
+    var cleanupStage by remember { mutableStateOf(CleanupStage.HIDDEN) }
+    var cleanupMode by remember { mutableStateOf(CleanupMode.TRASH) }
+    // 比对结果：待清理的照片 id 与总大小
     var cleanupIds by remember { mutableStateOf<List<Long>>(emptyList()) }
     var cleanupBytes by remember { mutableStateOf(0L) }
+    // 提示文案（未连接云盘 / 没有可回收照片 / 出错）
+    var cleanupMessage by remember { mutableStateOf("") }
+    // 执行阶段的自定义状态文案（准备移入回收站 / 准备隐私相册 / 等待系统确认）
+    var cleanupExecTitle by remember { mutableStateOf("") }
+    var cleanupWaitingSystem by remember { mutableStateOf(false) }
     var showMenu by remember { mutableStateOf(false) }
     // 菜单面板显示动画：从右上角设置按钮位置轻微缩放/下滑展开，关闭时淡出
     val menuTransition = remember { MutableTransitionState(false) }
@@ -324,6 +340,8 @@ fun AlbumScreen(vm: AlbumViewModel) {
         val skipped = pendingHideSkipped
         pendingHideIds = emptyList()
         pendingHideSkipped = 0
+        cleanupStage = CleanupStage.HIDDEN
+        cleanupWaitingSystem = false
         android.util.Log.i("CangTu", "hideLauncher result=${result.resultCode} ids=$ids skipped=$skipped")
         if (result.resultCode == Activity.RESULT_OK && ids.isNotEmpty()) {
             vm.completeHide(ids, skipped) { moved, msg ->
@@ -337,6 +355,8 @@ fun AlbumScreen(vm: AlbumViewModel) {
 
     // 复制阶段完成后，等待系统「移入回收站」确认弹窗返回
     val trashLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
+        cleanupStage = CleanupStage.HIDDEN
+        cleanupWaitingSystem = false
         android.util.Log.i("CangTu", "trashLauncher result=${result.resultCode}")
         if (result.resultCode == Activity.RESULT_OK) {
             vm.completeHideCopy { moved, msg ->
@@ -355,6 +375,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
             vm.prepareHideCopy(
                 ids = ids,
                 onSystemTrashConfirm = { sender, skipped ->
+                    if (cleanupStage == CleanupStage.EXECUTING) cleanupWaitingSystem = true
                     if (skipped > 0) {
                         Toast.makeText(context, "$skipped 张照片已不存在或无法访问，已跳过，继续隐藏其余照片", Toast.LENGTH_LONG).show()
                     }
@@ -362,10 +383,16 @@ fun AlbumScreen(vm: AlbumViewModel) {
                         trashLauncher.launch(IntentSenderRequest.Builder(sender).build())
                     } catch (e: Exception) {
                         vm.cancelHideCopy()
+                        cleanupStage = CleanupStage.HIDDEN
+                        cleanupWaitingSystem = false
                         Toast.makeText(context, "无法打开系统回收站确认弹窗", Toast.LENGTH_SHORT).show()
                     }
                 },
-                onError = { msg -> Toast.makeText(context, msg, Toast.LENGTH_LONG).show() },
+                onError = { msg ->
+                    cleanupStage = CleanupStage.HIDDEN
+                    cleanupWaitingSystem = false
+                    Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                },
             )
             return
         }
@@ -375,6 +402,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
             onSystemConfirm = { sender, validIds, skipped ->
                 pendingHideIds = validIds
                 pendingHideSkipped = skipped
+                if (cleanupStage == CleanupStage.EXECUTING) cleanupStage = CleanupStage.HIDDEN
                 if (skipped > 0) {
                     Toast.makeText(context, "$skipped 张照片已不存在或无法访问，已跳过，继续隐藏其余照片", Toast.LENGTH_LONG).show()
                 }
@@ -386,7 +414,10 @@ fun AlbumScreen(vm: AlbumViewModel) {
                     Toast.makeText(context, "无法打开系统授权弹窗", Toast.LENGTH_SHORT).show()
                 }
             },
-            onError = { msg -> Toast.makeText(context, "隐藏失败：$msg", Toast.LENGTH_SHORT).show() },
+            onError = { msg ->
+                cleanupStage = CleanupStage.HIDDEN
+                Toast.makeText(context, "隐藏失败：$msg", Toast.LENGTH_SHORT).show()
+            },
         )
     }
 
@@ -395,6 +426,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
             recheck = recheck,
             onReady = { launchHide(ids) },
             onNeedSetup = {
+                if (cleanupStage != CleanupStage.HIDDEN) cleanupStage = CleanupStage.HIDDEN
                 setupPendingIds = ids
                 showHideSetupDialog = true
             },
@@ -467,17 +499,19 @@ fun AlbumScreen(vm: AlbumViewModel) {
         }
     }
 
-    fun startDelete(ids: List<Long>) {
+    fun startDelete(ids: List<Long>, onBeforeSystemConfirm: (() -> Unit)? = null) {
         if (ids.isEmpty()) return
         android.util.Log.i("CangTu", "startDelete ids=$ids")
         pendingDeleteIds = ids
         vm.requestDelete(
             ids = ids,
             onSystemConfirm = { sender ->
+                onBeforeSystemConfirm?.invoke()
                 deleteLauncher.launch(IntentSenderRequest.Builder(sender).build())
             },
             onResult = { deleted ->
                 pendingDeleteIds = emptyList()
+                cleanupStage = CleanupStage.HIDDEN
                 if (deleted > 0) {
                     selectedIds = emptySet()
                     advanceAfterDetailDelete(ids)
@@ -487,6 +521,39 @@ fun AlbumScreen(vm: AlbumViewModel) {
                 }
             },
         )
+    }
+
+    /** 打开相册瘦身弹窗后一次完成：加载云端列表 → 比对本地照片得到匹配列表，完成后显示操作方式 */
+    fun startCleanupLoad() {
+        cleanupIds = emptyList()
+        cleanupBytes = 0L
+        cleanupMode = CleanupMode.TRASH
+        cleanupStage = CleanupStage.SCANNING
+        vm.scanCloudBackedUpPhotos(photos) { r ->
+            if (cleanupStage != CleanupStage.SCANNING) return@scanCloudBackedUpPhotos
+            val error = r.error
+            when {
+                error != null -> {
+                    cleanupMessage = error
+                    cleanupStage = CleanupStage.MESSAGE
+                }
+                r.ids.isEmpty() -> {
+                    cleanupMessage = "没有找到云盘已有副本的照片"
+                    cleanupStage = CleanupStage.MESSAGE
+                }
+                else -> {
+                    cleanupIds = r.ids
+                    cleanupBytes = r.totalBytes
+                    cleanupStage = CleanupStage.SELECT
+                }
+            }
+        }
+    }
+
+    /** 比对结果已经算好，选操作方式后直接进入二次确认，不再重新计算 */
+    fun chooseCleanupMode(mode: CleanupMode) {
+        cleanupMode = mode
+        cleanupStage = CleanupStage.CONFIRM
     }
 
     val granted = hasFull || hasPartial
@@ -677,7 +744,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
                                                     thickness = 1.dp,
                                                     color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f),
                                                 )
-                                                // 第三行：重新分析 / 回收空间 / 精准匹配开关
+                                                // 第三行：重新分析 / 相册瘦身 / 精准匹配开关
                                                 val onRescan = {
                                                     showMenu = false
                                                     showRescanDialog = true
@@ -685,18 +752,10 @@ fun AlbumScreen(vm: AlbumViewModel) {
                                                 val onCleanup = {
                                                     showMenu = false
                                                     if (cloudAuth == null) {
-                                                        Toast.makeText(context, "请先连接中移云盘，才能比对云端副本", Toast.LENGTH_SHORT).show()
+                                                        cleanupMessage = "请先连接中移云盘，才能比对云端副本"
+                                                        cleanupStage = CleanupStage.MESSAGE
                                                     } else {
-                                                        vm.scanCloudBackedUpPhotos(photos) { r ->
-                                                            when {
-                                                                r.error != null -> Toast.makeText(context, r.error, Toast.LENGTH_LONG).show()
-                                                                r.ids.isEmpty() -> Toast.makeText(context, "没有找到云盘已有副本的照片", Toast.LENGTH_SHORT).show()
-                                                                else -> {
-                                                                    cleanupIds = r.ids
-                                                                    cleanupBytes = r.totalBytes
-                                                                }
-                                                            }
-                                                        }
+                                                        startCleanupLoad()
                                                     }
                                                 }
                                                 if (AppFeatures.HAS_RECOGNITION_ENGINE) {
@@ -896,7 +955,10 @@ fun AlbumScreen(vm: AlbumViewModel) {
 
     val backupProgressHidden by vm.backupProgressHidden.collectAsStateWithLifecycle()
     val cloudProgress by vm.cloudProgress.collectAsStateWithLifecycle()
+    // 相册瘦身流程期间由它自己的弹窗展示进度，避免再叠一个全局进度框
+    val cleanupDialogActive = cleanupStage != CleanupStage.HIDDEN
     val dialogProgress = when {
+        cleanupDialogActive -> OpProgress()
         opProgress.active -> opProgress
         cloudProgress.active && !(cloudProgress.canCancel && backupProgressHidden) -> cloudProgress
         else -> OpProgress()
@@ -943,28 +1005,174 @@ fun AlbumScreen(vm: AlbumViewModel) {
         )
     }
 
-    if (cleanupIds.isNotEmpty()) {
-        val n = cleanupIds.size
-        AlertDialog(
-            onDismissRequest = { cleanupIds = emptyList() },
-            title = { Text("回收空间？") },
-            text = {
-                Text(
-                    "找到 $n 张照片在云盘里有相同内容（哈希一致）的副本，共 ${formatCleanupSize(cleanupBytes)}。" +
-                        if (canTrash) "清理后会移入系统回收站（清空回收站后释放空间），云端副本不受影响。"
-                        else "当前系统不支持回收站，照片将永久删除，云端副本不受影响。",
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    val ids = cleanupIds
-                    cleanupIds = emptyList()
-                    // 复用现有删除流程：Android 11+ 走系统移入回收站确认弹窗，完成后清理本地分析记录
-                    startDelete(ids)
-                }) { Text(if (canTrash) "移入回收站" else "删除", color = MaterialTheme.colorScheme.error) }
-            },
-            dismissButton = { TextButton(onClick = { cleanupIds = emptyList() }) { Text("取消") } },
-        )
+    when (cleanupStage) {
+        CleanupStage.HIDDEN -> Unit
+        CleanupStage.SELECT -> {
+            AlertDialog(
+                onDismissRequest = {
+                    vm.cancelCloudBackedUpScan()
+                    cleanupStage = CleanupStage.HIDDEN
+                },
+                title = { Text("相册瘦身") },
+                text = {
+                    Column(
+                        modifier = Modifier.verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Text(
+                            "找到 ${cleanupIds.size} 张云端已备份的本地照片，共 ${formatCleanupSize(cleanupBytes)}。",
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Text(
+                            "选择操作方式",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        CleanupModeOption(
+                            title = "移入回收站",
+                            icon = { MenuTrashIcon(iconSize = 18.dp) },
+                            onClick = { chooseCleanupMode(CleanupMode.TRASH) },
+                        )
+                        CleanupModeOption(
+                            title = "移入隐私相册",
+                            icon = { MenuLockIcon(iconSize = 18.dp) },
+                            onClick = { chooseCleanupMode(CleanupMode.PRIVATE_ALBUM) },
+                        )
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        vm.cancelCloudBackedUpScan()
+                        cleanupStage = CleanupStage.HIDDEN
+                    }) { Text("取消") }
+                },
+            )
+        }
+        CleanupStage.SCANNING, CleanupStage.EXECUTING -> {
+            val scanning = cleanupStage == CleanupStage.SCANNING
+            val mode = cleanupMode
+            val useProgress = opProgress.active && (scanning || (mode == CleanupMode.PRIVATE_ALBUM && !cleanupWaitingSystem))
+            val status = when {
+                useProgress -> opProgress.title
+                scanning -> "正在整理比对结果…"
+                mode == CleanupMode.TRASH -> cleanupExecTitle.ifBlank { "正在准备移入回收站…" }
+                cleanupWaitingSystem -> "等待系统确认移入回收站…"
+                else -> cleanupExecTitle.ifBlank { "正在准备隐私相册…" }
+            }
+            val indeterminate = if (useProgress) opProgress.indeterminate else true
+            val done = if (useProgress) opProgress.done else 0
+            val total = if (useProgress) opProgress.total else 0
+            val fraction = if (total > 0) (done.toFloat() / total).coerceIn(0f, 1f) else 0f
+            AlertDialog(
+                onDismissRequest = {},
+                properties = DialogProperties(dismissOnBackPress = false, dismissOnClickOutside = false),
+                title = { Text("相册瘦身") },
+                text = {
+                    Column(Modifier.fillMaxWidth()) {
+                        if (scanning) {
+                            Text("检索云盘「藏图备份」，找出云端已备份的本地照片，进行批量操作。")
+                            Spacer(Modifier.height(10.dp))
+                        }
+                        Text(
+                            status,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Spacer(Modifier.height(12.dp))
+                        if (indeterminate) {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        } else {
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text("$done / $total 张", style = MaterialTheme.typography.bodyMedium)
+                                Text(
+                                    "${(fraction * 100).toInt()}%",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Spacer(Modifier.height(12.dp))
+                            LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
+                        }
+                    }
+                },
+                confirmButton = {
+                    if (scanning) {
+                        TextButton(onClick = {
+                            vm.cancelCloudBackedUpScan()
+                            cleanupStage = CleanupStage.HIDDEN
+                        }) { Text("取消") }
+                    }
+                },
+            )
+        }
+        CleanupStage.CONFIRM -> {
+            val n = cleanupIds.size
+            val mode = cleanupMode
+            AlertDialog(
+                onDismissRequest = { cleanupStage = CleanupStage.HIDDEN },
+                title = { Text("相册瘦身？") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("找到 $n 张照片在云盘里有相同内容（哈希一致）的副本，共 ${formatCleanupSize(cleanupBytes)}。")
+                        Text(
+                            when (mode) {
+                                CleanupMode.TRASH -> if (canTrash) {
+                                    "回收方式：移入系统回收站（清空回收站后释放空间），云端副本不受影响。"
+                                } else {
+                                    "回收方式：当前系统不支持回收站，照片将永久删除，云端副本不受影响。"
+                                }
+                                CleanupMode.PRIVATE_ALBUM ->
+                                    "回收方式：移入隐私相册（先复制到隐私相册，再把原图移入系统回收站）。照片仍保存在本机隐私相册、占用本地空间，云端副本不受影响。"
+                            },
+                        )
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        val ids = cleanupIds
+                        cleanupStage = CleanupStage.EXECUTING
+                        cleanupWaitingSystem = false
+                        when (mode) {
+                            CleanupMode.TRASH -> {
+                                cleanupExecTitle = "正在准备移入回收站…"
+                                // 复用现有删除流程：系统回收站确认弹窗即将出现时收起本弹窗
+                                startDelete(ids) {
+                                    cleanupStage = CleanupStage.HIDDEN
+                                    cleanupWaitingSystem = false
+                                }
+                            }
+                            CleanupMode.PRIVATE_ALBUM -> {
+                                cleanupExecTitle = "正在准备隐私相册…"
+                                // 复用现有隐藏流程：复制完成后弹出系统回收站确认；取消会自动回滚已复制的文件
+                                beginHide(ids)
+                            }
+                        }
+                    }) {
+                        Text(
+                            when (mode) {
+                                CleanupMode.TRASH -> if (canTrash) "移入回收站" else "删除"
+                                CleanupMode.PRIVATE_ALBUM -> "移入隐私相册"
+                            },
+                            color = if (mode == CleanupMode.TRASH) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                },
+                dismissButton = { TextButton(onClick = { cleanupStage = CleanupStage.HIDDEN }) { Text("取消") } },
+            )
+        }
+        CleanupStage.MESSAGE -> {
+            AlertDialog(
+                onDismissRequest = { cleanupStage = CleanupStage.HIDDEN },
+                title = { Text("相册瘦身") },
+                text = { Text(cleanupMessage) },
+                confirmButton = {
+                    TextButton(onClick = { cleanupStage = CleanupStage.HIDDEN }) { Text("知道了") }
+                },
+            )
+        }
     }
 
     if (showDeleteConfirm && selectedIds.isNotEmpty() && !canTrash) {
@@ -1032,6 +1240,45 @@ private fun HideDirSetupDialog(
             TextButton(onClick = onDismiss) { Text("取消") }
         },
     )
+}
+
+/** 「相册瘦身」操作方式选择弹窗里的可点选项 */
+@Composable
+private fun CleanupModeOption(
+    title: String,
+    icon: @Composable () -> Unit,
+    onClick: () -> Unit,
+) {
+    Surface(
+        onClick = onClick,
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(32.dp)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.primaryContainer),
+                contentAlignment = Alignment.Center,
+            ) {
+                CompositionLocalProvider(LocalContentColor provides MaterialTheme.colorScheme.onPrimaryContainer) {
+                    icon()
+                }
+            }
+            Text(
+                title,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+            )
+        }
+    }
 }
 
 /** 设置菜单第一行的大卡片：隐私相册 / 回收站 */
@@ -1155,7 +1402,7 @@ private fun MenuRescanButton(
     }
 }
 
-/** 设置菜单底部紧凑按钮：回收空间 */
+/** 设置菜单底部紧凑按钮：相册瘦身 */
 @Composable
 private fun MenuCleanupButton(
     enabled: Boolean,
@@ -1183,7 +1430,7 @@ private fun MenuCleanupButton(
             MenuBroomIcon()
             Spacer(Modifier.height(2.dp))
             Text(
-                "回收空间",
+                "相册瘦身",
                 style = MaterialTheme.typography.labelSmall,
                 maxLines = 1,
             )
