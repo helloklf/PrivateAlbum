@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.PagerDefaults
 import androidx.compose.foundation.pager.PagerSnapDistance
@@ -73,6 +74,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -152,11 +154,12 @@ private fun matchesSize(item: QqChatImage, filter: SizeFilter): Boolean = when (
 fun QqChatImagesScreen(onBack: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val loader = remember { QqChatImageLoader(context.applicationContext) }
+    val loader = remember { QqChatImageLoader.get(context.applicationContext) }
+    val gridState = rememberLazyGridState()
 
-    var images by remember { mutableStateOf<List<QqChatImage>?>(null) }
+    var images by remember { mutableStateOf(QqChatManager.peekCachedImages()) }
     var error by remember { mutableStateOf<String?>(null) }
-    var viewing by remember { mutableStateOf<QqChatImage?>(null) }
+    var viewingPath by rememberSaveable { mutableStateOf<String?>(null) }
     var selectedPaths by remember { mutableStateOf(emptySet<String>()) }
     var sortName by rememberSaveable { mutableStateOf(QqSort.MODIFIED.name) }
     var sortDescending by rememberSaveable { mutableStateOf(true) }
@@ -186,6 +189,7 @@ fun QqChatImagesScreen(onBack: () -> Unit) {
     val inSelection = selectedPaths.isNotEmpty()
 
     LaunchedEffect(Unit) {
+        if (images != null) return@LaunchedEffect
         val list = withContext(Dispatchers.IO) {
             runCatching { QqChatManager.listImages() }.getOrElse { emptyList() }
         }
@@ -198,7 +202,7 @@ fun QqChatImagesScreen(onBack: () -> Unit) {
 
     BackHandler(enabled = true) {
         when {
-            viewing != null -> viewing = null
+            viewingPath != null -> viewingPath = null
             inSelection -> selectedPaths = emptySet()
             else -> onBack()
         }
@@ -300,7 +304,7 @@ fun QqChatImagesScreen(onBack: () -> Unit) {
                     navigationIcon = {
                         IconButton(onClick = {
                             when {
-                                viewing != null -> viewing = null
+                                viewingPath != null -> viewingPath = null
                                 inSelection -> selectedPaths = emptySet()
                                 else -> onBack()
                             }
@@ -463,7 +467,16 @@ fun QqChatImagesScreen(onBack: () -> Unit) {
                     } else {
                         LazyVerticalGrid(
                             columns = GridCells.Adaptive(minSize = 112.dp),
-                            modifier = Modifier.fillMaxWidth().weight(1f),
+                            state = gridState,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f)
+                                .gridDragSelect(
+                                    gridState = gridState,
+                                    currentKeys = sortedImages.map { it.path },
+                                    selected = selectedPaths,
+                                    onSelectedChange = { selectedPaths = it },
+                                ),
                             contentPadding = PaddingValues(4.dp),
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -482,7 +495,7 @@ fun QqChatImagesScreen(onBack: () -> Unit) {
                                                 selectedPaths + item.path
                                             }
                                         } else {
-                                            viewing = item
+                                            viewingPath = item.path
                                         }
                                     },
                                     onLongClick = { selectedPaths = selectedPaths + item.path },
@@ -515,16 +528,17 @@ fun QqChatImagesScreen(onBack: () -> Unit) {
             }
         }
 
-        viewing?.let { item ->
+        viewingPath?.let { path -> sortedImages.firstOrNull { it.path == path } }?.let { item ->
             QqChatImageViewer(
                 images = sortedImages,
                 initialPath = item.path,
                 loader = loader,
-                onClose = { viewing = null },
+                onCurrentChange = { viewingPath = it.path },
+                onClose = { viewingPath = null },
                 onDeleted = { deleted ->
                     images = images?.filterNot { it.path == deleted.path }
                     selectedPaths = selectedPaths - deleted.path
-                    viewing = null
+                    viewingPath = null
                 },
             )
         }
@@ -752,6 +766,7 @@ private fun QqChatImageViewer(
     images: List<QqChatImage>,
     initialPath: String,
     loader: QqChatImageLoader,
+    onCurrentChange: (QqChatImage) -> Unit,
     onClose: () -> Unit,
     onDeleted: (QqChatImage) -> Unit,
 ) {
@@ -769,6 +784,13 @@ private fun QqChatImageViewer(
         pagerSnapDistance = PagerSnapDistance.atMost(1),
     )
     val states = remember { mutableStateMapOf<String, QqDetailImageState>() }
+
+    // 把当前页同步回外层，旋转屏幕后能恢复到同一张图
+    LaunchedEffect(pagerState, images) {
+        snapshotFlow { pagerState.settledPage }.collect { page ->
+            images.getOrNull(page)?.let(onCurrentChange)
+        }
+    }
 
     fun loadPage(item: QqChatImage) {
         if (states[item.path] != null) return

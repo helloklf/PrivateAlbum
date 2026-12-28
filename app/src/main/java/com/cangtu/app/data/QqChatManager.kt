@@ -44,8 +44,40 @@ object QqChatManager {
 
     private val DIM_RE = Regex("(\\d+)\\s*x\\s*(\\d+)")
 
+    /** 列表缓存：旋转屏幕等 Configuration 变化不重新跑 root 扫描（短 TTL，退出重进仍会刷新） */
+    @Volatile
+    private var cachedImages: List<QqChatImage>? = null
+
+    @Volatile
+    private var cachedAtMs: Long = 0L
+
+    private const val LIST_CACHE_TTL_MS = 5 * 60_000L
+
     /** root 列出全部 QQ 聊天图片，按修改时间倒序 */
     fun listImages(): List<QqChatImage> {
+        val now = System.currentTimeMillis()
+        cachedImages?.let { if (now - cachedAtMs < LIST_CACHE_TTL_MS) return it }
+        val scanned = scanImages()
+        if (scanned.isNotEmpty()) {
+            cachedImages = scanned
+            cachedAtMs = now
+        }
+        return scanned
+    }
+
+    /** 清空列表缓存（需要强制重新扫描时调用） */
+    fun invalidateListCache() {
+        cachedImages = null
+        cachedAtMs = 0L
+    }
+
+    /** 还没过期的列表缓存；没有则返回 null */
+    fun peekCachedImages(): List<QqChatImage>? {
+        val list = cachedImages ?: return null
+        return if (System.currentTimeMillis() - cachedAtMs < LIST_CACHE_TTL_MS) list else null
+    }
+
+    private fun scanImages(): List<QqChatImage> {
         val dirs = SCAN_DIRS.joinToString(" ") { "$CHATPIC_DIR/$it" }
         // find + stat（mtime/大小）+ file（文件头尺寸），一次 root shell 循环完成
         val cmd = "find $dirs -type f 2>/dev/null | while IFS= read -r p; do " +
@@ -96,6 +128,9 @@ object QqChatManager {
             if (res.first && res.second.contains("__QQ_DELETED__")) {
                 deleted += chunk
             }
+        }
+        if (deleted.isNotEmpty()) {
+            cachedImages = cachedImages?.filterNot { it.path in deleted }
         }
         return deleted
     }
@@ -165,6 +200,10 @@ class QqChatImageLoader(context: Context) {
     private val memory = object : LruCache<String, Bitmap>(48 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
     }
+    /** 详情大图内存缓存：key = "路径#模式(raw/deob/obf)"，旋转屏幕后重开详情直接复用，不再 root 复制/解码 */
+    private val fullMemory = object : LruCache<String, Bitmap>(32 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
+    }
     private val obfuscated = ConcurrentHashMap<String, Boolean>()
 
     /** 串行化 root 复制，避免同一时间并发请求多条 root 命令 */
@@ -215,25 +254,30 @@ class QqChatImageLoader(context: Context) {
 
     /** 查看大图：root 复制原文件到临时缓存后按屏幕尺寸解码（混淆图先解混淆），解码完删除临时文件 */
     suspend fun loadFull(item: QqChatImage): Bitmap? = withContext(Dispatchers.IO) {
+        val known = readFlag(item.path)
+        if (known != null) {
+            return@withContext if (known) {
+                loadFullTransformed(item, decode = true)
+            } else {
+                loadFullTransformed(item, decode = null)
+            }
+        }
         val key = md5(item.path)
         val tmp = File(workDir, key + "_full")
         if (!copyMutex.withLock { QqChatManager.copyToLocal(item.path, tmp) }) return@withContext null
         try {
-            val obf = readFlag(item.path) ?: run {
-                val check = ImageObfuscator.detectObfuscated(tmp, restore = false)
-                writeFlag(item.path, check.obfuscated)
-                check.obfuscated
-            }
-            if (obf) {
-                val source = ImageObfuscator.decodeBitmap(tmp) ?: return@withContext null
-                val restored = try {
-                    ImageObfuscator.transformBitmap(source, decode = true)
-                } finally {
-                    source.recycle()
-                }
-                scaleBitmapToMax(restored, FULL_MAX_SIDE)
+            val check = ImageObfuscator.detectObfuscated(tmp, restore = true)
+            writeFlag(item.path, check.obfuscated)
+            if (check.obfuscated) {
+                val restored = check.restored ?: return@withContext null
+                val scaled = scaleBitmapToMax(restored, FULL_MAX_SIDE)
+                fullMemory.put(fullCacheKey(item.path, "deob"), scaled)
+                scaled
             } else {
-                decodeScaled(tmp, FULL_MAX_SIDE)
+                check.restored?.recycle()
+                val bmp = decodeScaled(tmp, FULL_MAX_SIDE) ?: return@withContext null
+                fullMemory.put(fullCacheKey(item.path, "raw"), bmp)
+                bmp
             }
         } finally {
             runCatching { tmp.delete() }
@@ -245,11 +289,17 @@ class QqChatImageLoader(context: Context) {
      * 用于详情弹窗左上角混淆/解混淆菜单切换。
      */
     suspend fun loadFullTransformed(item: QqChatImage, decode: Boolean?): Bitmap? = withContext(Dispatchers.IO) {
+        val tag = when (decode) {
+            null -> "raw"
+            true -> "deob"
+            false -> "obf"
+        }
+        fullMemory.get(fullCacheKey(item.path, tag))?.let { return@withContext it }
         val key = md5(item.path)
         val tmp = File(workDir, key + "_trans")
         if (!copyMutex.withLock { QqChatManager.copyToLocal(item.path, tmp) }) return@withContext null
         try {
-            if (decode == null) {
+            val bmp = if (decode == null) {
                 decodeScaled(tmp, FULL_MAX_SIDE)
             } else {
                 val source = ImageObfuscator.decodeBitmap(tmp) ?: return@withContext null
@@ -259,11 +309,15 @@ class QqChatImageLoader(context: Context) {
                     source.recycle()
                 }
                 scaleBitmapToMax(transformed, FULL_MAX_SIDE)
-            }
+            } ?: return@withContext null
+            fullMemory.put(fullCacheKey(item.path, tag), bmp)
+            bmp
         } finally {
             runCatching { tmp.delete() }
         }
     }
+
+    private fun fullCacheKey(path: String, tag: String): String = "$path#$tag"
 
     /** 按指定方向导出 JPEG：decode=null 保留原图画面，true 解混淆，false 混淆 */
     suspend fun exportJpegTransformed(item: QqChatImage, outFile: File, decode: Boolean?): Boolean =
@@ -325,9 +379,12 @@ class QqChatImageLoader(context: Context) {
         }
     }
 
-    /** 删除/移除某个条目的缩略图缓存与识别标记 */
+    /** 删除/移除某个条目的缩略图缓存、大图缓存与识别标记 */
     fun evict(path: String) {
         memory.remove(path)
+        fullMemory.remove(fullCacheKey(path, "raw"))
+        fullMemory.remove(fullCacheKey(path, "deob"))
+        fullMemory.remove(fullCacheKey(path, "obf"))
         obfuscated.remove(path)
         val key = md5(path)
         runCatching { File(thumbDir, "$key.jpg").delete() }
@@ -390,9 +447,18 @@ class QqChatImageLoader(context: Context) {
         return bytes.joinToString("") { "%02x".format(it) }
     }
 
-    private companion object {
+    companion object {
         const val THUMB_MAX_SIDE = 480
         const val FULL_MAX_SIDE = 2048
         const val EXPORT_MAX_SIDE = 4096
+
+        @Volatile
+        private var instance: QqChatImageLoader? = null
+
+        /** 进程级单例：旋转屏幕/重开页面复用内存缩略图和大图缓存 */
+        fun get(context: Context): QqChatImageLoader =
+            instance ?: synchronized(this) {
+                instance ?: QqChatImageLoader(context.applicationContext).also { instance = it }
+            }
     }
 }
