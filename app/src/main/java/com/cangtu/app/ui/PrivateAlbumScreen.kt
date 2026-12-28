@@ -7,6 +7,8 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -59,6 +61,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
@@ -90,6 +93,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
 import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
@@ -230,6 +237,7 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
 
     var showCloudSheet by remember { mutableStateOf(false) }
     var showCloudLogin by remember { mutableStateOf(false) }
+    var showSlimConfirm by remember { mutableStateOf(false) }
     var showFilterMenu by remember { mutableStateOf(false) }
     var hiddenFilterName by rememberSaveable { mutableStateOf(HiddenFilter.ALL.name) }
     val hiddenFilter = HiddenFilter.entries.firstOrNull { it.name == hiddenFilterName } ?: HiddenFilter.ALL
@@ -292,6 +300,10 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
 
     var selectedPaths by rememberSaveable(stateSaver = HiddenPathsSaver) { mutableStateOf(emptySet<String>()) }
     val inSelection = selectedPaths.isNotEmpty()
+    // 云端浏览也支持长按多选：用云端 fileId 作为选中 key
+    var selectedCloudKeys by rememberSaveable(stateSaver = HiddenPathsSaver) { mutableStateOf(emptySet<String>()) }
+    val cloudInSelection = hiddenFilter.isCloud && selectedCloudKeys.isNotEmpty()
+    var cloudBatchDeleteConfirm by remember { mutableStateOf(false) }
     var selectedTab by rememberSaveable { mutableStateOf(0) }
     var detailPath by rememberSaveable { mutableStateOf<String?>(null) }
     var restoring by remember { mutableStateOf(false) }
@@ -402,6 +414,13 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
             val alive = items.map { it.hiddenPath }.toSet()
             val filtered = selectedPaths.filter { it in alive }.toSet()
             if (filtered != selectedPaths) selectedPaths = filtered
+        }
+    }
+    LaunchedEffect(cloudInventory.files) {
+        if (selectedCloudKeys.isNotEmpty()) {
+            val alive = cloudInventory.files.map { it.fileId }.toSet()
+            val filtered = selectedCloudKeys.filter { it in alive }.toSet()
+            if (filtered != selectedCloudKeys) selectedCloudKeys = filtered
         }
     }
 
@@ -613,7 +632,11 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
     }
 
     BackHandler {
-        if (inSelection) selectedPaths = emptySet() else onBack()
+        when {
+            cloudInSelection -> selectedCloudKeys = emptySet()
+            inSelection -> selectedPaths = emptySet()
+            else -> onBack()
+        }
     }
 
     // 进入隐私相册时实时刷新云端列表，顶部副标题与云备份面板都用真实云端数据计数
@@ -688,6 +711,16 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
         sortCloudItems(base, cloudSort, cloudSortDescending)
     }
     val cloudGridState = rememberLazyGridState()
+    val cloudFileById = remember(cloudInventory.files) { cloudInventory.files.associateBy { it.fileId } }
+    val selectedCloudFiles = remember(selectedCloudKeys, cloudFileById) {
+        selectedCloudKeys.mapNotNull { cloudFileById[it] }
+    }
+    // 已下载的云端照片不再重复下载，批量下载只处理未下载的选中项
+    val selectedCloudDownloadable = remember(selectedCloudFiles, localIdentifiers) {
+        selectedCloudFiles.filter { cf ->
+            CloudBackupManager.cloudIdentifiersOf(cf).none { it in localIdentifiers }
+        }
+    }
     // 切换筛选/排序/分组后，等列表重组完成再滚回对应列表顶部（直接改状态前调用会被 key 锚定拉回原位）
     val localListKey = "$hiddenFilterName|$selectedTab|$hiddenSortName|$hiddenSortDescending"
     val cloudListKey = "$hiddenFilterName|$cloudSelectedTab|$cloudSortName|$cloudSortDescending"
@@ -763,11 +796,15 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                         },
                     ) {
                         Text(
-                            if (inSelection) "已选 ${selectedPaths.size} 张" else "隐私相册",
+                            when {
+                                cloudInSelection -> "已选 ${selectedCloudKeys.size} 张"
+                                inSelection -> "已选 ${selectedPaths.size} 张"
+                                else -> "隐私相册"
+                            },
                             style = MaterialTheme.typography.titleLarge,
                             fontWeight = FontWeight.Bold,
                         )
-                        if (inSelection) {
+                        if (inSelection || cloudInSelection) {
                             Text(
                                 "点按照片继续选择 · 横向滑动框选 / 取消",
                                 style = MaterialTheme.typography.bodySmall,
@@ -828,13 +865,21 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                     }
                 },
                 navigationIcon = {
-                    IconButton(onClick = { if (inSelection) selectedPaths = emptySet() else onBack() }) {
+                    IconButton(onClick = {
+                        when {
+                            cloudInSelection -> selectedCloudKeys = emptySet()
+                            inSelection -> selectedPaths = emptySet()
+                            else -> onBack()
+                        }
+                    }) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
                     }
                 },
                 actions = {
-                    if (inSelection) {
-                        IconButton(onClick = { selectedPaths = emptySet() }) {
+                    if (inSelection || cloudInSelection) {
+                        IconButton(onClick = {
+                            if (cloudInSelection) selectedCloudKeys = emptySet() else selectedPaths = emptySet()
+                        }) {
                             Icon(Icons.Filled.Close, contentDescription = "取消选择")
                         }
                     } else {
@@ -874,6 +919,7 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                                     hiddenFilterName = option.name
                                     showFilterMenu = false
                                     selectedPaths = emptySet()
+                                    selectedCloudKeys = emptySet()
                                     if (option.isCloud && cloudAuth != null && !cloudInventory.loading) {
                                         vm.refreshCloudInventory()
                                     }
@@ -972,6 +1018,34 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                     onRestore = { askConfirm(HiddenConfirmAction.RESTORE, selectedPaths.toList()) },
                     onDelete = { askConfirm(HiddenConfirmAction.DELETE, selectedPaths.toList()) },
                 )
+            } else if (cloudInSelection) {
+                CloudSelectionBar(
+                    count = selectedCloudKeys.size,
+                    totalInView = cloudFiltered.size,
+                    downloadEnabled = selectedCloudDownloadable.isNotEmpty() && !anyOpActive,
+                    deleteEnabled = !anyOpActive,
+                    onSelectAll = {
+                        val all = cloudFiltered.map { it.first.fileId }.toSet()
+                        selectedCloudKeys = if (selectedCloudKeys.size >= all.size && all.isNotEmpty()) emptySet() else all
+                    },
+                    onInvert = { selectedCloudKeys = cloudFiltered.map { it.first.fileId }.toSet() - selectedCloudKeys },
+                    onDownload = {
+                        if (selectedCloudDownloadable.isEmpty()) {
+                            Toast.makeText(context, "选中的照片都已下载", Toast.LENGTH_SHORT).show()
+                        } else {
+                            val skipped = selectedCloudFiles.size - selectedCloudDownloadable.size
+                            vm.downloadCloudPhotos(selectedCloudDownloadable) { _, _, msg ->
+                                Toast.makeText(
+                                    context,
+                                    if (skipped > 0) "$msg（跳过 $skipped 张已下载）" else msg,
+                                    Toast.LENGTH_LONG,
+                                ).show()
+                                selectedCloudKeys = emptySet()
+                            }
+                        }
+                    },
+                    onDelete = { cloudBatchDeleteConfirm = true },
+                )
             }
         },
     ) { padding ->
@@ -999,7 +1073,10 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                                     total = cloudFilterItems.size,
                                     counts = cloudCounts,
                                     selected = cloudSelectedTab,
-                                    onSelect = { cloudSelectedTab = it },
+                                    onSelect = {
+                                        selectedCloudKeys = emptySet()
+                                        cloudSelectedTab = it
+                                    },
                                 )
                             }
                             VerticalDivider(
@@ -1029,7 +1106,14 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                                 LazyVerticalGrid(
                                     columns = GridCells.Adaptive(minSize = 112.dp),
                                     state = cloudGridState,
-                                    modifier = Modifier.fillMaxSize(),
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .gridDragSelect(
+                                            gridState = cloudGridState,
+                                            currentKeys = cloudFiltered.map { it.first.fileId },
+                                            selected = selectedCloudKeys,
+                                            onSelectedChange = { selectedCloudKeys = it },
+                                        ),
                                     contentPadding = PaddingValues(4.dp),
                                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                                     verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -1040,7 +1124,20 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                                             cf = cf,
                                             category = cat,
                                             localPreviewFile = localMatch?.let { hiddenPreviewFile(context, it.mediaId) },
-                                            onClick = { cloudDetailKey = cf.fileId },
+                                            selected = cf.fileId in selectedCloudKeys,
+                                            selectionMode = cloudInSelection,
+                                            onClick = {
+                                                if (cloudInSelection) {
+                                                    selectedCloudKeys = if (cf.fileId in selectedCloudKeys) {
+                                                        selectedCloudKeys - cf.fileId
+                                                    } else {
+                                                        selectedCloudKeys + cf.fileId
+                                                    }
+                                                } else {
+                                                    cloudDetailKey = cf.fileId
+                                                }
+                                            },
+                                            onLongClick = { selectedCloudKeys = selectedCloudKeys + cf.fileId },
                                         )
                                     }
                                 }
@@ -1265,6 +1362,69 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
         )
     }
 
+    if (cloudBatchDeleteConfirm && selectedCloudFiles.isNotEmpty()) {
+        val n = selectedCloudFiles.size
+        AlertDialog(
+            onDismissRequest = { if (!anyOpActive) cloudBatchDeleteConfirm = false },
+            title = { Text("删除选中的 $n 张云端照片？") },
+            text = {
+                Text(
+                    "会把选中的云端照片从中移云盘移到回收站，可在中移云盘回收站里恢复。如果本地有从这些云端照片下载的副本，本地副本也会随之移入隐私相册回收站。",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val targets = selectedCloudFiles
+                        val targetIds = targets.map { it.fileId }.toSet()
+                        cloudBatchDeleteConfirm = false
+                        vm.deleteCloudPhotos(targets) { ok, _, msg ->
+                            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                            if (ok) {
+                                selectedCloudKeys = selectedCloudKeys - targetIds
+                                if (cloudDetailKey in targetIds) cloudDetailKey = null
+                            }
+                        }
+                    },
+                    enabled = !anyOpActive,
+                ) { Text("删除", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { cloudBatchDeleteConfirm = false }, enabled = !anyOpActive) { Text("取消") }
+            },
+        )
+    }
+
+    if (showSlimConfirm) {
+        val paths = backedUpPaths.toList()
+        val n = paths.size
+        AlertDialog(
+            onDismissRequest = { if (!anyOpActive) showSlimConfirm = false },
+            title = { Text("瘦身隐私相册？") },
+            text = {
+                Text(
+                    "将删除本机隐私相册中已备份到云端的 $n 张原图，释放本机空间；云端副本会保留，之后可在云端浏览中重新下载。未备份的本地照片不受影响。",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showSlimConfirm = false
+                        vm.slimPrivateAlbum(paths) { _, msg ->
+                            if (msg.isNotEmpty()) Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                        }
+                    },
+                    enabled = n > 0 && !anyOpActive,
+                ) { Text("瘦身", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSlimConfirm = false }, enabled = !anyOpActive) { Text("取消") }
+            },
+        )
+    }
+
     if (showCloudReadPermissionDialog) {
         AlertDialog(
             onDismissRequest = { showCloudReadPermissionDialog = false },
@@ -1412,72 +1572,152 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                     )
                     if (cloudExpired) {
                         Text(
-                            "授权已过期，请点下方「重新授权」重新登录中移云盘",
+                            "授权已过期，请点上方「重新授权」重新登录中移云盘",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.error,
                         )
                     }
-                    Spacer(Modifier.height(10.dp))
-                    // 两组数量：本地（已备份到云端的数量）/ 云端（已下载到本地的数量）
-                    Text(
-                        "本地照片 ${items.size} 张 · 已备份 $backedUpCount 张",
-                        style = MaterialTheme.typography.bodySmall,
+                    Spacer(Modifier.height(12.dp))
+                    val uploadEnabled = cloudInventory.loaded && !cloudInventory.loading && pendingUpload > 0 &&
+                        !anyOpActive && !cloudExpired && canAccessHidden
+                    val downloadEnabled = cloudInventory.loaded && !cloudInventory.loading && pendingDownload > 0 &&
+                        !anyOpActive && !cloudExpired && canAccessHidden
+                    val slimEnabled = cloudInventory.loaded && !cloudInventory.loading && backedUpCount > 0 &&
+                        !anyOpActive && !cloudExpired && canAccessHidden
+                    val cardShape = RoundedCornerShape(18.dp)
+                    val cardColor = MaterialTheme.colorScheme.surface
+                    val cardBorder = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                    val arrowColors = IconButtonDefaults.filledTonalIconButtonColors(
+                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    when {
-                        cloudInventory.error != null && !cloudInventory.loading -> {
-                            Row(
-                                Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
+
+                    // 本地照片（隐私相册内）：向上箭头=上传未备份照片；瘦身=删除已备份到云端的本地原图
+                    Surface(shape = cardShape, color = cardColor, border = cardBorder, modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                 Text(
-                                    "云端读取失败：${cloudInventory.error}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.error,
-                                    modifier = Modifier.weight(1f),
+                                    "本地照片 ${items.size} 张",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
                                 )
-                                TextButton(
-                                    onClick = { vm.refreshCloudInventory() },
-                                    contentPadding = PaddingValues(horizontal = 8.dp),
-                                ) { Text("重试") }
+                                Text(
+                                    "已备份 $backedUpCount 张",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                                if (cloudInventory.loaded) {
+                                    Text(
+                                        "${pendingUpload}张可上传",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = if (pendingUpload > 0) FontWeight.Medium else FontWeight.Normal,
+                                        color = if (pendingUpload > 0) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                    )
+                                }
+                            }
+                            FilledTonalIconButton(
+                                onClick = {
+                                    showCloudSheet = false
+                                    vm.startCloudBackup()
+                                },
+                                enabled = uploadEnabled,
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .semantics { contentDescription = "上传到云端" },
+                                colors = arrowColors,
+                            ) {
+                                CloudTransferArrowIcon(up = true, modifier = Modifier.size(24.dp))
+                            }
+                            Spacer(Modifier.width(8.dp))
+                            OutlinedButton(
+                                onClick = { showSlimConfirm = true },
+                                enabled = slimEnabled,
+                                modifier = Modifier.height(40.dp),
+                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 0.dp),
+                            ) {
+                                Text("瘦身", style = MaterialTheme.typography.labelLarge)
                             }
                         }
-                        cloudInventory.loaded -> {
-                            Text(
-                                "云端照片 $cloudCount 张 · 已下载 $downloadedCount 张",
-                                style = MaterialTheme.typography.bodySmall,
-                            )
-                            val hasDiff = pendingDownload > 0 || pendingUpload > 0
-                            Text(
-                                "${pendingDownload} 张只存在云端，${pendingUpload} 张只存在本地",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (hasDiff) {
-                                    MaterialTheme.colorScheme.primary
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                },
-                            )
-                        }
-                        else -> {
-                            Text(
-                                "云端照片读取中…",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
                     }
                     Spacer(Modifier.height(10.dp))
-                    if (lastBackupAt > 0) {
-                        Text(
-                            "上次备份：${SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(lastBackupAt))}",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                    // 云端照片：向下箭头=下载未下载照片到隐私相册
+                    Surface(shape = cardShape, color = cardColor, border = cardBorder, modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    "云端照片 ${if (cloudInventory.loaded) cloudCount else "--"} 张",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    when {
+                                        cloudInventory.error != null && !cloudInventory.loading -> "读取失败"
+                                        !cloudInventory.loaded -> "读取中…"
+                                        else -> "已下载 $downloadedCount 张"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (cloudInventory.error != null && !cloudInventory.loading) {
+                                        MaterialTheme.colorScheme.error
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                )
+                                if (cloudInventory.loaded) {
+                                    Text(
+                                        "${pendingDownload}张可下载",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        fontWeight = if (pendingDownload > 0) FontWeight.Medium else FontWeight.Normal,
+                                        color = if (pendingDownload > 0) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                    )
+                                }
+                            }
+                            FilledTonalIconButton(
+                                onClick = {
+                                    showCloudSheet = false
+                                    vm.startCloudDownload()
+                                },
+                                enabled = downloadEnabled,
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .semantics { contentDescription = "从云端下载" },
+                                colors = arrowColors,
+                            ) {
+                                CloudTransferArrowIcon(up = false, modifier = Modifier.size(24.dp))
+                            }
+                        }
                     }
-                    Text(
-                        "云端位置：我的云盘 / 藏图备份 / 分类 / 原文件名",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    if (cloudInventory.error != null && !cloudInventory.loading) {
+                        Spacer(Modifier.height(6.dp))
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                "云端读取失败：${cloudInventory.error}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.weight(1f),
+                            )
+                            TextButton(
+                                onClick = { vm.refreshCloudInventory() },
+                                contentPadding = PaddingValues(horizontal = 8.dp),
+                            ) { Text("重试") }
+                        }
+                    }
                     if (!canAccessHidden) {
                         Spacer(Modifier.height(6.dp))
                         Row(
@@ -1485,7 +1725,7 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
-                                "上传和下载都需要 root 或授权 Pictures 目录（用于读写隐藏原图）",
+                                "上传、下载和瘦身都需要 root 或授权 Pictures 目录（用于读写隐藏原图）",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.error,
                                 modifier = Modifier.weight(1f),
@@ -1496,41 +1736,33 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                             ) { Text("授权目录") }
                         }
                     }
-                    Spacer(Modifier.height(16.dp))
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Button(
-                            onClick = {
-                                showCloudSheet = false
-                                vm.startCloudBackup()
-                            },
-                            enabled = cloudInventory.loaded && !cloudInventory.loading && pendingUpload > 0 &&
-                                !anyOpActive && !cloudExpired && canAccessHidden,
-                            modifier = Modifier.weight(1f).height(46.dp),
-                        ) { Text("上传到云端") }
-                        OutlinedButton(
-                            onClick = {
-                                showCloudSheet = false
-                                vm.startCloudDownload()
-                            },
-                            enabled = cloudInventory.loaded && !cloudInventory.loading && pendingDownload > 0 &&
-                                !anyOpActive && !cloudExpired && canAccessHidden,
-                            modifier = Modifier.weight(1f).height(46.dp),
-                        ) { Text("从云端下载") }
+                    Spacer(Modifier.height(14.dp))
+                    if (lastBackupAt > 0) {
+                        Text(
+                            "上次备份：${SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(lastBackupAt))}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
-                    Spacer(Modifier.height(4.dp))
-                    TextButton(
-                        onClick = {
-                            vm.trashUploadedLocalsMissingFromCloud { n ->
-                                val msg = if (n > 0) "已将 $n 张移入回收站" else "没有已从云端删除的照片"
-                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                            }
-                        },
-                        enabled = cloudInventory.loaded && !cloudInventory.loading && !anyOpActive && !cloudExpired,
-                        modifier = Modifier.align(Alignment.CenterHorizontally),
-                    ) { Text("删除不在云端的照片") }
+                    Text(
+                        "云端位置：我的云盘 / 藏图备份 / 分类 / 原文件名",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    // 只有云端列表加载完成、确实存在「本机上传过但云端已删除」的照片时才显示入口
+                    if (cloudInventory.loaded && cloudDeletedPaths.isNotEmpty()) {
+                        Spacer(Modifier.height(8.dp))
+                        TextButton(
+                            onClick = {
+                                vm.trashUploadedLocalsMissingFromCloud { n ->
+                                    val msg = if (n > 0) "已将 $n 张移入回收站" else "没有已从云端删除的照片"
+                                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            enabled = !cloudInventory.loading && !anyOpActive && !cloudExpired,
+                            modifier = Modifier.align(Alignment.CenterHorizontally),
+                        ) { Text("从本地删除云端已删除的照片") }
+                    }
                 }
             }
             if (cloudAuth != null && cloudInventory.loading) {
@@ -2366,6 +2598,38 @@ private fun PrivateSelectionBar(
 private fun hiddenPreviewFile(context: Context, mediaId: Long): File =
     File(File(context.filesDir, "hidden_previews"), "$mediaId.jpg")
 
+@Composable
+private fun CloudSelectionBar(
+    count: Int,
+    totalInView: Int,
+    downloadEnabled: Boolean,
+    deleteEnabled: Boolean,
+    onSelectAll: () -> Unit,
+    onInvert: () -> Unit,
+    onDownload: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    SelectionBarShell(count = count, totalInView = totalInView, onSelectAll = onSelectAll, onInvert = onInvert) {
+        val compact = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+        TextButton(
+            onClick = onDownload,
+            enabled = downloadEnabled,
+            contentPadding = compact,
+            colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.primary),
+        ) {
+            Text("下载", fontWeight = FontWeight.SemiBold)
+        }
+        TextButton(
+            onClick = onDelete,
+            enabled = deleteEnabled,
+            contentPadding = compact,
+            colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+        ) {
+            Text("删除", fontWeight = FontWeight.SemiBold)
+        }
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun PrivateCell(
@@ -2546,21 +2810,31 @@ private fun CloudMessage(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun CloudCell(
     cf: CloudBackupManager.CloudFile,
     category: PhotoCategory,
     localPreviewFile: File?,
+    selected: Boolean,
+    selectionMode: Boolean,
     onClick: () -> Unit,
+    onLongClick: () -> Unit,
 ) {
     val context = LocalContext.current
+    val interaction = remember { MutableInteractionSource() }
     val downloaded = localPreviewFile != null
     Box(
         modifier = Modifier
             .aspectRatio(1f)
             .clip(RoundedCornerShape(10.dp))
             .background(MaterialTheme.colorScheme.surfaceVariant)
-            .clickable(onClick = onClick),
+            .combinedClickable(
+                interactionSource = interaction,
+                indication = null,
+                onClick = onClick,
+                onLongClick = onLongClick,
+            ),
     ) {
         // 占位图标始终垫在底层，图片加载完成后直接盖住它：
         // 不用 SubcomposeAsyncImage 的 loading 插槽，少一层子组合，磁盘缓存命中时也不会先闪一下占位再淡入
@@ -2603,6 +2877,60 @@ private fun CloudCell(
                 CloudMarkIcon(modifier = Modifier.size(14.dp))
             }
         }
+        if (selectionMode) {
+            if (selected) {
+                Box(Modifier.matchParentSize().background(Color.Black.copy(alpha = 0.22f)))
+                Box(Modifier.matchParentSize().border(3.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(10.dp)))
+            }
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(6.dp)
+                    .size(24.dp)
+                    .clip(CircleShape)
+                    .background(if (selected) MaterialTheme.colorScheme.primary else Color.Black.copy(alpha = 0.30f))
+                    .border(1.5.dp, Color.White, CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (selected) {
+                    Icon(
+                        Icons.Filled.Check,
+                        contentDescription = "已选中",
+                        tint = MaterialTheme.colorScheme.onPrimary,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** 云备份面板的上传/下载箭头图标（线性样式，与项目其它自定义图标一致） */
+@Composable
+private fun CloudTransferArrowIcon(
+    up: Boolean,
+    modifier: Modifier = Modifier,
+    tint: Color = LocalContentColor.current,
+) {
+    Canvas(modifier.size(24.dp)) {
+        val s = size.width / 24f
+        val stroke = 2.2f * s
+        val style = Stroke(width = stroke, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        val path = Path()
+        if (up) {
+            path.moveTo(12f * s, 19.5f * s)
+            path.lineTo(12f * s, 4.5f * s)
+            path.moveTo(5f * s, 11.5f * s)
+            path.lineTo(12f * s, 4.5f * s)
+            path.lineTo(19f * s, 11.5f * s)
+        } else {
+            path.moveTo(12f * s, 4f * s)
+            path.lineTo(12f * s, 19f * s)
+            path.moveTo(5f * s, 12.5f * s)
+            path.lineTo(12f * s, 19.5f * s)
+            path.lineTo(19f * s, 12.5f * s)
+        }
+        drawPath(path, tint, style = style)
     }
 }
 
