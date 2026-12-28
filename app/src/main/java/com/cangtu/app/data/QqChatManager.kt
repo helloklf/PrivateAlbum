@@ -18,7 +18,31 @@ import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.max
 import kotlin.math.roundToInt
 
-/** QQ 聊天目录里的一张图片（无扩展名，按文件内容识别格式） */
+/** 聊天图片数据来源 */
+enum class ChatImageSource(
+    val title: String,
+    val rootDir: String,
+    val thumbDirName: String,
+    val workDirName: String,
+    val prefsName: String,
+) {
+    QQ(
+        title = "QQ聊天图片",
+        rootDir = "/storage/emulated/0/Android/data/com.tencent.mobileqq/Tencent/MobileQQ/chatpic",
+        thumbDirName = "qq_chat_thumbs",
+        workDirName = "qq_chat_work",
+        prefsName = "qq_chat_images_settings",
+    ),
+    WECHAT(
+        title = "微信聊天图片",
+        rootDir = "/storage/emulated/0/Android/data/com.tencent.mm/MicroMsg",
+        thumbDirName = "wechat_chat_thumbs",
+        workDirName = "wechat_chat_work",
+        prefsName = "wechat_chat_images_settings",
+    ),
+}
+
+/** 聊天目录里的一张图片（多无扩展名，按文件内容识别格式） */
 data class QqChatImage(
     val path: String,
     val name: String,
@@ -31,52 +55,57 @@ data class QqChatImage(
 )
 
 /**
- * QQ 聊天图片读取（需要 root）：
- * chatpic 目录被 QQ 设成了 0700，普通 App / Shizuku / adb shell 都进不去，只能通过 root 复制出来。
- * 只扫描 chatraw（原图）和 chatimg（聊天图），不展示 chatthumb 缩略图。
+ * 聊天图片读取（需要 root）：
+ * QQ 的 chatpic 目录被设为 0700，微信 MicroMsg 目录普通 App 也无法直接读取，统一通过 root 复制出来。
+ * QQ 只扫描 chatraw（原图）和 chatimg（聊天图），不展示 chatthumb 缩略图；微信扫描 MicroMsg 下所有 image 目录。
  */
 object QqChatManager {
 
-    const val CHATPIC_DIR = "/storage/emulated/0/Android/data/com.tencent.mobileqq/Tencent/MobileQQ/chatpic"
-
-    /** 用于展示的子目录：原图 + 聊天图（排除 chatthumb 缩略图与 Temp） */
-    private val SCAN_DIRS = listOf("chatraw", "chatimg")
+    val CHATPIC_DIR = ChatImageSource.QQ.rootDir
 
     private val DIM_RE = Regex("(\\d+)\\s*x\\s*(\\d+)")
 
-    /** 最近一次扫描到的列表快照：仅用于旋转屏幕等配置变化时直接恢复，不跳过重新进入时的扫描 */
-    @Volatile
-    private var cachedImages: List<QqChatImage>? = null
-
-    @Volatile
-    private var cachedAtMs: Long = 0L
+    /** 每个来源最近一次扫描到的列表快照：仅用于旋转屏幕等配置变化时直接恢复，不跳过重新进入时的扫描 */
+    private val cachedImages = ConcurrentHashMap<ChatImageSource, List<QqChatImage>>()
 
     /**
-     * root 列出全部 QQ 聊天图片，按修改时间倒序。
+     * root 列出全部聊天图片，按修改时间倒序。
      * 每次进入页面都会重新扫描文件列表，同时清理已不存在文件的缩略图/识别缓存（同文件仍直接复用缓存）。
      */
-    fun listImages(context: Context): List<QqChatImage> {
-        val scanned = scanImages()
-        cachedImages = scanned
-        cachedAtMs = System.currentTimeMillis()
-        // 与当前文件列表对齐：删掉已不存在 QQ 文件的缩略图、识别标记、内存缓存与临时导出文件
-        QqChatImageLoader.get(context).retainOnly(scanned.mapTo(HashSet()) { it.path })
+    fun listImages(context: Context, source: ChatImageSource = ChatImageSource.QQ): List<QqChatImage> {
+        val scanned = scanImages(source)
+        cachedImages[source] = scanned
+        // 与当前文件列表对齐：删掉已不存在文件的缩略图、识别标记、内存缓存与临时导出文件
+        QqChatImageLoader.get(context, source).retainOnly(scanned.mapTo(HashSet()) { it.path })
         return scanned
     }
 
     /** 清空列表缓存（需要强制重新扫描时调用） */
-    fun invalidateListCache() {
-        cachedImages = null
-        cachedAtMs = 0L
+    fun invalidateListCache(source: ChatImageSource? = null) {
+        if (source == null) cachedImages.clear() else cachedImages.remove(source)
     }
 
     /** 最近一次扫描的列表快照；还没扫描过返回 null */
-    fun peekCachedImages(): List<QqChatImage>? = cachedImages?.takeIf { cachedAtMs > 0L }
+    fun peekCachedImages(source: ChatImageSource = ChatImageSource.QQ): List<QqChatImage>? =
+        cachedImages[source]
 
-    private fun scanImages(): List<QqChatImage> {
-        val dirs = SCAN_DIRS.joinToString(" ") { "$CHATPIC_DIR/$it" }
+    private fun findPathsCommand(source: ChatImageSource): String = when (source) {
+        ChatImageSource.QQ ->
+            "find ${source.rootDir}/chatraw ${source.rootDir}/chatimg -type f 2>/dev/null"
+        ChatImageSource.WECHAT ->
+            "find ${source.rootDir} -type f 2>/dev/null | grep '/image/'"
+    }
+
+    private fun isValidPath(source: ChatImageSource, path: String): Boolean = when (source) {
+        ChatImageSource.QQ ->
+            path.startsWith("${source.rootDir}/chatraw/") || path.startsWith("${source.rootDir}/chatimg/")
+        ChatImageSource.WECHAT -> path.startsWith(source.rootDir) && path.contains("/image/")
+    }
+
+    private fun scanImages(source: ChatImageSource): List<QqChatImage> {
+        val findCmd = findPathsCommand(source)
         // find + stat（mtime/大小）+ file（文件头尺寸），一次 root shell 循环完成
-        val cmd = "find $dirs -type f 2>/dev/null | while IFS= read -r p; do " +
+        val cmd = "$findCmd | while IFS= read -r p; do " +
             "s=\$(stat -c '%Y|%s' \"\$p\" 2>/dev/null); " +
             "f=\$(file \"\$p\" 2>/dev/null); " +
             "echo \"\$s|\$p|\$f\"; done"
@@ -88,7 +117,7 @@ object QqChatManager {
             val sec = parts[0].toLongOrNull() ?: continue
             val size = parts[1].toLongOrNull() ?: 0L
             val path = parts[2]
-            if (!path.startsWith(CHATPIC_DIR)) continue
+            if (!isValidPath(source, path)) continue
             val fileOut = parts.getOrElse(3) { "" }
             val dim = DIM_RE.find(fileOut)
             val width = dim?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 0
@@ -105,10 +134,10 @@ object QqChatManager {
         if (parsed.isNotEmpty()) return parsed.sortedByDescending { it.modifiedMs }
 
         // stat/file 不可用时的兜底：只列路径
-        val listOut = RootHelper.run("find $dirs -type f 2>/dev/null")?.second.orEmpty()
+        val listOut = RootHelper.run(findCmd)?.second.orEmpty()
         return listOut.lineSequence()
             .map { it.trim() }
-            .filter { it.startsWith(CHATPIC_DIR) }
+            .filter { isValidPath(source, it) }
             .map { path -> QqChatImage(path, path.substringAfterLast('/'), 0L, 0L) }
             .toList()
             .sortedByDescending { it.name }
@@ -126,20 +155,26 @@ object QqChatManager {
             }
         }
         if (deleted.isNotEmpty()) {
-            cachedImages = cachedImages?.filterNot { it.path in deleted }
+            for ((src, list) in cachedImages) {
+                if (list.any { it.path in deleted }) {
+                    cachedImages[src] = list.filterNot { it.path in deleted }
+                }
+            }
         }
         return deleted
     }
 
     /**
      * 保存到相册时使用的哈希文件名（带 .jpg）：
-     * 取 QQ 文件名里的哈希部分（Cache_<hash>），非典型哈希则退化为路径 MD5。
+     * 优先取文件名里的哈希部分（QQ 的 Cache_<hash>、微信的 md5 文件名 / reader_xx_<md5>），
+     * 都不像哈希时退化为路径 MD5。
      */
     fun savedHash(item: QqChatImage): String {
-        val raw = item.name.removePrefix("Cache_").removeSuffix("_hd").trimStart('-')
-        if (raw.isNotEmpty() && raw.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) {
-            return raw.lowercase()
-        }
+        fun isHex(s: String) = s.length >= 8 && s.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }
+        val base = item.name.substringBeforeLast('.')
+        val cleaned = base.removePrefix("Cache_").removeSuffix("_hd").trimStart('-')
+        if (isHex(cleaned)) return cleaned.lowercase()
+        base.split('_').lastOrNull { it.length >= 16 && isHex(it) }?.let { return it.lowercase() }
         val bytes = java.security.MessageDigest.getInstance("MD5")
             .digest(item.path.toByteArray(Charsets.UTF_8))
         return bytes.joinToString("") { "%02x".format(it) }
@@ -228,10 +263,10 @@ object QqChatManager {
  * root 复制到缓存 → 识别是否混淆（混淆图先解混淆）→ 解码 → 缩略图落盘缓存；
  * 混淆识别结果以 .flag 文件记录，后续打开直接复用，不做重复检测。
  */
-class QqChatImageLoader(context: Context) {
+class QqChatImageLoader(context: Context, private val source: ChatImageSource) {
 
-    private val thumbDir = File(context.cacheDir, "qq_chat_thumbs").apply { mkdirs() }
-    private val workDir = File(context.cacheDir, "qq_chat_work").apply { mkdirs() }
+    private val thumbDir = File(context.cacheDir, source.thumbDirName).apply { mkdirs() }
+    private val workDir = File(context.cacheDir, source.workDirName).apply { mkdirs() }
 
     private val memory = object : LruCache<String, Bitmap>(48 * 1024 * 1024) {
         override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
@@ -527,13 +562,12 @@ class QqChatImageLoader(context: Context) {
         const val FULL_MAX_SIDE = 2048
         const val EXPORT_MAX_SIDE = 4096
 
-        @Volatile
-        private var instance: QqChatImageLoader? = null
+        private val instances = ConcurrentHashMap<ChatImageSource, QqChatImageLoader>()
 
-        /** 进程级单例：旋转屏幕/重开页面复用内存缩略图和大图缓存 */
-        fun get(context: Context): QqChatImageLoader =
-            instance ?: synchronized(this) {
-                instance ?: QqChatImageLoader(context.applicationContext).also { instance = it }
+        /** 进程级单例（按来源区分缓存）：旋转屏幕/重开页面复用内存缩略图和大图缓存 */
+        fun get(context: Context, source: ChatImageSource = ChatImageSource.QQ): QqChatImageLoader =
+            instances[source] ?: synchronized(this) {
+                instances.getOrPut(source) { QqChatImageLoader(context.applicationContext, source) }
             }
     }
 }

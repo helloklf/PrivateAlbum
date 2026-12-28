@@ -114,6 +114,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import com.cangtu.app.AppFeatures
 import com.cangtu.app.analysis.AnalysisProgress
+import com.cangtu.app.data.ChatImageSource
 import com.cangtu.app.data.PhotoCategory
 import com.cangtu.app.data.PhotoEntity
 import com.cangtu.app.data.RootHelper
@@ -189,7 +190,13 @@ fun AlbumScreen(vm: AlbumViewModel) {
     // QQ 聊天图片查看页（需要 root）
     var showQqChat by rememberSaveable { mutableStateOf(false) }
     if (showQqChat) {
-        QqChatImagesScreen(onBack = { showQqChat = false })
+        QqChatImagesScreen(source = ChatImageSource.QQ, onBack = { showQqChat = false })
+        return
+    }
+    // 微信聊天图片查看页（需要 root）
+    var showWechatChat by rememberSaveable { mutableStateOf(false) }
+    if (showWechatChat) {
+        QqChatImagesScreen(source = ChatImageSource.WECHAT, onBack = { showWechatChat = false })
         return
     }
 
@@ -563,6 +570,26 @@ fun AlbumScreen(vm: AlbumViewModel) {
                                                     showQqChat = true
                                                 } else {
                                                     Toast.makeText(context, "需要 root 权限才能查看 QQ 聊天图片", Toast.LENGTH_SHORT).show()
+                                                }
+                                            }
+                                        },
+                                    )
+                                    HorizontalDivider(
+                                        modifier = Modifier.padding(horizontal = 16.dp),
+                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                                    )
+                                    MenuAction(
+                                        title = "微信聊天图片",
+                                        subtitle = "访问聊天记录需ROOT",
+                                        icon = { MenuChatIcon() },
+                                        onClick = {
+                                            showMenu = false
+                                            scope.launch {
+                                                val rootOk = withContext(Dispatchers.IO) { RootHelper.probeFresh() }
+                                                if (rootOk) {
+                                                    showWechatChat = true
+                                                } else {
+                                                    Toast.makeText(context, "需要 root 权限才能查看微信聊天图片", Toast.LENGTH_SHORT).show()
                                                 }
                                             }
                                         },

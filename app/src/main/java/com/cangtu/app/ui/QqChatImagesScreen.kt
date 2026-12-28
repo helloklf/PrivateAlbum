@@ -88,6 +88,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
+import com.cangtu.app.data.ChatImageSource
 import com.cangtu.app.data.QqChatImage
 import com.cangtu.app.data.QqChatImageLoader
 import com.cangtu.app.data.QqChatManager
@@ -148,32 +149,35 @@ private fun matchesSize(item: QqChatImage, filter: SizeFilter): Boolean = when (
     SizeFilter.HUGE -> item.size >= 5 * SIZE_MB
 }
 
-/** QQ 聊天图片查看页（需要 root）：网格浏览、混淆识别/解混淆、排序、多选保存/删除 */
+/** 聊天图片查看页（需要 root）：支持 QQ / 微信聊天图片，网格浏览、混淆识别/解混淆、排序、多选保存/删除 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun QqChatImagesScreen(onBack: () -> Unit) {
+fun QqChatImagesScreen(
+    source: ChatImageSource = ChatImageSource.QQ,
+    onBack: () -> Unit,
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val loader = remember { QqChatImageLoader.get(context.applicationContext) }
+    val loader = remember { QqChatImageLoader.get(context.applicationContext, source) }
     val gridState = rememberLazyGridState()
     fun scrollGridToTop() {
         scope.launch { gridState.scrollToItem(0) }
     }
 
     // 标记本页面是否已经扫描过：旋转屏幕时 rememberSaveable 保留，直接复用快照；
-    // 退出后重新进入会重新扫描 QQ 目录，检查文件列表变化。
+    // 退出后重新进入会重新扫描目录，检查文件列表变化。
     var listInitialized by rememberSaveable { mutableStateOf(false) }
     var images by remember {
-        mutableStateOf(if (listInitialized) QqChatManager.peekCachedImages() else null)
+        mutableStateOf(if (listInitialized) QqChatManager.peekCachedImages(source) else null)
     }
     var error by remember { mutableStateOf<String?>(null) }
     var viewingPath by rememberSaveable { mutableStateOf<String?>(null) }
     var selectedPaths by remember { mutableStateOf(emptySet<String>()) }
     // 已保存哈希集合：进入页面一次性查询，列表格子直接内存判断
     var savedHashes by remember { mutableStateOf(emptySet<String>()) }
-    // QQ 聊天相册的排序设置单独存一份 SharedPreferences，不和首页/隐私相册的 settings 共享
+    // 各聊天来源的排序设置单独存一份 SharedPreferences，不和首页/隐私相册的 settings 共享
     val qqPrefs = remember {
-        context.getSharedPreferences("qq_chat_images_settings", android.content.Context.MODE_PRIVATE)
+        context.getSharedPreferences(source.prefsName, android.content.Context.MODE_PRIVATE)
     }
     var sortName by rememberSaveable {
         mutableStateOf(qqPrefs.getString("sort_name", QqSort.MODIFIED.name) ?: QqSort.MODIFIED.name)
@@ -217,12 +221,12 @@ fun QqChatImagesScreen(onBack: () -> Unit) {
         if (listInitialized && images != null) return@LaunchedEffect
         listInitialized = true
         val list = withContext(Dispatchers.IO) {
-            runCatching { QqChatManager.listImages(context.applicationContext) }.getOrElse { emptyList() }
+            runCatching { QqChatManager.listImages(context.applicationContext, source) }.getOrElse { emptyList() }
         }
         images = list
         if (list.isEmpty()) {
-            error = "没有找到 QQ 聊天图片\n目录：${QqChatManager.CHATPIC_DIR}\n\n" +
-                "请确认手机已 root，且 QQ 目录 chatraw / chatimg 下有图片。"
+            error = "没有找到 ${source.title}\n目录：${source.rootDir}\n\n" +
+                "请确认手机已 root，且聊天目录下有图片。"
         }
     }
 
@@ -312,7 +316,7 @@ fun QqChatImagesScreen(onBack: () -> Unit) {
                     title = {
                         Column {
                             Text(
-                                if (inSelection) "已选 ${selectedPaths.size} 张" else "QQ 聊天图片",
+                                if (inSelection) "已选 ${selectedPaths.size} 张" else source.title,
                                 style = MaterialTheme.typography.titleLarge,
                                 fontWeight = FontWeight.Bold,
                             )
@@ -440,7 +444,7 @@ fun QqChatImagesScreen(onBack: () -> Unit) {
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
-                        text = error ?: "没有找到 QQ 聊天图片",
+                        text = error ?: "没有找到 ${source.title}",
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         style = MaterialTheme.typography.bodyMedium,
                         textAlign = TextAlign.Center,
