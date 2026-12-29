@@ -24,7 +24,6 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -48,7 +47,6 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -56,7 +54,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -69,7 +66,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
@@ -241,7 +237,7 @@ internal fun PhotoGroupFolderCell(
     }
 }
 
-/** 手动套图详情：展示套内照片，可改名、换封面、解散套图，点照片看大图 */
+/** 手动套图详情：展示套内照片，可改名、解散套图，点照片看大图；分类页进入时只展示当前分类下的成员 */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 internal fun PhotoGroupDetailScreen(
@@ -250,7 +246,6 @@ internal fun PhotoGroupDetailScreen(
     vm: AlbumViewModel,
     onBack: () -> Unit,
     onRename: (String) -> Unit,
-    onSetCover: (Long) -> Unit,
     onDissolve: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -268,7 +263,6 @@ internal fun PhotoGroupDetailScreen(
     var showMenu by remember { mutableStateOf(false) }
     var showRename by remember { mutableStateOf(false) }
     var renameText by remember { mutableStateOf("") }
-    var showCoverPicker by remember { mutableStateOf(false) }
     var showDissolveConfirm by remember { mutableStateOf(false) }
     var pendingDeleteIds by remember { mutableStateOf<List<Long>>(emptyList()) }
 
@@ -388,13 +382,6 @@ internal fun PhotoGroupDetailScreen(
                                         showMenu = false
                                         renameText = group.name
                                         showRename = true
-                                    },
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("更换封面") },
-                                    onClick = {
-                                        showMenu = false
-                                        showCoverPicker = true
                                     },
                                 )
                                 DropdownMenuItem(
@@ -529,88 +516,6 @@ internal fun PhotoGroupDetailScreen(
                 TextButton(onClick = { showDissolveConfirm = false }) { Text("取消") }
             },
         )
-    }
-
-    if (showCoverPicker) {
-        val maxHeight = (LocalConfiguration.current.screenHeightDp * 0.58f).dp
-        ModalBottomSheet(
-            onDismissRequest = { showCoverPicker = false },
-            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            sheetMaxWidth = LocalConfiguration.current.screenWidthDp.dp,
-        ) {
-            Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 16.dp)) {
-                Text(
-                    "选择封面",
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(bottom = 10.dp),
-                )
-                LazyVerticalGrid(
-                    columns = GridCells.Adaptive(minSize = 88.dp),
-                    modifier = Modifier.fillMaxWidth().heightIn(max = maxHeight),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    items(members, key = { it.mediaId }) { photo ->
-                        val isCover = photo.mediaId == group.coverMediaId
-                        val cellShape = RoundedCornerShape(10.dp)
-                        Box(
-                            modifier = Modifier
-                                .aspectRatio(1f)
-                                .clip(cellShape)
-                                .background(MaterialTheme.colorScheme.surfaceVariant)
-                                .then(
-                                    if (isCover) {
-                                        Modifier.border(2.5.dp, MaterialTheme.colorScheme.primary, cellShape)
-                                    } else {
-                                        Modifier
-                                    },
-                                )
-                                .combinedClickable(
-                                    interactionSource = remember { MutableInteractionSource() },
-                                    indication = null,
-                                    onClick = {
-                                        onSetCover(photo.mediaId)
-                                        showCoverPicker = false
-                                    },
-                                    onLongClick = {
-                                        onSetCover(photo.mediaId)
-                                        showCoverPicker = false
-                                    },
-                                ),
-                        ) {
-                            AsyncImage(
-                                model = ImageRequest.Builder(context)
-                                    .data(MediaThumb(Uri.parse(photo.uri), thumbSizePx, deobfuscate = photo.obfuscated))
-                                    .crossfade(false)
-                                    .build(),
-                                contentDescription = photo.displayName,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize(),
-                            )
-                            if (isCover) {
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.TopEnd)
-                                        .padding(5.dp)
-                                        .size(20.dp)
-                                        .clip(CircleShape)
-                                        .background(MaterialTheme.colorScheme.primary),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Icon(
-                                        Icons.Filled.Check,
-                                        contentDescription = "当前封面",
-                                        tint = MaterialTheme.colorScheme.onPrimary,
-                                        modifier = Modifier.size(13.dp),
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
     }
 
     val selectedPhoto = selectedId?.let { photoById[it] }

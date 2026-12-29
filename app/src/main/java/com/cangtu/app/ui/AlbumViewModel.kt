@@ -120,24 +120,19 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
-    /** 把多选的照片手动成套；已在其它套的照片会移到新套；名称为空时自动命名为「套图 N」 */
-    fun createPhotoGroup(name: String, mediaIds: List<Long>, onResult: (ok: Boolean, message: String) -> Unit) {
-        val clean = name.trim()
+    /** 把多选的照片直接组成套图（自动命名为「套图 N」，之后可在套图详情右上角菜单重命名）；已在其它套的照片会移到新套 */
+    fun createPhotoGroup(mediaIds: List<Long>, onResult: (ok: Boolean, message: String) -> Unit) {
         if (mediaIds.size < 2) {
-            onResult(false, "至少选择 2 张照片才能成套")
+            onResult(false, "至少选择 2 张照片才能组成套图")
             return
         }
         viewModelScope.launch {
             try {
                 val createdName = withContext(Dispatchers.IO) {
-                    val groupName = if (clean.isNotEmpty()) {
-                        clean
-                    } else {
-                        val existing = dao.getPhotoGroupNames().toHashSet()
-                        var index = 1
-                        while ("套图 $index" in existing) index++
-                        "套图 $index"
-                    }
+                    val existing = dao.getPhotoGroupNames().toHashSet()
+                    var index = 1
+                    while ("套图 $index" in existing) index++
+                    val groupName = "套图 $index"
                     val set = mediaIds.toHashSet()
                     val cover = dao.getAll()
                         .filter { it.mediaId in set }
@@ -148,8 +143,33 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
                 }
                 onResult(true, "已成套：$createdName")
             } catch (e: Exception) {
-                Log.w(TAG, "创建套图失败", e)
+                Log.w(TAG, "组成套图失败", e)
                 onResult(false, "成套失败：${e.message ?: "未知错误"}")
+            }
+        }
+    }
+
+    /** 把多选照片移入已有套图；已在其它套图的照片会移到目标套图，空掉的原套图自动清理 */
+    fun addPhotosToGroup(groupId: Long, mediaIds: List<Long>, onResult: (ok: Boolean, message: String) -> Unit) {
+        if (mediaIds.isEmpty()) {
+            onResult(false, "请先选择照片")
+            return
+        }
+        viewModelScope.launch {
+            try {
+                val groupName = withContext(Dispatchers.IO) {
+                    val name = dao.getPhotoGroupName(groupId) ?: return@withContext null
+                    dao.addPhotosToPhotoGroup(groupId, mediaIds)
+                    name
+                }
+                if (groupName == null) {
+                    onResult(false, "套图不存在或已解散")
+                } else {
+                    onResult(true, "已并入套图「$groupName」")
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "并入套图失败", e)
+                onResult(false, "并入失败：${e.message ?: "未知错误"}")
             }
         }
     }
@@ -160,13 +180,6 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { dao.renamePhotoGroup(groupId, clean) }
                 .onFailure { Log.w(TAG, "重命名套图失败", it) }
-        }
-    }
-
-    fun setPhotoGroupCover(groupId: Long, mediaId: Long) {
-        viewModelScope.launch(Dispatchers.IO) {
-            runCatching { dao.setPhotoGroupCover(groupId, mediaId) }
-                .onFailure { Log.w(TAG, "设置套图封面失败", it) }
         }
     }
 

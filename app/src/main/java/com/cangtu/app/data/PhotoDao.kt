@@ -164,11 +164,24 @@ interface PhotoDao {
         return groupId
     }
 
+    /**
+     * 把照片移入已有套图：已在其它套图的照片会从原套移出（mediaId 是主键，直接覆盖归属），
+     * 变空的原套图会一并清理。
+     */
+    @Transaction
+    suspend fun addPhotosToPhotoGroup(groupId: Long, mediaIds: List<Long>) {
+        if (mediaIds.isEmpty()) return
+        mediaIds.chunked(500).forEach { chunk ->
+            upsertPhotoGroupItems(chunk.map { PhotoGroupItemEntity(it, groupId) })
+        }
+        deleteEmptyPhotoGroups()
+    }
+
+    @Query("SELECT name FROM photo_groups WHERE id = :groupId LIMIT 1")
+    suspend fun getPhotoGroupName(groupId: Long): String?
+
     @Query("UPDATE photo_groups SET name = :name WHERE id = :groupId")
     suspend fun renamePhotoGroup(groupId: Long, name: String)
-
-    @Query("UPDATE photo_groups SET coverMediaId = :coverMediaId WHERE id = :groupId")
-    suspend fun setPhotoGroupCover(groupId: Long, coverMediaId: Long)
 
     /** 把照片移出所在套图（不删除照片）；空掉的套图一起清理 */
     @Transaction

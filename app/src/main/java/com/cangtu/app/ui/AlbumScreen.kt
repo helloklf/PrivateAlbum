@@ -36,6 +36,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -51,6 +52,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Lock
@@ -61,6 +63,8 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.HorizontalDivider
@@ -70,8 +74,8 @@ import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -80,6 +84,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.VerticalDivider
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -257,27 +262,6 @@ fun AlbumScreen(vm: AlbumViewModel) {
     val cloudAuth by vm.cloudAuth.collectAsStateWithLifecycle()
     val photoGroups by vm.photoGroups.collectAsStateWithLifecycle()
 
-    // 套图详情页：独立铺满屏幕，返回后保留首页滚动位置
-    if (openedGroupId != null) {
-        val group = photoGroups.firstOrNull { it.id == openedGroupId }
-        if (group == null) {
-            LaunchedEffect(openedGroupId) { openedGroupId = null }
-            return
-        }
-        val memberIds = remember(group.memberIds) { group.memberIds.toHashSet() }
-        val groupPhotos = remember(photos, memberIds) { photos.filter { it.mediaId in memberIds } }
-        PhotoGroupDetailScreen(
-            group = group,
-            photos = groupPhotos,
-            vm = vm,
-            onBack = { openedGroupId = null },
-            onRename = { name -> vm.renamePhotoGroup(group.id, name) },
-            onSetCover = { mediaId -> vm.setPhotoGroupCover(group.id, mediaId) },
-            onDissolve = { vm.dissolvePhotoGroup(group.id) },
-        )
-        return
-    }
-
     var hasFull by remember { mutableStateOf(PermissionUtil.hasFullAccess(context)) }
     var hasPartial by remember { mutableStateOf(PermissionUtil.hasPartialAccess(context)) }
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
@@ -330,9 +314,9 @@ fun AlbumScreen(vm: AlbumViewModel) {
     }
     val scope = rememberCoroutineScope()
     var selectedId by rememberSaveable { mutableStateOf<Long?>(null) }
-    // 多选「成套」弹窗输入
-    var showGroupDialog by remember { mutableStateOf(false) }
-    var groupNameInput by remember { mutableStateOf("") }
+    // 多选「成套 → 并入套图」：选择已有套图弹窗
+    var showMoveToGroupDialog by remember { mutableStateOf(false) }
+    var moveTargetGroupId by remember { mutableStateOf<Long?>(null) }
     // 打开详情时冻结的浏览序列（当前筛选结果的 id 顺序），用于详情弹窗左右横滑切换上一张/下一张
     var detailIds by remember { mutableStateOf<List<Long>>(emptyList()) }
     var showRescanDialog by remember { mutableStateOf(false) }
@@ -511,36 +495,52 @@ fun AlbumScreen(vm: AlbumViewModel) {
         sortAlbumPhotos(base, albumSort, albumSortDescending)
     }
     val photoById = remember(photos) { photos.associateBy { it.mediaId } }
-    // 当前分类下可见的手动套图：关闭「套图展示」时全部平铺；开启时整套都属于当前分类才折叠成文件夹
-    val visibleGroups = remember(photoGroups, selectedTab, categoryIndex, groupDisplayEnabled) {
-        if (!groupDisplayEnabled) {
-            emptyList()
-        } else if (selectedTab == 0) {
+    // 套图与分类互不强关联：照片可以跨分类成套。
+    // 「全部」页的文件夹展示整套全部成员；分类页里的套图按当前分类裁剪，只包含属于该分类的成员，
+    // 数量与封面也只基于这些成员（封面不在该分类时按当前排序取该分类下的第一张）。
+    val scopedGroups = remember(photoGroups, selectedTab, categoryIndex, filtered) {
+        if (selectedTab == 0) {
             photoGroups
         } else {
             val target = PhotoCategory.entries[selectedTab - 1]
-            photoGroups.filter { group -> group.memberIds.all { categoryIndex.first[it] == target } }
+            photoGroups.mapNotNull { group ->
+                val scopedIds = group.memberIds.filterTo(HashSet()) { categoryIndex.first[it] == target }
+                if (scopedIds.isEmpty()) {
+                    null
+                } else {
+                    val scopedMembers = group.memberIds.filter { it in scopedIds }
+                    val cover = if (group.coverMediaId in scopedIds) {
+                        group.coverMediaId
+                    } else {
+                        filtered.firstOrNull { it.mediaId in scopedIds }?.mediaId ?: scopedMembers.first()
+                    }
+                    PhotoGroup(group.id, group.name, scopedMembers, cover, group.createdAt)
+                }
+            }
         }
     }
-    // 记录当前多选中「完整选中的套图」的顺序：打开成套弹窗时，默认用第一个选中套图的名称
-    var selectedGroupOrder by remember { mutableStateOf<List<Long>>(emptyList()) }
-    val fullySelectedGroupIds = remember(selectedIds, visibleGroups) {
-        visibleGroups
-            .filter { g -> g.memberIds.isNotEmpty() && g.memberIds.all { it in selectedIds } }
-            .map { it.id }
-    }
-    LaunchedEffect(fullySelectedGroupIds) {
-        val alive = fullySelectedGroupIds.toSet()
-        val kept = selectedGroupOrder.filter { it in alive }
-        val added = fullySelectedGroupIds.filter { it !in kept }
-        val next = kept + added
-        if (next != selectedGroupOrder) selectedGroupOrder = next
-    }
-    fun firstSelectedGroupName(): String {
-        for (id in selectedGroupOrder + fullySelectedGroupIds) {
-            visibleGroups.firstOrNull { it.id == id }?.let { return it.name }
+    // 关闭「套图展示」时全部分类都平铺为单图
+    val visibleGroups = if (groupDisplayEnabled) scopedGroups else emptyList()
+
+    // 套图详情页：独立铺满屏幕，返回后保留首页滚动位置。
+    // 从分类页打开时只展示当前分类下的套图成员，从「全部」打开时展示整套全部成员。
+    if (openedGroupId != null) {
+        val group = scopedGroups.firstOrNull { it.id == openedGroupId }
+        if (group == null) {
+            LaunchedEffect(openedGroupId) { openedGroupId = null }
+            return
         }
-        return ""
+        val memberIds = remember(group.memberIds) { group.memberIds.toHashSet() }
+        val groupPhotos = remember(photos, memberIds) { photos.filter { it.mediaId in memberIds } }
+        PhotoGroupDetailScreen(
+            group = group,
+            photos = groupPhotos,
+            vm = vm,
+            onBack = { openedGroupId = null },
+            onRename = { name -> vm.renamePhotoGroup(group.id, name) },
+            onDissolve = { vm.dissolvePhotoGroup(group.id) },
+        )
+        return
     }
     val gridEntries = remember(filtered, visibleGroups, photoById, groupDisplayEnabled) {
         if (!groupDisplayEnabled) {
@@ -980,14 +980,22 @@ fun AlbumScreen(vm: AlbumViewModel) {
                         val all = filtered.map { it.mediaId }.toSet()
                         selectedIds = if (selectedIds.size >= all.size && all.isNotEmpty()) emptySet() else all
                     },
-                    onGroup = {
+                    onCreateGroup = {
                         if (selectedIds.size < 2) {
-                            Toast.makeText(context, "至少选择 2 张照片才能成套", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(context, "至少选择 2 张照片才能组成套图", Toast.LENGTH_SHORT).show()
                         } else {
-                            groupNameInput = firstSelectedGroupName()
-                            showGroupDialog = true
+                            val ids = selectedIds.toList()
+                            vm.createPhotoGroup(ids) { ok, msg ->
+                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                if (ok) selectedIds = emptySet()
+                            }
                         }
                     },
+                    onMoveToGroup = {
+                        moveTargetGroupId = null
+                        showMoveToGroupDialog = true
+                    },
+                    hasGroups = photoGroups.isNotEmpty(),
                     onHide = {
                         beginHide(selectedIds.toList())
                     },
@@ -1121,40 +1129,95 @@ fun AlbumScreen(vm: AlbumViewModel) {
         )
     }
 
-    if (showGroupDialog) {
-        AlertDialog(
-            onDismissRequest = { showGroupDialog = false },
-            title = { Text("成套") },
-            text = {
-                Column {
-                    Text("将选中的 ${selectedIds.size} 张照片设为同一套，名称可留空自动命名。")
-                    Spacer(Modifier.height(10.dp))
-                    OutlinedTextField(
-                        value = groupNameInput,
-                        onValueChange = { groupNameInput = it },
-                        modifier = Modifier.fillMaxWidth(),
-                        singleLine = true,
-                        placeholder = { Text("套图名称（可选）") },
+    // 「成套 → 并入套图」：用文件夹卡片展示所有已有套图，选中一个后确认并入
+    if (showMoveToGroupDialog) {
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        // 网格高度自适应：套图少时贴近内容高度，套图多时最高占屏幕约 72%
+        val maxHeight = (LocalConfiguration.current.screenHeightDp * 0.72f).dp
+        val thumbSizePx = with(LocalDensity.current) { 144.dp.roundToPx() }
+        ModalBottomSheet(
+            onDismissRequest = {
+                showMoveToGroupDialog = false
+                moveTargetGroupId = null
+            },
+            sheetState = sheetState,
+            sheetMaxWidth = LocalConfiguration.current.screenWidthDp.dp,
+        ) {
+            Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 16.dp)) {
+                Text(
+                    "并入套图",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Text(
+                    "将选中的 ${selectedIds.size} 张照片并入所选套图",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 4.dp, bottom = 10.dp),
+                )
+                if (photoGroups.isEmpty()) {
+                    Text(
+                        "还没有套图，请先组成套图。",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 16.dp),
                     )
-                }
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        val ids = selectedIds.toList()
-                        showGroupDialog = false
-                        vm.createPhotoGroup(groupNameInput, ids) { ok, msg ->
-                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                            if (ok) selectedIds = emptySet()
+                } else {
+                    LazyVerticalGrid(
+                        columns = GridCells.Adaptive(minSize = 96.dp),
+                        modifier = Modifier.fillMaxWidth().heightIn(max = maxHeight),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(photoGroups, key = { it.id }) { group ->
+                            val cover = photoById[group.coverMediaId]
+                                ?: photoById[group.memberIds.firstOrNull()]
+                            if (cover != null) {
+                                Box(Modifier.fillMaxWidth()) {
+                                    PhotoGroupFolderCell(
+                                        group = group,
+                                        cover = cover,
+                                        thumbSizePx = thumbSizePx,
+                                        selectionMode = true,
+                                        selected = moveTargetGroupId == group.id,
+                                        onClick = {
+                                            moveTargetGroupId = if (moveTargetGroupId == group.id) null else group.id
+                                        },
+                                        onLongClick = { moveTargetGroupId = group.id },
+                                    )
+                                }
+                            }
                         }
-                    },
-                    enabled = selectedIds.size >= 2,
-                ) { Text("成套") }
-            },
-            dismissButton = {
-                TextButton(onClick = { showGroupDialog = false }) { Text("取消") }
-            },
-        )
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(onClick = {
+                        showMoveToGroupDialog = false
+                        moveTargetGroupId = null
+                    }) { Text("取消") }
+                    Spacer(Modifier.width(8.dp))
+                    Button(
+                        onClick = {
+                            val targetId = moveTargetGroupId
+                            if (targetId != null) {
+                                val ids = selectedIds.toList()
+                                showMoveToGroupDialog = false
+                                moveTargetGroupId = null
+                                vm.addPhotosToGroup(targetId, ids) { ok, msg ->
+                                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                    if (ok) selectedIds = emptySet()
+                                }
+                            }
+                        },
+                        enabled = moveTargetGroupId != null,
+                    ) { Text("确定") }
+                }
+            }
+        }
     }
 
     if (showRescanDialog) {
@@ -1664,7 +1727,7 @@ private fun MenuStrictToggle(
 
 /**
  * 多选状态下的底部操作栏（紧凑样式）：
- * 左侧「☑ 全选」与「成套」（替换原来的反选）；
+ * 左侧「☑ 全选」与「成套」菜单（组成套图 / 移入已有套图）；
  * 右侧「隐藏」「删除」。删除在 Android 11+ 上走系统"移入回收站"弹窗。
  */
 @Composable
@@ -1672,29 +1735,63 @@ private fun SelectionBar(
     count: Int,
     totalInView: Int,
     onSelectAll: () -> Unit,
-    onGroup: () -> Unit,
+    onCreateGroup: () -> Unit,
+    onMoveToGroup: () -> Unit,
+    hasGroups: Boolean,
     onHide: () -> Unit,
     onDelete: () -> Unit,
 ) {
+    var groupMenuExpanded by remember { mutableStateOf(false) }
     SelectionBarShell(
         count = count,
         totalInView = totalInView,
         onSelectAll = onSelectAll,
         onInvert = null,
         leadingAction = {
-            Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(50))
-                    .clickable(onClick = onGroup)
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    "成套",
-                    style = MaterialTheme.typography.labelLarge,
-                    fontWeight = if (count >= 2) FontWeight.SemiBold else FontWeight.Normal,
-                    color = if (count >= 2) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+            Box {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(50))
+                        .clickable { groupMenuExpanded = true }
+                        .padding(start = 10.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "成套",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    Icon(
+                        Icons.Filled.ArrowDropDown,
+                        contentDescription = "成套选项",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+                DropdownMenu(
+                    expanded = groupMenuExpanded,
+                    onDismissRequest = { groupMenuExpanded = false },
+                    shape = RoundedCornerShape(14.dp),
+                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("组成套图") },
+                        enabled = count >= 2,
+                        onClick = {
+                            groupMenuExpanded = false
+                            onCreateGroup()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("并入套图") },
+                        enabled = hasGroups,
+                        onClick = {
+                            groupMenuExpanded = false
+                            onMoveToGroup()
+                        },
+                    )
+                }
             }
         },
     ) {
