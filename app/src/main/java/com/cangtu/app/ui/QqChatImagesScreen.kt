@@ -234,6 +234,11 @@ fun QqChatImagesScreen(
     val videoViewerList = remember(sortedImages) { sortedImages.filter { it.isVideo } }
     val pageTitle = if (shapeFilter == ShapeFilter.VIDEO) "Telegram聊天视频" else source.title
     val inSelection = selectedPaths.isNotEmpty()
+    // 选区里包含视频时「保存」不可用（视频暂不支持保存），删除仍可用
+    val selectionHasVideo = remember(selectedPaths, images) {
+        val selected = selectedPaths
+        images.orEmpty().any { it.isVideo && it.path in selected }
+    }
 
     LaunchedEffect(Unit) {
         savedHashes = withContext(Dispatchers.IO) {
@@ -264,12 +269,12 @@ fun QqChatImagesScreen(
     }
 
     fun selectAll() {
-        val all = sortedImages.filter { !it.isVideo }.map { it.path }.toSet()
+        val all = sortedImages.map { it.path }.toSet()
         selectedPaths = if (selectedPaths.size >= all.size && all.isNotEmpty()) emptySet() else all
     }
 
     fun invertSelection() {
-        selectedPaths = sortedImages.filter { !it.isVideo }.map { it.path }.toSet() - selectedPaths
+        selectedPaths = sortedImages.map { it.path }.toSet() - selectedPaths
     }
 
     fun saveSelected(thenClear: Boolean) {
@@ -433,13 +438,13 @@ fun QqChatImagesScreen(
                 if (inSelection) {
                     SelectionBarShell(
                         count = selectedPaths.size,
-                        totalInView = sortedImages.count { !it.isVideo },
+                        totalInView = sortedImages.size,
                         onSelectAll = { selectAll() },
                         onInvert = { invertSelection() },
                     ) {
                         TextButton(
                             onClick = { saveSelected(thenClear = true) },
-                            enabled = busyText == null,
+                            enabled = busyText == null && !selectionHasVideo,
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                         ) {
                             Text("保存", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
@@ -476,9 +481,6 @@ fun QqChatImagesScreen(
                         )
                     }
                     else -> Column(Modifier.fillMaxWidth().weight(1f)) {
-                        val videoPaths = remember(sortedImages) {
-                            sortedImages.filter { it.isVideo }.mapTo(HashSet()) { it.path }
-                        }
                         // 形状筛选标签 + 右侧排序按钮；Telegram 的「视频」标签与图片分辨率筛选之间用竖线分隔
                         Row(
                             modifier = Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp),
@@ -574,7 +576,7 @@ fun QqChatImagesScreen(
                                         gridState = gridState,
                                         currentKeys = sortedImages.map { it.path },
                                         selected = selectedPaths,
-                                        onSelectedChange = { selectedPaths = it - videoPaths },
+                                        onSelectedChange = { selectedPaths = it },
                                     ),
                                 contentPadding = PaddingValues(4.dp),
                                 horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -589,14 +591,10 @@ fun QqChatImagesScreen(
                                         saved = !item.isVideo && savedHashes.contains(QqChatManager.savedHash(item)),
                                         onClick = {
                                             if (inSelection) {
-                                                if (item.isVideo) {
-                                                    Toast.makeText(context, "视频暂不支持多选", Toast.LENGTH_SHORT).show()
+                                                selectedPaths = if (item.path in selectedPaths) {
+                                                    selectedPaths - item.path
                                                 } else {
-                                                    selectedPaths = if (item.path in selectedPaths) {
-                                                        selectedPaths - item.path
-                                                    } else {
-                                                        selectedPaths + item.path
-                                                    }
+                                                    selectedPaths + item.path
                                                 }
                                             } else if (item.isVideo) {
                                                 playingPath = item.path
@@ -604,13 +602,7 @@ fun QqChatImagesScreen(
                                                 viewingPath = item.path
                                             }
                                         },
-                                        onLongClick = {
-                                            if (item.isVideo) {
-                                                Toast.makeText(context, "视频暂不支持多选", Toast.LENGTH_SHORT).show()
-                                            } else {
-                                                selectedPaths = selectedPaths + item.path
-                                            }
-                                        },
+                                        onLongClick = { selectedPaths = selectedPaths + item.path },
                                     )
                                 }
                             }
@@ -677,9 +669,9 @@ fun QqChatImagesScreen(
     if (confirmDelete) {
         AlertDialog(
             onDismissRequest = { confirmDelete = false },
-            title = { Text("删除选中的 ${selectedPaths.size} 张图片？") },
+            title = { Text("删除选中的 ${selectedPaths.size} 项？") },
             text = {
-                Text("将从${source.shortName}的聊天图片缓存目录永久删除这些文件，聊天记录里对应图片可能无法再查看，且无法恢复。")
+                Text("将从${source.shortName}的聊天缓存目录永久删除这些文件，聊天记录里对应内容可能无法再查看，且无法恢复。")
             },
             confirmButton = {
                 TextButton(onClick = { deleteSelected() }) {

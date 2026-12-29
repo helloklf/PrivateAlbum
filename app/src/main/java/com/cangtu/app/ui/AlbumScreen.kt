@@ -1083,10 +1083,10 @@ fun AlbumScreen(vm: AlbumViewModel) {
             if (inSelection) {
                 SelectionBar(
                     count = selectedIds.size,
-                    totalInView = filtered.count { !it.isVideo },
-                    // 全选：未全选时全选当前分组，已全选时清空（退出选择）；视频暂不参与多选
+                    totalInView = filtered.size,
+                    // 全选：未全选时全选当前分组，已全选时清空（退出选择）
                     onSelectAll = {
-                        val all = filtered.filter { !it.isVideo }.map { it.mediaId }.toSet()
+                        val all = filtered.map { it.mediaId }.toSet()
                         selectedIds = if (selectedIds.size >= all.size && all.isNotEmpty()) emptySet() else all
                     },
                     onCreateGroup = {
@@ -1114,6 +1114,8 @@ fun AlbumScreen(vm: AlbumViewModel) {
                         }
                     },
                     hasGroups = photoGroups.isNotEmpty(),
+                    // 选区里含视频时，仅保留「删除」可用（图集/分类/隐藏暂不支持视频）
+                    mediaActionsEnabled = selectedIds.none { photoById[it]?.isVideo == true },
                     onHide = {
                         beginHide(selectedIds.toList())
                     },
@@ -1211,22 +1213,14 @@ fun AlbumScreen(vm: AlbumViewModel) {
                                 selectedIdsState = selectedIdsState,
                                 onPhotoClick = { photo ->
                                     if (inSelection) {
-                                        if (photo.isVideo) {
-                                            Toast.makeText(context, "视频暂不支持多选", Toast.LENGTH_SHORT).show()
-                                        } else {
-                                            selectedIds = if (photo.mediaId in selectedIds) selectedIds - photo.mediaId else selectedIds + photo.mediaId
-                                        }
+                                        selectedIds = if (photo.mediaId in selectedIds) selectedIds - photo.mediaId else selectedIds + photo.mediaId
                                     } else {
                                         detailIds = if (groupDisplayEnabled) pageDetailSingleIds else pageFiltered.map { it.mediaId }
                                         selectedId = photo.mediaId
                                     }
                                 },
                                 onPhotoLongClick = { photo ->
-                                    if (photo.isVideo) {
-                                        Toast.makeText(context, "视频暂不支持多选", Toast.LENGTH_SHORT).show()
-                                    } else {
-                                        selectedIds = selectedIds + photo.mediaId
-                                    }
+                                    selectedIds = selectedIds + photo.mediaId
                                 },
                                 onFolderClick = { folder, bounds ->
                                     if (inSelection) {
@@ -1936,6 +1930,7 @@ private fun SelectionBar(
     onMoveToGroup: () -> Unit,
     onSetCategory: (PhotoCategory) -> Unit,
     hasGroups: Boolean,
+    mediaActionsEnabled: Boolean = true,
     onHide: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -1947,6 +1942,8 @@ private fun SelectionBar(
         onSelectAll = onSelectAll,
         onInvert = null,
         leadingAction = {
+            // 选区含视频时分类/图集操作不可用，直接隐藏「分类」按钮
+            if (mediaActionsEnabled) {
             Box {
                 Row(
                     modifier = Modifier
@@ -1974,7 +1971,7 @@ private fun SelectionBar(
                 ) {
                     CompactMenuItem(
                         text = "组成图集",
-                        enabled = count >= 2,
+                        enabled = mediaActionsEnabled && count >= 2,
                         onClick = {
                             groupMenuExpanded = false
                             onCreateGroup()
@@ -1982,7 +1979,7 @@ private fun SelectionBar(
                     )
                     CompactMenuItem(
                         text = "并入图集",
-                        enabled = hasGroups,
+                        enabled = mediaActionsEnabled && hasGroups,
                         onClick = {
                             groupMenuExpanded = false
                             onMoveToGroup()
@@ -1990,6 +1987,7 @@ private fun SelectionBar(
                     )
                     CompactMenuItem(
                         text = "设置分组",
+                        enabled = mediaActionsEnabled,
                         onClick = {
                             groupMenuExpanded = false
                             categoryMenuExpanded = true
@@ -2013,11 +2011,16 @@ private fun SelectionBar(
                     }
                 }
             }
+            }
         },
     ) {
         val compact = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
-        TextButton(onClick = onHide, contentPadding = compact) {
-            Text("隐藏", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
+        TextButton(onClick = onHide, enabled = mediaActionsEnabled, contentPadding = compact) {
+            Text(
+                "隐藏",
+                color = if (mediaActionsEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.38f),
+                fontWeight = FontWeight.SemiBold,
+            )
         }
         TextButton(onClick = onDelete, contentPadding = compact) {
             Text("删除", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.SemiBold)
@@ -2161,12 +2164,6 @@ private fun PhotoGrid(
 ) {
     // 拖拽过程中列表可能变化，用 rememberUpdatedState 让 pointerInput 闭包始终读到最新列表
     val currentEntries by rememberUpdatedState(entries)
-    // 视频暂不参与多选，框选时跳过视频格子
-    val videoIds = remember(entries) {
-        entries.filterIsInstance<AlbumGridEntry.Single>()
-            .filter { it.photo.isVideo }
-            .mapTo(HashSet()) { it.photo.mediaId }
-    }
     val horizontalActivate = with(LocalDensity.current) { 22.dp.toPx() }
     // 网格缩略图请求的像素尺寸（读取 MediaStore 缩略图缓存用）
     val thumbSizePx = with(LocalDensity.current) { 144.dp.roundToPx() }
@@ -2188,8 +2185,6 @@ private fun PhotoGrid(
                         val downPos = down.position
                         val anchor = gridItemAt(gridState, downPos) ?: continue
                         val anchorEntry = currentEntries.getOrNull(anchor.index) ?: continue
-                        // 从视频格子起手不激活框选
-                        if (anchorEntry is AlbumGridEntry.Single && anchorEntry.photo.isVideo) continue
                         val anchorIndex = anchor.index
                         // 按下时该格子的选中状态决定本次框选是"加选"还是"取消"：
                         // 长按未选中的格子进入选择态后框选 = 加选；从已选中的格子框选 = 取消
@@ -2221,7 +2216,6 @@ private fun PhotoGrid(
                             change.consume()
                             val item = gridItemAt(gridState, pos) ?: continue
                             val ids = rangeIds(currentEntries, anchorIndex, item.index)
-                                .filterTo(HashSet()) { it !in videoIds }
                             if (ids.isNotEmpty()) {
                                 selectedIdsState.value = if (paintAdd) baseSet + ids else baseSet - ids
                             }

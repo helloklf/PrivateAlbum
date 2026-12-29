@@ -176,15 +176,20 @@ fun PhotoDetailSheet(
                         .padding(start = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    // 视频没有混淆/分类概念，隐藏混淆按钮，仅显示「视频」标记
+                    // 视频没有混淆/分类概念，用与混淆按钮同尺寸（32dp）的「视频」标记占位，保持顶部高度与分辨率的起始位置和图片详情一致
                     if (currentPhoto != null && currentPhoto.isVideo) {
-                        Text(
-                            "视频",
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.SemiBold,
-                            color = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.padding(start = 8.dp, end = 2.dp),
-                        )
+                        Box(
+                            modifier = Modifier.size(32.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                "视频",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                            )
+                        }
                     } else {
                         ObfuscateMenuButton(
                             activeMode = activeMode,
