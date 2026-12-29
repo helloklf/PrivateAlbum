@@ -18,6 +18,12 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupPositionProvider
+import androidx.compose.ui.window.PopupProperties
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -27,6 +33,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -53,6 +60,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -333,6 +341,103 @@ fun SelectionBarShell(
             Spacer(Modifier.weight(1f))
             actions()
         }
+    }
+}
+
+/**
+ * 底栏弹出菜单统一卡片样式：自定义 Popup 紧贴按钮上方，透明边距包住柔和阴影，
+ * 避免 Material3 DropdownMenu 在底部留出 48dp 安全边距以及内部滚动容器裁切阴影。
+ */
+@Composable
+fun CompactPopupMenu(
+    expanded: Boolean,
+    onDismissRequest: () -> Unit,
+    width: Dp = 172.dp,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    if (!expanded) return
+    val cardShape = RoundedCornerShape(16.dp)
+    val density = LocalDensity.current
+    val positionProvider = remember(density) {
+        object : PopupPositionProvider {
+            override fun calculatePosition(
+                anchorBounds: IntRect,
+                windowSize: IntSize,
+                layoutDirection: LayoutDirection,
+                popupContentSize: IntSize,
+            ): IntOffset {
+                val pad = with(density) { 16.dp.roundToPx() }
+                val x = (anchorBounds.left - pad).coerceIn(
+                    0,
+                    (windowSize.width - popupContentSize.width).coerceAtLeast(0),
+                )
+                val above = anchorBounds.top - popupContentSize.height
+                val below = anchorBounds.bottom + with(density) { 2.dp.roundToPx() } - pad
+                return IntOffset(x, if (above >= 0) above else below)
+            }
+        }
+    }
+    Popup(
+        popupPositionProvider = positionProvider,
+        onDismissRequest = onDismissRequest,
+        properties = PopupProperties(focusable = true),
+    ) {
+        Box(Modifier.padding(16.dp)) {
+            Surface(
+                modifier = Modifier
+                    .width(width)
+                    .shadow(
+                        elevation = 8.dp,
+                        shape = cardShape,
+                        clip = false,
+                        ambientColor = Color.Black.copy(alpha = 0.55f),
+                        spotColor = Color.Black.copy(alpha = 0.65f),
+                    ),
+                shape = cardShape,
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                tonalElevation = 0.dp,
+                shadowElevation = 0.dp,
+                border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.2f)),
+            ) {
+                Column(Modifier.padding(vertical = 4.dp), content = content)
+            }
+        }
+    }
+}
+
+/** 统一弹出菜单里的紧凑菜单项：上下 9dp 内边距，可带左侧小色点 */
+@Composable
+fun CompactMenuItem(
+    text: String,
+    onClick: () -> Unit,
+    enabled: Boolean = true,
+    dotColor: Color? = null,
+    leadingIcon: (@Composable () -> Unit)? = null,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        if (leadingIcon != null) {
+            Box(Modifier.size(18.dp), contentAlignment = Alignment.Center) { leadingIcon() }
+        } else if (dotColor != null) {
+            Box(
+                Modifier
+                    .size(8.dp)
+                    .clip(CircleShape)
+                    .background(if (enabled) dotColor else dotColor.copy(alpha = 0.3f)),
+            )
+        }
+        Text(
+            text = text,
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.Medium,
+            color = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
+        )
     }
 }
 

@@ -42,6 +42,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
@@ -92,8 +93,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -104,14 +107,22 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogWindowProvider
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupPositionProvider
+import androidx.compose.ui.window.PopupProperties
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -1014,7 +1025,15 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                         val all = filtered.map { it.hiddenPath }.toSet()
                         selectedPaths = if (selectedPaths.size >= all.size && all.isNotEmpty()) emptySet() else all
                     },
-                    onInvert = { selectedPaths = filtered.map { it.hiddenPath }.toSet() - selectedPaths },
+                    onMoveCategory = { target ->
+                        val paths = selectedPaths.toList()
+                        if (paths.isNotEmpty()) {
+                            vm.moveHiddenCategory(paths, target) { ok, msg ->
+                                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                if (ok) selectedPaths = emptySet()
+                            }
+                        }
+                    },
                     onRestore = { askConfirm(HiddenConfirmAction.RESTORE, selectedPaths.toList()) },
                     onDelete = { askConfirm(HiddenConfirmAction.DELETE, selectedPaths.toList()) },
                 )
@@ -1022,13 +1041,22 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                 CloudSelectionBar(
                     count = selectedCloudKeys.size,
                     totalInView = cloudFiltered.size,
+                    moveEnabled = !anyOpActive,
                     downloadEnabled = selectedCloudDownloadable.isNotEmpty() && !anyOpActive,
                     deleteEnabled = !anyOpActive,
                     onSelectAll = {
                         val all = cloudFiltered.map { it.first.fileId }.toSet()
                         selectedCloudKeys = if (selectedCloudKeys.size >= all.size && all.isNotEmpty()) emptySet() else all
                     },
-                    onInvert = { selectedCloudKeys = cloudFiltered.map { it.first.fileId }.toSet() - selectedCloudKeys },
+                    onMoveCategory = { target ->
+                        val targets = selectedCloudFiles
+                        if (targets.isNotEmpty()) {
+                            vm.moveCloudFilesToCategory(targets, target) { ok, msg ->
+                                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+                                if (ok) selectedCloudKeys = emptySet()
+                            }
+                        }
+                    },
                     onDownload = {
                         if (selectedCloudDownloadable.isEmpty()) {
                             Toast.makeText(context, "选中的照片都已下载", Toast.LENGTH_SHORT).show()
@@ -2574,16 +2602,68 @@ private fun LandscapeStatusBarEffect(isLandscape: Boolean) {
     }
 }
 
+/** 多选底栏左侧的「移动分组」菜单按钮：点击列出全部分类，选中后触发移动 */
+@Composable
+private fun MoveGroupMenuButton(
+    enabled: Boolean = true,
+    onMoveCategory: (PhotoCategory) -> Unit,
+) {
+    var groupMenuExpanded by remember { mutableStateOf(false) }
+    Box {
+        Row(
+            modifier = Modifier
+                .clip(RoundedCornerShape(50))
+                .clickable(enabled = enabled) { groupMenuExpanded = true }
+                .padding(start = 10.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                "移动分组",
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                color = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Icon(
+                Icons.Filled.ArrowDropDown,
+                contentDescription = "选择分组",
+                tint = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(20.dp),
+            )
+        }
+        CompactPopupMenu(
+            expanded = groupMenuExpanded,
+            onDismissRequest = { groupMenuExpanded = false },
+        ) {
+            PhotoCategory.entries.forEach { category ->
+                CompactMenuItem(
+                    text = category.label,
+                    dotColor = category.badgeColor,
+                    onClick = {
+                        groupMenuExpanded = false
+                        onMoveCategory(category)
+                    },
+                )
+            }
+        }
+    }
+}
+
 @Composable
 private fun PrivateSelectionBar(
     count: Int,
     totalInView: Int,
     onSelectAll: () -> Unit,
-    onInvert: () -> Unit,
+    onMoveCategory: (PhotoCategory) -> Unit,
     onRestore: () -> Unit,
     onDelete: () -> Unit,
 ) {
-    SelectionBarShell(count = count, totalInView = totalInView, onSelectAll = onSelectAll, onInvert = onInvert) {
+    SelectionBarShell(
+        count = count,
+        totalInView = totalInView,
+        onSelectAll = onSelectAll,
+        onInvert = null,
+        leadingAction = { MoveGroupMenuButton(onMoveCategory = onMoveCategory) },
+    ) {
         val compact = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
         TextButton(onClick = onRestore, contentPadding = compact) {
             Text("恢复", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
@@ -2602,14 +2682,21 @@ private fun hiddenPreviewFile(context: Context, mediaId: Long): File =
 private fun CloudSelectionBar(
     count: Int,
     totalInView: Int,
+    moveEnabled: Boolean,
     downloadEnabled: Boolean,
     deleteEnabled: Boolean,
     onSelectAll: () -> Unit,
-    onInvert: () -> Unit,
+    onMoveCategory: (PhotoCategory) -> Unit,
     onDownload: () -> Unit,
     onDelete: () -> Unit,
 ) {
-    SelectionBarShell(count = count, totalInView = totalInView, onSelectAll = onSelectAll, onInvert = onInvert) {
+    SelectionBarShell(
+        count = count,
+        totalInView = totalInView,
+        onSelectAll = onSelectAll,
+        onInvert = null,
+        leadingAction = { MoveGroupMenuButton(enabled = moveEnabled, onMoveCategory = onMoveCategory) },
+    ) {
         val compact = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
         TextButton(
             onClick = onDownload,

@@ -50,6 +50,14 @@ class CloudBackupManager(
 
     data class CloudDeleteResult(val deleted: Int, val failed: Int, val message: String, val deletedFileIds: List<String> = emptyList())
 
+    data class CloudMoveResult(
+        val moved: Int,
+        val failed: Int,
+        val message: String,
+        val movedFileIds: List<String> = emptyList(),
+        val authExpired: Boolean = false,
+    )
+
     /** 首页「相册瘦身」扫描结果：ids 为云端存在同哈希副本的本地照片，totalBytes 为这些照片总大小 */
     data class LocalCloudCopyResult(
         val ids: List<Long>,
@@ -643,6 +651,171 @@ class CloudBackupManager(
             else -> "云端备份已删除 $deleted 张，$failed 张失败（${firstError ?: "未知错误"}）"
         }
         CloudDeleteResult(deleted, failed, message, deletedIds)
+    }
+
+    /**
+     * 隐私相册本地移动分组后，把已上传云端的照片在云端也移动到对应的分类目录：
+     * 云端「藏图备份/<新分类>/<原哈希文件名>」，只移动云端仍然存在的文件，已在目标目录的跳过。
+     * [items] 传移动前的本地记录（旧分类用于匹配云端旧目录里的文件）。
+     */
+    suspend fun moveCloudCopiesToCategory(
+        items: List<HiddenPhotoEntity>,
+        target: PhotoCategory,
+        onProgress: (done: Int, total: Int) -> Unit = { _, _ -> },
+    ): CloudMoveResult = withContext(Dispatchers.IO) {
+        if (items.isEmpty()) return@withContext CloudMoveResult(0, 0, "")
+        val auth = store.load()
+            ?: return@withContext CloudMoveResult(0, 0, "未连接中移云盘，云端备份未移动")
+        val client = Cloud139Client(auth.token, onTokenRefreshed = { t, exp -> store.updateToken(t, exp) })
+        try {
+            client.prepare()
+        } catch (e: Cloud139Client.AuthExpiredException) {
+            return@withContext CloudMoveResult(0, 0, "中移云盘授权已过期，云端备份未移动", authExpired = true)
+        } catch (e: Exception) {
+            return@withContext CloudMoveResult(0, 0, "连接中移云盘失败，云端备份未移动：${e.message ?: "网络错误"}")
+        }
+        val cloudFiles = try {
+            listCloudFiles(client)
+        } catch (e: Cloud139Client.AuthExpiredException) {
+            return@withContext CloudMoveResult(0, 0, "中移云盘授权已过期，云端备份未移动", authExpired = true)
+        } catch (e: Exception) {
+            return@withContext CloudMoveResult(0, 0, "读取云端文件列表失败，云端备份未移动：${e.message ?: "网络错误"}")
+        }
+        if (cloudFiles.isEmpty()) return@withContext CloudMoveResult(0, 0, "")
+        val records = dao.getCloudBackups().associateBy { it.mediaId }
+        val toMoveIds = LinkedHashSet<String>()
+        val alreadyIds = HashSet<String>()
+        for (item in items) {
+            val keys = localKeysOf(item, records[item.mediaId]).toSet()
+            val matched = cloudFiles.filter { cf -> cloudIdentifiersOf(cf).any { it in keys } }
+            for (cf in matched) {
+                if (cf.categoryLabel == target.label) alreadyIds.add(cf.fileId) else toMoveIds.add(cf.fileId)
+            }
+        }
+        if (toMoveIds.isEmpty()) {
+            val msg = if (alreadyIds.isNotEmpty()) "云端备份已在「${target.label}」" else ""
+            return@withContext CloudMoveResult(0, 0, msg)
+        }
+        val rootFolderId = try {
+            client.findFolder("/", ROOT_FOLDER)
+        } catch (e: Cloud139Client.AuthExpiredException) {
+            return@withContext CloudMoveResult(0, 0, "中移云盘授权已过期，云端备份未移动", authExpired = true)
+        } catch (e: Exception) {
+            return@withContext CloudMoveResult(0, 0, "读取云端目录失败，云端备份未移动：${e.message ?: "网络错误"}")
+        } ?: return@withContext CloudMoveResult(0, 0, "未找到云端「$ROOT_FOLDER」目录，云端备份未移动")
+        val targetFolderId = try {
+            client.ensureFolder(rootFolderId, target.label)
+        } catch (e: Cloud139Client.AuthExpiredException) {
+            return@withContext CloudMoveResult(0, 0, "中移云盘授权已过期，云端备份未移动", authExpired = true)
+        } catch (e: Exception) {
+            return@withContext CloudMoveResult(0, 0, "创建云端分类目录失败，云端备份未移动：${e.message ?: "网络错误"}")
+        }
+        val ids = toMoveIds.toList()
+        var moved = 0
+        var failed = 0
+        var firstError: String? = null
+        var authExpired = false
+        val movedIds = ArrayList<String>()
+        onProgress(0, ids.size)
+        for (chunk in ids.chunked(50)) {
+            try {
+                client.moveFiles(chunk, targetFolderId)
+                moved += chunk.size
+                movedIds.addAll(chunk)
+            } catch (e: Cloud139Client.AuthExpiredException) {
+                authExpired = true
+                failed += chunk.size
+                firstError = e.message ?: "中移云盘授权已失效"
+                Log.w(TAG, "中移云盘移动授权失效", e)
+                break
+            } catch (e: Exception) {
+                failed += chunk.size
+                firstError = e.message ?: "移动失败"
+                Log.w(TAG, "中移云盘移动失败", e)
+            }
+            onProgress(moved + failed, ids.size)
+        }
+        val message = when {
+            authExpired -> "中移云盘授权已过期，云端备份未移动"
+            failed == 0 -> "云端备份已同步移动 $moved 张"
+            moved == 0 -> "云端备份移动失败：${firstError ?: "未知错误"}"
+            else -> "云端备份已移动 $moved 张，$failed 张失败（${firstError ?: "未知错误"}）"
+        }
+        CloudMoveResult(moved, failed, message, movedIds, authExpired)
+    }
+
+    /**
+     * 云端浏览多选移动分组：把选中的云端文件移动到「藏图备份/<目标分类>/」，
+     * 已在目标分类的跳过；只移动云端仍存在的选中文件。
+     */
+    suspend fun moveCloudFilesToCategory(
+        files: List<CloudFile>,
+        target: PhotoCategory,
+        onProgress: (done: Int, total: Int) -> Unit = { _, _ -> },
+    ): CloudMoveResult = withContext(Dispatchers.IO) {
+        if (files.isEmpty()) return@withContext CloudMoveResult(0, 0, "没有选中照片")
+        val pending = files.filter { it.categoryLabel != target.label }
+        val skipped = files.size - pending.size
+        if (pending.isEmpty()) {
+            return@withContext CloudMoveResult(0, 0, "选中的 $skipped 张云端照片已在「${target.label}」分组")
+        }
+        val auth = store.load()
+            ?: return@withContext CloudMoveResult(0, 0, "请先连接中移云盘")
+        val client = Cloud139Client(auth.token, onTokenRefreshed = { t, exp -> store.updateToken(t, exp) })
+        try {
+            client.prepare()
+        } catch (e: Cloud139Client.AuthExpiredException) {
+            return@withContext CloudMoveResult(0, 0, "中移云盘授权已过期，请重新连接", authExpired = true)
+        } catch (e: Exception) {
+            return@withContext CloudMoveResult(0, 0, "连接中移云盘失败：${e.message ?: "网络错误"}")
+        }
+        val rootFolderId = try {
+            client.findFolder("/", ROOT_FOLDER)
+        } catch (e: Cloud139Client.AuthExpiredException) {
+            return@withContext CloudMoveResult(0, 0, "中移云盘授权已过期，请重新连接", authExpired = true)
+        } catch (e: Exception) {
+            return@withContext CloudMoveResult(0, 0, "读取云端目录失败：${e.message ?: "网络错误"}")
+        } ?: return@withContext CloudMoveResult(0, 0, "未找到云端「$ROOT_FOLDER」目录")
+        val targetFolderId = try {
+            client.ensureFolder(rootFolderId, target.label)
+        } catch (e: Cloud139Client.AuthExpiredException) {
+            return@withContext CloudMoveResult(0, 0, "中移云盘授权已过期，请重新连接", authExpired = true)
+        } catch (e: Exception) {
+            return@withContext CloudMoveResult(0, 0, "创建云端分类目录失败：${e.message ?: "网络错误"}")
+        }
+        val ids = pending.map { it.fileId }
+        var moved = 0
+        var failed = 0
+        var firstError: String? = null
+        var authExpired = false
+        val movedIds = ArrayList<String>()
+        onProgress(0, ids.size)
+        for (chunk in ids.chunked(50)) {
+            try {
+                client.moveFiles(chunk, targetFolderId)
+                moved += chunk.size
+                movedIds.addAll(chunk)
+            } catch (e: Cloud139Client.AuthExpiredException) {
+                authExpired = true
+                failed += chunk.size
+                firstError = e.message ?: "中移云盘授权已失效"
+                Log.w(TAG, "中移云盘云端移动授权失效", e)
+                break
+            } catch (e: Exception) {
+                failed += chunk.size
+                firstError = e.message ?: "移动失败"
+                Log.w(TAG, "中移云盘云端移动失败", e)
+            }
+            onProgress(moved + failed, ids.size)
+        }
+        val message = when {
+            authExpired -> "中移云盘授权已过期，请重新连接"
+            failed == 0 && skipped > 0 -> "云端已移动 $moved 张到「${target.label}」，$skipped 张无需移动"
+            failed == 0 -> "云端已移动 $moved 张到「${target.label}」"
+            moved == 0 -> "云端移动失败：${firstError ?: "未知错误"}"
+            else -> "云端已移动 $moved 张到「${target.label}」，$failed 张失败（${firstError ?: "未知错误"}）"
+        }
+        CloudMoveResult(moved, failed, message, movedIds, authExpired)
     }
 
     companion object {

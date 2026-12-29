@@ -365,6 +365,19 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
         saveInventoryCache(remain)
     }
 
+    /** 云端文件移动分类后，同步更新本地缓存的云端列表与持久化缓存 */
+    private fun updateInventoryCategories(fileIds: Set<String>, categoryLabel: String) {
+        if (fileIds.isEmpty()) return
+        val cur = _cloudInventory.value
+        if (!cur.loaded) return
+        val updated = cur.files.map { cf ->
+            if (cf.fileId in fileIds && cf.categoryLabel != categoryLabel) cf.copy(categoryLabel = categoryLabel) else cf
+        }
+        if (updated == cur.files) return
+        _cloudInventory.value = cur.copy(files = updated)
+        saveInventoryCache(updated)
+    }
+
     private fun saveInventoryCache(files: List<CloudBackupManager.CloudFile>) {
         val auth = _cloudAuth.value ?: return
         runCatching {
@@ -1582,6 +1595,149 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
                 0
             }
             onDone(generated)
+        }
+    }
+
+    /**
+     * 移动分组：把隐私相册里选中的照片移到另一个分类目录，已在目标分组的照片自动跳过。
+     * 移动后把这些照片标记为「本机照片」，并把已上传云端的对应文件在云端也移到新分类目录，
+     * 本地备份记录与云端列表缓存一并更新。
+     */
+    fun moveHiddenCategory(
+        paths: List<String>,
+        target: PhotoCategory,
+        onResult: (ok: Boolean, message: String) -> Unit,
+    ) {
+        if (paths.isEmpty()) {
+            onResult(false, "请先选择照片")
+            return
+        }
+        viewModelScope.launch {
+            _opProgress.value = OpProgress(active = true, title = "正在移动到「${target.label}」", done = 0, total = paths.size)
+            var ok = false
+            var message = ""
+            try {
+                val set = paths.toSet()
+                val oldItems = withContext(Dispatchers.IO) { dao.getHidden().filter { it.hiddenPath in set } }
+                val r = privateAlbum.moveHiddenToCategory(oldItems, target) { done, total ->
+                    _opProgress.value = _opProgress.value.copy(done = done, total = total)
+                }
+                ok = r.failed == 0
+                message = r.message
+                if (r.moved > 0) {
+                    val movedItems = r.succeededItems
+                    val movedMediaIds = movedItems.map { it.mediaId }
+                    val hasCloudRecord = withContext(Dispatchers.IO) {
+                        val ids = movedMediaIds.toSet()
+                        dao.getCloudBackups().any { it.mediaId in ids }
+                    }
+                    withContext(Dispatchers.IO) {
+                        movedItems.map { it.hiddenPath }.chunked(500).forEach {
+                            dao.setHiddenSource(it, HiddenPhotoEntity.SOURCE_LOCAL)
+                        }
+                        movedMediaIds.chunked(500).forEach {
+                            dao.updateCloudBackupCategory(it, target.key)
+                        }
+                    }
+                    // 云端已上传的文件跟随移至新分类目录（不重传内容）
+                    when {
+                        _cloudAuth.value == null -> {
+                            if (hasCloudRecord) message = "$message；未连接中移云盘，云端备份未移动"
+                        }
+                        _cloudExpired.value -> {
+                            if (hasCloudRecord) message = "$message；中移云盘授权已过期，云端备份未移动"
+                        }
+                        else -> {
+                            _opProgress.value = OpProgress(active = true, title = "正在移动云端备份", indeterminate = true)
+                            val movedIdSet = movedMediaIds.toSet()
+                            val preMoveItems = oldItems.filter { it.mediaId in movedIdSet }
+                            val cr = cloudBackupManager.moveCloudCopiesToCategory(preMoveItems, target) { done, total ->
+                                _opProgress.value = OpProgress(active = true, title = "正在移动云端备份", done = done, total = total)
+                            }
+                            if (cr.authExpired) _cloudExpired.value = true
+                            if (cr.movedFileIds.isNotEmpty()) updateInventoryCategories(cr.movedFileIds.toSet(), target.label)
+                            if (cr.message.isNotBlank()) message = "$message；${cr.message}"
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "moveHiddenCategory 失败", e)
+                ok = false
+                message = "移动失败：${e.message ?: "未知错误"}"
+            } finally {
+                _opProgress.value = OpProgress()
+            }
+            onResult(ok, message)
+        }
+    }
+
+    /**
+     * 云端浏览多选移动分组：把选中的云端文件移到目标分类目录；
+     * 如果本地隐私相册已下载对应文件，本地文件也一起移到目标分类，并把来源标记为「本机照片」。
+     */
+    fun moveCloudFilesToCategory(
+        files: List<CloudBackupManager.CloudFile>,
+        target: PhotoCategory,
+        onResult: (ok: Boolean, message: String) -> Unit,
+    ) {
+        if (files.isEmpty()) {
+            onResult(false, "请先选择照片")
+            return
+        }
+        viewModelScope.launch {
+            _opProgress.value = OpProgress(active = true, title = "正在移动云端照片", indeterminate = true)
+            var ok = false
+            var message = ""
+            try {
+                val cr = cloudBackupManager.moveCloudFilesToCategory(files, target) { done, total ->
+                    _opProgress.value = OpProgress(active = true, title = "正在移动云端照片", done = done, total = total)
+                }
+                if (cr.authExpired) _cloudExpired.value = true
+                if (cr.movedFileIds.isNotEmpty()) updateInventoryCategories(cr.movedFileIds.toSet(), target.label)
+                ok = cr.failed == 0
+                message = cr.message
+                // 本地已下载的对应照片同步移动；即使已在目标分组也把来源标记为本机照片
+                val movedFileIds = cr.movedFileIds.toSet()
+                val nowInTarget = files.filter { it.fileId in movedFileIds || it.categoryLabel == target.label }
+                if (nowInTarget.isNotEmpty()) {
+                    val localMatched = withContext(Dispatchers.IO) {
+                        val hidden = dao.getHidden()
+                        val records = dao.getCloudBackups().associateBy { it.mediaId }
+                        hidden.filter { item ->
+                            val keys = CloudBackupManager.localKeysOf(item, records[item.mediaId]).toSet()
+                            nowInTarget.any { cf -> CloudBackupManager.cloudIdentifiersOf(cf).any { it in keys } }
+                        }
+                    }
+                    if (localMatched.isNotEmpty()) {
+                        _opProgress.value = OpProgress(active = true, title = "正在移动本地照片", done = 0, total = localMatched.size)
+                        val lr = privateAlbum.moveHiddenToCategory(localMatched, target) { done, total ->
+                            _opProgress.value = OpProgress(active = true, title = "正在移动本地照片", done = done, total = total)
+                        }
+                        val movedById = lr.succeededItems.associateBy { it.mediaId }
+                        val afterItems = localMatched.map { old -> movedById[old.mediaId] ?: old }
+                        withContext(Dispatchers.IO) {
+                            afterItems.map { it.hiddenPath }.chunked(500).forEach {
+                                dao.setHiddenSource(it, HiddenPhotoEntity.SOURCE_LOCAL)
+                            }
+                            afterItems.map { it.mediaId }.chunked(500).forEach {
+                                dao.updateCloudBackupCategory(it, target.key)
+                            }
+                        }
+                        val localMsg = when {
+                            lr.moved == 0 && lr.failed == 0 -> "本地 ${localMatched.size} 张已在「${target.label}」分组"
+                            else -> "本地${lr.message}"
+                        }
+                        message = if (message.isBlank()) localMsg else "$message；$localMsg"
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "moveCloudFilesToCategory 失败", e)
+                ok = false
+                message = "移动失败：${e.message ?: "未知错误"}"
+            } finally {
+                _opProgress.value = OpProgress()
+            }
+            onResult(ok, message)
         }
     }
 

@@ -95,6 +95,13 @@ interface PhotoDao {
     @Query("DELETE FROM hidden_photos WHERE hiddenPath IN (:paths)")
     suspend fun deleteHidden(paths: List<String>)
 
+    /** 移动分组后在同一事务里删除旧路径记录、写入更新后的新路径/新分类记录 */
+    @Transaction
+    suspend fun replaceHiddenPhotos(oldPaths: List<String>, updated: List<HiddenPhotoEntity>) {
+        if (oldPaths.isNotEmpty()) oldPaths.chunked(500).forEach { deleteHidden(it) }
+        if (updated.isNotEmpty()) updated.chunked(500).forEach { upsertHidden(it) }
+    }
+
     // ---- 中移云盘备份记录 ----
 
     @Query("SELECT * FROM cloud_backups")
@@ -118,6 +125,10 @@ interface PhotoDao {
 
     @Query("DELETE FROM cloud_backups WHERE mediaId IN (:ids)")
     suspend fun deleteCloudBackups(ids: List<Long>)
+
+    /** 隐私相册移动分组后，把本地备份记录的分类同步改成新分组 */
+    @Query("UPDATE cloud_backups SET category = :category WHERE mediaId IN (:ids)")
+    suspend fun updateCloudBackupCategory(ids: List<Long>, category: String)
 
     // ---- 手动分组 ----
 

@@ -404,27 +404,28 @@ fun ShareMenuButton(
             Spacer(Modifier.width(4.dp))
             Text("分享", style = MaterialTheme.typography.labelLarge)
         }
-        DropdownMenu(
+        CompactPopupMenu(
             expanded = expanded,
             onDismissRequest = { expanded = false },
-            shape = RoundedCornerShape(18.dp),
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-            tonalElevation = 0.dp,
-            shadowElevation = 10.dp,
-            modifier = Modifier.width(176.dp),
+            width = 172.dp,
         ) {
-            DropdownMenuItem(
+            CompactMenuItem(
+                text = "原图分享",
                 leadingIcon = {
-                    Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Icon(
+                        Icons.Filled.Share,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 },
-                text = { Text("原图分享") },
-                contentPadding = PaddingValues(horizontal = 14.dp),
                 onClick = {
                     expanded = false
                     onClickOriginal()
                 },
             )
-            DropdownMenuItem(
+            CompactMenuItem(
+                text = "混淆分享",
                 leadingIcon = {
                     MaskIcon(
                         modifier = Modifier.size(18.dp),
@@ -432,8 +433,6 @@ fun ShareMenuButton(
                         cutoutColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                     )
                 },
-                text = { Text("混淆分享") },
-                contentPadding = PaddingValues(horizontal = 14.dp),
                 onClick = {
                     expanded = false
                     onClickObfuscated()

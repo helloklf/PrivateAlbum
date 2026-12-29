@@ -398,6 +398,18 @@ class Cloud139Client(
         }
     }
 
+    /** 批量移动云端文件到指定目录（用于本地隐私相册移动分组后同步云端分类目录） */
+    suspend fun moveFiles(fileIds: List<String>, toParentFileId: String): Unit = withContext(Dispatchers.IO) {
+        if (fileIds.isEmpty()) return@withContext
+        personalPost(
+            "/file/batchMove",
+            JSONObject().apply {
+                put("fileIds", JSONArray(fileIds))
+                put("toParentFileId", toParentFileId)
+            },
+        )
+    }
+
     /** 批量删除云端文件（移到中移云盘回收站，可在中移云盘 App 回收站恢复） */
     suspend fun deleteFiles(fileIds: List<String>): Unit = withContext(Dispatchers.IO) {
         if (fileIds.isEmpty()) return@withContext

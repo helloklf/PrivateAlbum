@@ -64,8 +64,6 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.HorizontalDivider
@@ -1836,22 +1834,20 @@ private fun SelectionBar(
                         modifier = Modifier.size(20.dp),
                     )
                 }
-                DropdownMenu(
+                CompactPopupMenu(
                     expanded = groupMenuExpanded,
                     onDismissRequest = { groupMenuExpanded = false },
-                    shape = RoundedCornerShape(14.dp),
-                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                 ) {
-                    DropdownMenuItem(
-                        text = { Text("组成套图") },
+                    CompactMenuItem(
+                        text = "组成套图",
                         enabled = count >= 2,
                         onClick = {
                             groupMenuExpanded = false
                             onCreateGroup()
                         },
                     )
-                    DropdownMenuItem(
-                        text = { Text("并入套图") },
+                    CompactMenuItem(
+                        text = "并入套图",
                         enabled = hasGroups,
                         onClick = {
                             groupMenuExpanded = false

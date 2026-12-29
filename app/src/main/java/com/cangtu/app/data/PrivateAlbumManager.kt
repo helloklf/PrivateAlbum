@@ -2187,6 +2187,200 @@ class PrivateAlbumManager(
     }
 
     /**
+     * 移动分组：把隐私相册里的照片移动到另一个分类目录（Pictures/.PrivateAlbum/<新分类>/），
+     * 同步更新数据库记录与隐藏目录清单；已在目标分组的照片直接跳过，不重复移动。
+     * 优先级：root（mv）→ Shizuku（copy + delete）→ 已授权 Pictures 目录（SAF）。
+     */
+    suspend fun moveHiddenToCategory(
+        items: List<HiddenPhotoEntity>,
+        target: PhotoCategory,
+        onProgress: (done: Int, total: Int) -> Unit = { _, _ -> },
+    ): OpResult = withContext(Dispatchers.IO) {
+        if (items.isEmpty()) return@withContext OpResult(0, 0, "没有选中照片")
+        val pending = items.filter { it.photoCategory != target }
+        val skipped = items.size - pending.size
+        if (pending.isEmpty()) {
+            return@withContext OpResult(0, 0, "选中的 $skipped 张照片已在「${target.label}」分组")
+        }
+        val useRoot = RootHelper.isRootAvailable()
+        val useShizuku = !useRoot && ShizukuHelper.canUse()
+        val tree = savedTreeUri()
+        if (!useRoot && !useShizuku && tree == null) {
+            return@withContext OpResult(0, pending.size, "移动分组需要 root、Shizuku 或先授权 Pictures 目录")
+        }
+        val changed = ArrayList<Pair<String, HiddenPhotoEntity>>()
+        var failed = 0
+        var done = skipped
+        onProgress(done, items.size)
+
+        if (useRoot) {
+            for (item in pending) {
+                val src = hiddenPathCandidates(item).firstOrNull { rootExists(it) }
+                if (src == null) {
+                    failed++
+                } else {
+                    // 沿用源文件所在的隐藏根目录（.PrivateAlbum 或系统改写后的 _.PrivateAlbum）
+                    val targetDir = src.substringBeforeLast('/').substringBeforeLast('/') + "/${target.label}"
+                    val baseName = src.substringAfterLast('/')
+                    var dstName = baseName
+                    var dst = "$targetDir/$dstName"
+                    if (rootExists(dst)) {
+                        val (base, ext) = splitNameExt(baseName)
+                        var i = 1
+                        while (true) {
+                            val candidate = "$base ($i)$ext"
+                            if (!rootExists("$targetDir/$candidate")) {
+                                dstName = candidate
+                                dst = "$targetDir/$dstName"
+                                break
+                            }
+                            i++
+                        }
+                    }
+                    val res = RootHelper.run(
+                        "mkdir -p ${shQuote(targetDir)}",
+                        "mv ${shQuote(src)} ${shQuote(dst)} && echo __MOVED__",
+                    )
+                    if (res != null && res.first && res.second.contains("__MOVED__")) {
+                        changed += item.hiddenPath to item.copy(hiddenPath = dst, category = target.key)
+                    } else {
+                        failed++
+                    }
+                }
+                done++
+                onProgress(done, items.size)
+            }
+        } else if (useShizuku) {
+            val bound = ShizukuHelper.runWithMover { mover ->
+                for (item in pending) {
+                    val src = hiddenPathCandidates(item).firstOrNull { mover.exists(it) }
+                    if (src == null) {
+                        failed++
+                    } else {
+                        val targetDir = src.substringBeforeLast('/').substringBeforeLast('/') + "/${target.label}"
+                        val baseName = src.substringAfterLast('/')
+                        var dstName = baseName
+                        var dst = "$targetDir/$dstName"
+                        if (mover.exists(dst)) {
+                            val (base, ext) = splitNameExt(baseName)
+                            var i = 1
+                            while (true) {
+                                val candidate = "$base ($i)$ext"
+                                if (!mover.exists("$targetDir/$candidate")) {
+                                    dstName = candidate
+                                    dst = "$targetDir/$dstName"
+                                    break
+                                }
+                                i++
+                            }
+                        }
+                        val copied = mover.mkdirs(targetDir) && mover.copy(src, dst)
+                        val moved = copied && runCatching { mover.delete(src) }.getOrDefault(false)
+                        if (moved) {
+                            changed += item.hiddenPath to item.copy(hiddenPath = dst, category = target.key)
+                        } else {
+                            // 复制成功但删除源文件失败时清理目标，避免留下重复文件
+                            if (copied) runCatching { mover.delete(dst) }
+                            failed++
+                        }
+                    }
+                    done++
+                    onProgress(done, items.size)
+                }
+                true
+            }
+            if (bound != true) {
+                return@withContext OpResult(0, pending.size, "移动分组失败：无法连接 Shizuku")
+            }
+        } else if (tree != null) {
+            val resolver = context.contentResolver
+            for (item in pending) {
+                try {
+                    var srcPath: String? = null
+                    var srcDoc: Uri? = null
+                    for (candidate in hiddenPathCandidates(item)) {
+                        val doc = hiddenDocUriForPath(candidate) ?: continue
+                        if (safDocumentExists(doc) == true) {
+                            srcPath = candidate
+                            srcDoc = doc
+                            break
+                        }
+                    }
+                    if (srcPath == null || srcDoc == null) {
+                        failed++
+                    } else {
+                        val srcRel = srcPath.removePrefix(ROOT_PREFIX)
+                        val targetDirRel = srcRel.substringBeforeLast('/').substringBeforeLast('/') + "/${target.label}"
+                        val baseName = srcPath.substringAfterLast('/')
+                        val existingNames = safChildNames(tree, targetDirRel)
+                        var dstName = baseName
+                        if (baseName in existingNames) {
+                            val (base, ext) = splitNameExt(baseName)
+                            var i = 1
+                            while (true) {
+                                val candidate = "$base ($i)$ext"
+                                if (candidate !in existingNames) {
+                                    dstName = candidate
+                                    break
+                                }
+                                i++
+                            }
+                        }
+                        val dirUri = safEnsureDir(tree, targetDirRel) ?: throw IllegalStateException("创建目标分组目录失败")
+                        val mime = MIME_BY_EXT[dstName.substringAfterLast('.', "").lowercase()] ?: "image/*"
+                        val created = synchronized(safWriteLock) {
+                            DocumentsContract.createDocument(resolver, dirUri, mime, dstName)
+                        } ?: throw IllegalStateException("创建目标文件失败")
+                        val copied = try {
+                            resolver.openInputStream(srcDoc)?.use { input ->
+                                resolver.openOutputStream(created, "w")?.use { out -> input.copyTo(out) }
+                                    ?: throw IllegalStateException("写入目标文件失败")
+                            } ?: throw IllegalStateException("读取隐藏文件失败")
+                            true
+                        } catch (e: Exception) {
+                            runCatching { DocumentsContract.deleteDocument(resolver, created) }
+                            throw e
+                        }
+                        if (!copied) throw IllegalStateException("复制隐藏文件失败")
+                        val deleted = runCatching { DocumentsContract.deleteDocument(resolver, srcDoc) }.getOrDefault(false)
+                        if (!deleted) {
+                            runCatching { DocumentsContract.deleteDocument(resolver, created) }
+                            throw IllegalStateException("删除原分组文件失败")
+                        }
+                        val docId = runCatching { DocumentsContract.getDocumentId(created) }.getOrNull()
+                        val actualRel = docId?.removePrefix("primary:")?.takeIf { it.isNotEmpty() && !it.startsWith("raw:") }
+                            ?: "$targetDirRel/$dstName"
+                        val dst = "$ROOT_PREFIX$actualRel"
+                        changed += item.hiddenPath to item.copy(hiddenPath = dst, category = target.key)
+                    }
+                } catch (e: Exception) {
+                    android.util.Log.w("CangTu", "移动分组失败：${item.displayName} -> ${target.label}", e)
+                    failed++
+                }
+                done++
+                onProgress(done, items.size)
+            }
+        }
+
+        if (changed.isNotEmpty()) {
+            changed.chunked(500).forEach { chunk ->
+                dao.replaceHiddenPhotos(chunk.map { it.first }, chunk.map { it.second })
+            }
+            try { writeHiddenManifest() } catch (_: Exception) { }
+        }
+        val moved = changed.size
+        val message = when {
+            moved == 0 && failed == 0 -> "选中的 $skipped 张照片已在「${target.label}」分组"
+            moved == 0 -> "移动失败：$failed 张照片无法移动"
+            failed == 0 && skipped > 0 -> "已移动 $moved 张到「${target.label}」，$skipped 张无需移动"
+            failed == 0 -> "已移动 $moved 张到「${target.label}」"
+            skipped > 0 -> "已移动 $moved 张到「${target.label}」，$failed 张失败，$skipped 张无需移动"
+            else -> "已移动 $moved 张到「${target.label}」，$failed 张失败"
+        }
+        OpResult(moved, failed, message, succeededItems = changed.map { it.second })
+    }
+
+    /**
      * 永久删除隐私相册里的照片（root → Shizuku → SAF），删除成功后移除隐藏记录与本地预览图。
      * 云端备份是否一起删除由调用方决定。
      */
