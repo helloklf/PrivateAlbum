@@ -96,9 +96,9 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
 
     fun startAnalysis(force: Boolean = false) = manager.start(force)
 
-    // ---------------- 手动套图 ----------------
+    // ---------------- 手动图集 ----------------
 
-    /** 手动成套列表（只保留仍在本机相册里的照片；成员为空的套图不展示） */
+    /** 手动成套列表（只保留仍在本机相册里的照片；成员为空的图集不展示） */
     val photoGroups: StateFlow<List<PhotoGroup>> = combine(
         dao.observePhotoGroups(),
         dao.observePhotoGroupItems(),
@@ -120,10 +120,10 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
-    /** 把多选的照片直接组成套图（自动命名为「套图 N」，之后可在套图详情右上角菜单重命名）；已在其它套的照片会移到新套 */
+    /** 把多选的照片直接组成图集（自动命名为「图集 N」，之后可在图集详情右上角菜单重命名）；已在其它套的照片会移到新套 */
     fun createPhotoGroup(mediaIds: List<Long>, onResult: (ok: Boolean, message: String) -> Unit) {
         if (mediaIds.size < 2) {
-            onResult(false, "至少选择 2 张照片才能组成套图")
+            onResult(false, "至少选择 2 张照片才能组成图集")
             return
         }
         viewModelScope.launch {
@@ -131,8 +131,8 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
                 val createdName = withContext(Dispatchers.IO) {
                     val existing = dao.getPhotoGroupNames().toHashSet()
                     var index = 1
-                    while ("套图 $index" in existing) index++
-                    val groupName = "套图 $index"
+                    while ("图集 $index" in existing) index++
+                    val groupName = "图集 $index"
                     val set = mediaIds.toHashSet()
                     val cover = dao.getAll()
                         .filter { it.mediaId in set }
@@ -141,15 +141,15 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
                     dao.createPhotoGroup(groupName, mediaIds, cover)
                     groupName
                 }
-                onResult(true, "已成套：$createdName")
+                onResult(true, "已组成图集：$createdName")
             } catch (e: Exception) {
-                Log.w(TAG, "组成套图失败", e)
-                onResult(false, "成套失败：${e.message ?: "未知错误"}")
+                Log.w(TAG, "组成图集失败", e)
+                onResult(false, "组成图集失败：${e.message ?: "未知错误"}")
             }
         }
     }
 
-    /** 把多选照片移入已有套图；已在其它套图的照片会移到目标套图，空掉的原套图自动清理 */
+    /** 把多选照片移入已有图集；已在其它图集的照片会移到目标图集，空掉的原图集自动清理 */
     fun addPhotosToGroup(groupId: Long, mediaIds: List<Long>, onResult: (ok: Boolean, message: String) -> Unit) {
         if (mediaIds.isEmpty()) {
             onResult(false, "请先选择照片")
@@ -163,12 +163,12 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
                     name
                 }
                 if (groupName == null) {
-                    onResult(false, "套图不存在或已解散")
+                    onResult(false, "图集不存在或已解散")
                 } else {
-                    onResult(true, "已并入套图「$groupName」")
+                    onResult(true, "已并入图集「$groupName」")
                 }
             } catch (e: Exception) {
-                Log.w(TAG, "并入套图失败", e)
+                Log.w(TAG, "并入图集失败", e)
                 onResult(false, "并入失败：${e.message ?: "未知错误"}")
             }
         }
@@ -179,19 +179,19 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
         if (clean.isEmpty()) return
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { dao.renamePhotoGroup(groupId, clean) }
-                .onFailure { Log.w(TAG, "重命名套图失败", it) }
+                .onFailure { Log.w(TAG, "重命名图集失败", it) }
         }
     }
 
-    /** 解散套图：只删除成套关系，照片保留并恢复为单图展示 */
+    /** 解散图集：只删除成套关系，照片保留并恢复为单图展示 */
     fun dissolvePhotoGroup(groupId: Long) {
         viewModelScope.launch(Dispatchers.IO) {
             runCatching { dao.dissolvePhotoGroup(groupId) }
-                .onFailure { Log.w(TAG, "解散套图失败", it) }
+                .onFailure { Log.w(TAG, "解散图集失败", it) }
         }
     }
 
-    /** 把多选的照片移出套图：只删除成套关系，照片保留在相册里；空套图会自动清理 */
+    /** 把多选的照片移出图集：只删除成套关系，照片保留在相册里；空图集会自动清理 */
     fun removePhotosFromGroup(mediaIds: List<Long>, onResult: (ok: Boolean, message: String) -> Unit = { _, _ -> }) {
         if (mediaIds.isEmpty()) {
             onResult(true, "")
@@ -202,7 +202,7 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
                 withContext(Dispatchers.IO) { dao.removePhotosFromPhotoGroup(mediaIds) }
                 onResult(true, "已移出 ${mediaIds.size} 张")
             } catch (e: Exception) {
-                Log.w(TAG, "移出套图失败", e)
+                Log.w(TAG, "移出图集失败", e)
                 onResult(false, "移出失败：${e.message ?: "未知错误"}")
             }
         }
@@ -886,7 +886,12 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
 
     init {
         // 首次探测会触发 su 授权请求，放后台线程
-        viewModelScope.launch(Dispatchers.IO) { _rootAvailable.value = RootHelper.isRootAvailable() }
+        viewModelScope.launch(Dispatchers.IO) {
+            _rootAvailable.value = RootHelper.isRootAvailable()
+            // 旧版自动命名的「套图 N」统一迁移成「图集 N」，用户自定义名称不动
+            runCatching { dao.renameLegacyAutoGroupNames() }
+                .onFailure { Log.w(TAG, "迁移图集自动名称失败", it) }
+        }
         // 先用上次的云端列表占位，进入隐私相册时再实时刷新
         loadInventoryCache()
         // 启动时检查中移云盘授权（快到期自动续期，失效则提示重新授权）

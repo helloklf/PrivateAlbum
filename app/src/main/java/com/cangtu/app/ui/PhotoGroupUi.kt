@@ -80,7 +80,7 @@ import com.cangtu.app.data.PhotoEntity
 import com.cangtu.app.data.PhotoGroup
 
 /**
- * 首页顶栏的「套图」开关：开启时把手动成套的照片折叠成文件夹卡片，关闭时全部平铺为单图。
+ * 首页顶栏的「图集」开关：开启时把手动成套的照片折叠成文件夹卡片，关闭时全部平铺为单图。
  */
 @Composable
 internal fun GroupDisplayButton(
@@ -107,7 +107,7 @@ internal fun GroupDisplayButton(
         ) {
             MenuGroupIcon(iconSize = 17.dp, tint = contentColor)
             Text(
-                text = "套图",
+                text = "图集",
                 style = MaterialTheme.typography.labelMedium,
                 fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
                 maxLines = 1,
@@ -117,7 +117,7 @@ internal fun GroupDisplayButton(
 }
 
 /**
- * 首页里的手动套图文件夹卡片：文件夹背景铺满整个宫格，左上角小标签显示套图名称，
+ * 首页里的手动图集文件夹卡片：文件夹背景铺满整个宫格，左上角小标签显示图集名称，
  * 右下角显示数量。
  */
 @OptIn(ExperimentalFoundationApi::class)
@@ -162,18 +162,18 @@ internal fun PhotoGroupFolderCell(
                     .data(MediaThumb(Uri.parse(cover.uri), thumbSizePx, thumbAttempt, deobfuscate = cover.obfuscated))
                     .crossfade(false)
                     .build(),
-                contentDescription = "套图 ${group.name}，${group.memberIds.size} 张",
+                contentDescription = "图集 ${group.name}，${group.memberIds.size} 张",
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
                     .matchParentSize()
                     .padding(5.dp)
                     .clip(RoundedCornerShape(7.dp)),
                 onError = { err ->
-                    android.util.Log.w("CangTu", "套图封面加载失败 uri=${cover.uri} attempt=$thumbAttempt: ${err.result}")
+                    android.util.Log.w("CangTu", "图集封面加载失败 uri=${cover.uri} attempt=$thumbAttempt: ${err.result}")
                     if (thumbAttempt < 2) thumbAttempt++
                 },
             )
-            // 左上角标签：紧贴文件夹左上边缘，鹅黄色底 + 黑色小字显示套图名称，过长自动省略
+            // 左上角标签：紧贴文件夹左上边缘，鹅黄色底 + 黑色小字显示图集名称，过长自动省略
             Surface(
                 modifier = Modifier
                     .align(Alignment.TopStart)
@@ -238,7 +238,7 @@ internal fun PhotoGroupFolderCell(
     }
 }
 
-/** 手动套图详情：展示套内照片，可改名、解散套图，点照片看大图；分类页进入时只展示当前分类下的成员 */
+/** 手动图集详情：展示套内照片，可改名、解散图集，点照片看大图；分类页进入时只展示当前分类下的成员 */
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 internal fun PhotoGroupDetailScreen(
@@ -258,7 +258,7 @@ internal fun PhotoGroupDetailScreen(
     val thumbSizePx = with(LocalDensity.current) { 144.dp.roundToPx() }
 
     var selectedId by rememberSaveable { mutableStateOf<Long?>(null) }
-    // 当前套图成员 id 顺序；在分类页打开的套图会按分类裁剪，切换照片分组后当前照片可能离开本文件夹，
+    // 当前图集成员 id 顺序；在分类页打开的图集会按分类裁剪，切换照片分组后当前照片可能离开本文件夹，
     // 此时用切换前的顺序自动顺延到下一张，而不是直接关闭大图弹窗
     val memberIds = remember(members) { members.map { it.mediaId } }
     var detailOrder by remember { mutableStateOf<List<Long>>(emptyList()) }
@@ -270,7 +270,7 @@ internal fun PhotoGroupDetailScreen(
         }
         detailOrder = memberIds
     }
-    // 套图详情内也支持长按多选：移出套图或批量删除
+    // 图集详情内也支持长按多选：移出图集或批量删除
     var selectedIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
     val inSelection = selectedIds.isNotEmpty()
     var showMenu by remember { mutableStateOf(false) }
@@ -351,7 +351,7 @@ internal fun PhotoGroupDetailScreen(
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
-                                text = "${members.size} 张 · 手动套图",
+                                text = "${members.size} 张 · 手动图集",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
@@ -398,7 +398,7 @@ internal fun PhotoGroupDetailScreen(
                                     },
                                 )
                                 DropdownMenuItem(
-                                    text = { Text("解散套图", color = MaterialTheme.colorScheme.error) },
+                                    text = { Text("解散图集", color = MaterialTheme.colorScheme.error) },
                                     onClick = {
                                         showMenu = false
                                         showDissolveConfirm = true
@@ -433,7 +433,7 @@ internal fun PhotoGroupDetailScreen(
                         },
                         contentPadding = compact,
                     ) {
-                        Text("移出套图", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
+                        Text("移出图集", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
                     }
                     TextButton(
                         onClick = { deletePhotos(selectedIds.toList()) },
@@ -489,14 +489,14 @@ internal fun PhotoGroupDetailScreen(
     if (showRename) {
         AlertDialog(
             onDismissRequest = { showRename = false },
-            title = { Text("重命名套图") },
+            title = { Text("重命名图集") },
             text = {
                 OutlinedTextField(
                     value = renameText,
                     onValueChange = { renameText = it },
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
-                    placeholder = { Text("输入套图名称") },
+                    placeholder = { Text("输入图集名称") },
                 )
             },
             confirmButton = {
@@ -517,14 +517,14 @@ internal fun PhotoGroupDetailScreen(
     if (showDissolveConfirm) {
         AlertDialog(
             onDismissRequest = { showDissolveConfirm = false },
-            title = { Text("解散套图「${group.name}」？") },
-            text = { Text("套图里的照片不会被删除或移动，只会恢复为单张展示。") },
+            title = { Text("解散图集「${group.name}」？") },
+            text = { Text("图集里的照片不会被删除或移动，只会恢复为单张展示。") },
             confirmButton = {
                 TextButton(onClick = {
                     showDissolveConfirm = false
                     onDissolve()
                     onBack()
-                }) { Text("解散套图", color = MaterialTheme.colorScheme.error) }
+                }) { Text("解散图集", color = MaterialTheme.colorScheme.error) }
             },
             dismissButton = {
                 TextButton(onClick = { showDissolveConfirm = false }) { Text("取消") }

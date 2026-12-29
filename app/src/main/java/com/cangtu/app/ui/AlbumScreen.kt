@@ -210,10 +210,10 @@ private val SelectedIdsSaver = listSaver<Set<Long>, Long>(
 fun AlbumScreen(vm: AlbumViewModel) {
     // 首页当前分组：提前放在子页面分支之前，进入隐私相册/回收站/聊天图片再返回后仍保留原分组
     var selectedTab by rememberSaveable { mutableStateOf(0) }
-    // 网格滚动位置也提前记住，进套图详情再返回时保持原来的浏览位置
+    // 网格滚动位置也提前记住，进图集详情再返回时保持原来的浏览位置
     val gridState = rememberLazyGridState()
     var openedGroupId by rememberSaveable { mutableStateOf<Long?>(null) }
-    // 详情关闭后仍保留最近打开的套图 id，等退场动画结束后再真正卸载内容
+    // 详情关闭后仍保留最近打开的图集 id，等退场动画结束后再真正卸载内容
     var displayedGroupId by rememberSaveable { mutableStateOf<Long?>(null) }
     // 被点击文件夹卡片在屏幕上的位置，用来做「从文件夹展开 / 收回文件夹」动画
     var detailOrigin by remember { mutableStateOf(Rect.Zero) }
@@ -311,7 +311,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
             .putBoolean(KEY_ALBUM_SORT_DESC, descending)
             .apply()
     }
-    // 顶栏「套图」开关：开启时把手动套图折叠成文件夹卡片；关闭时全部平铺（状态持久化）
+    // 顶栏「图集」开关：开启时把手动图集折叠成文件夹卡片；关闭时全部平铺（状态持久化）
     var groupDisplayEnabled by remember {
         mutableStateOf(prefs.getBoolean("group_display_enabled", true))
     }
@@ -321,7 +321,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
     }
     val scope = rememberCoroutineScope()
     var selectedId by rememberSaveable { mutableStateOf<Long?>(null) }
-    // 多选「成套 → 并入套图」：选择已有套图弹窗
+    // 多选「分类 → 并入图集」：选择已有图集弹窗
     var showMoveToGroupDialog by remember { mutableStateOf(false) }
     var moveTargetGroupId by remember { mutableStateOf<Long?>(null) }
     // 打开详情时冻结的浏览序列（当前筛选结果的 id 顺序），用于详情弹窗左右横滑切换上一张/下一张
@@ -502,8 +502,8 @@ fun AlbumScreen(vm: AlbumViewModel) {
         sortAlbumPhotos(base, albumSort, albumSortDescending)
     }
     val photoById = remember(photos) { photos.associateBy { it.mediaId } }
-    // 套图与分类互不强关联：照片可以跨分类成套。
-    // 「全部」页的文件夹展示整套全部成员；分类页里的套图按当前分类裁剪，只包含属于该分类的成员，
+    // 图集与分类互不强关联：照片可以跨分类成套。
+    // 「全部」页的文件夹展示整套全部成员；分类页里的图集按当前分类裁剪，只包含属于该分类的成员，
     // 数量与封面也只基于这些成员（封面不在该分类时按当前排序取该分类下的第一张）。
     val scopedGroups = remember(photoGroups, selectedTab, categoryIndex, filtered) {
         if (selectedTab == 0) {
@@ -526,9 +526,9 @@ fun AlbumScreen(vm: AlbumViewModel) {
             }
         }
     }
-    // 关闭「套图展示」时全部分类都平铺为单图
+    // 关闭「图集展示」时全部分类都平铺为单图
     val visibleGroups = if (groupDisplayEnabled) scopedGroups else emptyList()
-    // 正在查看的套图被解散或照片被删空时自动关闭详情
+    // 正在查看的图集被解散或照片被删空时自动关闭详情
     LaunchedEffect(openedGroupId, scopedGroups) {
         if (openedGroupId != null && scopedGroups.none { it.id == openedGroupId }) {
             openedGroupId = null
@@ -543,7 +543,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
             val emitted = HashSet<Long>()
             val folders = ArrayList<AlbumGridEntry.Folder>(visibleGroups.size)
             val singles = ArrayList<AlbumGridEntry.Single>(filtered.size)
-            // 第一遍按当前排序收集：套图文件夹统一排在最前面（相对顺序也跟随当前排序），其余散图保持原顺序在后面
+            // 第一遍按当前排序收集：图集文件夹统一排在最前面（相对顺序也跟随当前排序），其余散图保持原顺序在后面
             for (photo in filtered) {
                 val group = groupOfPhoto[photo.mediaId]
                 if (group == null) {
@@ -559,8 +559,8 @@ fun AlbumScreen(vm: AlbumViewModel) {
             }
         }
     }
-    // 开启套图展示时，点开文件夹外的散图只在这批散图之间横滑切换（跳过文件夹里的照片）；
-    // 关闭套图展示或没有套图时仍按文件实际顺序（filtered）切换。套图详情页内部始终只在同一套内切换。
+    // 开启图集展示时，点开文件夹外的散图只在这批散图之间横滑切换（跳过文件夹里的照片）；
+    // 关闭图集展示或没有图集时仍按文件实际顺序（filtered）切换。图集详情页内部始终只在同一套内切换。
     val detailSingleIds = remember(gridEntries) {
         gridEntries.filterIsInstance<AlbumGridEntry.Single>().map { it.photo.mediaId }
     }
@@ -736,7 +736,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
                     } else {
                         // 只要权限齐全就保留设置入口，相册为空或正在扫描时也能进入隐私相册/回收站
                         if (granted) {
-                            // 有手动套图时显示套图展示开关：开启折叠为文件夹卡片，关闭平铺为单图
+                            // 有手动图集时显示图集展示开关：开启折叠为文件夹卡片，关闭平铺为单图
                             if (photoGroups.isNotEmpty()) {
                                 GroupDisplayButton(
                                     active = groupDisplayEnabled,
@@ -1001,7 +1001,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
                     },
                     onCreateGroup = {
                         if (selectedIds.size < 2) {
-                            Toast.makeText(context, "至少选择 2 张照片才能组成套图", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(context, "至少选择 2 张照片才能组成图集", Toast.LENGTH_SHORT).show()
                         } else {
                             val ids = selectedIds.toList()
                             vm.createPhotoGroup(ids) { ok, msg ->
@@ -1159,10 +1159,10 @@ fun AlbumScreen(vm: AlbumViewModel) {
         )
     }
 
-    // 「成套 → 并入套图」：用文件夹卡片展示所有已有套图，选中一个后确认并入
+    // 「分类 → 并入图集」：用文件夹卡片展示所有已有图集，选中一个后确认并入
     if (showMoveToGroupDialog) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        // 网格高度自适应：套图少时贴近内容高度，套图多时最高占屏幕约 72%
+        // 网格高度自适应：图集少时贴近内容高度，图集多时最高占屏幕约 72%
         val maxHeight = (LocalConfiguration.current.screenHeightDp * 0.72f).dp
         val thumbSizePx = with(LocalDensity.current) { 144.dp.roundToPx() }
         ModalBottomSheet(
@@ -1175,19 +1175,19 @@ fun AlbumScreen(vm: AlbumViewModel) {
         ) {
             Column(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, bottom = 16.dp)) {
                 Text(
-                    "并入套图",
+                    "并入图集",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold,
                 )
                 Text(
-                    "将选中的 ${selectedIds.size} 张照片并入所选套图",
+                    "将选中的 ${selectedIds.size} 张照片并入所选图集",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(top = 4.dp, bottom = 10.dp),
                 )
                 if (photoGroups.isEmpty()) {
                     Text(
-                        "还没有套图，请先组成套图。",
+                        "还没有图集，请先组成图集。",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(vertical = 16.dp),
@@ -1471,7 +1471,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
         )
     }
 
-    // 套图详情蒙层：从被点击的文件夹位置放大展开，返回时缩小回原文件夹位置
+    // 图集详情蒙层：从被点击的文件夹位置放大展开，返回时缩小回原文件夹位置
     AnimatedVisibility(
         visibleState = detailTransition,
         enter = fadeIn(animationSpec = tween(160)) + scaleIn(
@@ -1801,7 +1801,7 @@ private fun MenuStrictToggle(
 
 /**
  * 多选状态下的底部操作栏（紧凑样式）：
- * 左侧「☑ 全选」与「分类」菜单（组成套图 / 并入套图 / 设置分组 → 选择分组二级菜单）；
+ * 左侧「☑ 全选」与「分类」菜单（组成图集 / 并入图集 / 设置分组 → 选择分组二级菜单）；
  * 右侧「隐藏」「删除」。删除在 Android 11+ 上走系统"移入回收站"弹窗。
  */
 @Composable
@@ -1850,7 +1850,7 @@ private fun SelectionBar(
                     onDismissRequest = { groupMenuExpanded = false },
                 ) {
                     CompactMenuItem(
-                        text = "组成套图",
+                        text = "组成图集",
                         enabled = count >= 2,
                         onClick = {
                             groupMenuExpanded = false
@@ -1858,7 +1858,7 @@ private fun SelectionBar(
                         },
                     )
                     CompactMenuItem(
-                        text = "并入套图",
+                        text = "并入图集",
                         enabled = hasGroups,
                         onClick = {
                             groupMenuExpanded = false
@@ -2216,24 +2216,6 @@ internal fun PhotoCell(
                     .align(Alignment.BottomStart)
                     .padding(4.dp),
             )
-        }
-        if (photo.corrected) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(4.dp)
-                    .size(18.dp)
-                    .clip(CircleShape)
-                    .background(Color(0xFF2E7D32)),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    Icons.Filled.Check,
-                    contentDescription = if (AppFeatures.HAS_RECOGNITION_ENGINE) "已自定义分组" else "已手动分组",
-                    tint = Color.White,
-                    modifier = Modifier.size(12.dp),
-                )
-            }
         }
         if (selectionMode) {
             if (selected) {

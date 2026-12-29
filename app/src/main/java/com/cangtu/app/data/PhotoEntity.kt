@@ -56,9 +56,6 @@ data class PhotoEntity(
 
     val machineCategory: PhotoCategory get() = PhotoCategory.fromKey(category)
 
-    /** 用户手动点过分类（即使与模型类别相同）即为已自定义分组 */
-    val corrected: Boolean get() = userLabel != null
-
     val reasonsList: List<String> get() = if (reasons.isBlank()) emptyList() else reasons.split('\n')
 
     /**
@@ -88,11 +85,15 @@ data class PhotoEntity(
         }
 
     /**
-     * 严格分组（"精准匹配"设置）下的归类：只有分组匹配度 100% 的照片留在原分组，
-     * 其余非"其它"的照片统一归入"其它"；"全部"仍是全部照片。
+     * 严格分组（"精准匹配"设置）下的归类：用户自定义分组始终优先保留；
+     * 其余照片只有分组匹配度 100% 才留在原分组，其余非"其它"的统一归入"其它"；"全部"仍是全部照片。
      */
     val strictCategory: PhotoCategory
-        get() = if (effectiveCategory == PhotoCategory.OTHER || perfectMatch) effectiveCategory else PhotoCategory.OTHER
+        get() = when {
+            userLabel != null -> effectiveCategory
+            effectiveCategory == PhotoCategory.OTHER || perfectMatch -> effectiveCategory
+            else -> PhotoCategory.OTHER
+        }
 }
 
 /** Room 投影：只取判断文件是否变化所需的字段 */

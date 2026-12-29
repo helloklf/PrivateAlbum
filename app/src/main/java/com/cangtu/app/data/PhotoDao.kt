@@ -145,6 +145,13 @@ interface PhotoDao {
     @Query("SELECT name FROM photo_groups")
     suspend fun getPhotoGroupNames(): List<String>
 
+    /** 旧版自动命名的「套图 N」迁移成「图集 N」（仅纯数字后缀，用户自定义名称不动） */
+    @Query(
+        "UPDATE photo_groups SET name = '图集 ' || substr(name, 4) " +
+            "WHERE substr(name, 1, 3) = '套图 ' AND substr(name, 4) <> '' AND substr(name, 4) NOT GLOB '*[^0-9]*'",
+    )
+    suspend fun renameLegacyAutoGroupNames()
+
     @Insert
     suspend fun insertPhotoGroup(group: PhotoGroupEntity): Long
 
@@ -180,8 +187,8 @@ interface PhotoDao {
     }
 
     /**
-     * 把照片移入已有套图：已在其它套图的照片会从原套移出（mediaId 是主键，直接覆盖归属），
-     * 变空的原套图会一并清理。
+     * 把照片移入已有图集：已在其它图集的照片会从原套移出（mediaId 是主键，直接覆盖归属），
+     * 变空的原图集会一并清理。
      */
     @Transaction
     suspend fun addPhotosToPhotoGroup(groupId: Long, mediaIds: List<Long>) {
@@ -198,7 +205,7 @@ interface PhotoDao {
     @Query("UPDATE photo_groups SET name = :name WHERE id = :groupId")
     suspend fun renamePhotoGroup(groupId: Long, name: String)
 
-    /** 把照片移出所在套图（不删除照片）；空掉的套图一起清理 */
+    /** 把照片移出所在图集（不删除照片）；空掉的图集一起清理 */
     @Transaction
     suspend fun removePhotosFromPhotoGroup(mediaIds: List<Long>) {
         if (mediaIds.isEmpty()) return

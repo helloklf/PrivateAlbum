@@ -1,6 +1,12 @@
 package com.cangtu.app.ui
 
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.MutableTransitionState
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
@@ -73,7 +79,8 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
 import com.cangtu.app.data.PhotoCategory
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.RowScope
@@ -355,7 +362,10 @@ fun CompactPopupMenu(
     width: Dp = 172.dp,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    if (!expanded) return
+    // 保留退场动画期间的 Popup：visibleState 驱动进入/退出，动画播完才真正卸载
+    val transition = remember { MutableTransitionState(false) }
+    transition.targetState = expanded
+    if (!transition.currentState && !transition.targetState) return
     val cardShape = RoundedCornerShape(16.dp)
     val density = LocalDensity.current
     val positionProvider = remember(density) {
@@ -382,6 +392,18 @@ fun CompactPopupMenu(
         onDismissRequest = onDismissRequest,
         properties = PopupProperties(focusable = true),
     ) {
+        AnimatedVisibility(
+            visibleState = transition,
+            // 从底部按钮附近向上滑出并淡入，退出时向下滑出淡出
+            enter = slideInVertically(
+                initialOffsetY = { it / 3 },
+                animationSpec = tween(180),
+            ) + fadeIn(animationSpec = tween(140)),
+            exit = slideOutVertically(
+                targetOffsetY = { it / 4 },
+                animationSpec = tween(140),
+            ) + fadeOut(animationSpec = tween(100)),
+        ) {
         Box(Modifier.padding(16.dp)) {
             Surface(
                 modifier = Modifier
@@ -401,6 +423,7 @@ fun CompactPopupMenu(
             ) {
                 Column(Modifier.padding(vertical = 4.dp), content = content)
             }
+        }
         }
     }
 }
@@ -786,7 +809,36 @@ private val BlockSheetSwipeNestedScroll = object : NestedScrollConnection {
 fun Modifier.blockSheetSwipe(): Modifier = this
     .nestedScroll(BlockSheetSwipeNestedScroll)
     .pointerInput(Unit) {
-        detectVerticalDragGestures { change, _ -> change.consume() }
+        // 不能用 detectVerticalDragGestures：HorizontalPager 松手后的惯性动画会先消费触摸事件，
+        // 导致手势检测被取消、这一次下滑就漏给弹窗直接拖走（删图后连续横滑时很容易触发）。
+        // 这里无视子节点消费继续累计位移，确认是纵向滑动后消费掉，从手势分发上挡住弹窗拖拽。
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false)
+            val touchSlop = viewConfiguration.touchSlop
+            var totalX = 0f
+            var totalY = 0f
+            var verticalDrag = false
+            while (true) {
+                val event = awaitPointerEvent(PointerEventPass.Main)
+                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                if (!change.pressed) break
+                // 用未消费前的原始位移，避免被 Pager 惯性/横向拖拽消费后统计不到纵向位移
+                val delta = change.position - change.previousPosition
+                totalX += delta.x
+                totalY += delta.y
+                if (!verticalDrag) {
+                    if (kotlin.math.abs(totalY) > touchSlop && kotlin.math.abs(totalY) > kotlin.math.abs(totalX)) {
+                        verticalDrag = true
+                    } else if (kotlin.math.abs(totalX) > touchSlop && kotlin.math.abs(totalX) >= kotlin.math.abs(totalY)) {
+                        // 明确的横向滑动：交给 HorizontalPager 翻页，本手势不再拦截
+                        break
+                    } else {
+                        continue
+                    }
+                }
+                change.consume()
+            }
+        }
     }
 
 /** 分类栏右侧排序按钮的菜单选项 */
