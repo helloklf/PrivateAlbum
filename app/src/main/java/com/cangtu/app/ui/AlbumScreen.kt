@@ -1014,6 +1014,15 @@ fun AlbumScreen(vm: AlbumViewModel) {
                         moveTargetGroupId = null
                         showMoveToGroupDialog = true
                     },
+                    onSetCategory = { category ->
+                        val ids = selectedIds.toList()
+                        if (ids.isNotEmpty()) {
+                            vm.setUserLabels(ids, category) { ok, msg ->
+                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                                if (ok) selectedIds = emptySet()
+                            }
+                        }
+                    },
                     hasGroups = photoGroups.isNotEmpty(),
                     onHide = {
                         beginHide(selectedIds.toList())
@@ -1792,7 +1801,7 @@ private fun MenuStrictToggle(
 
 /**
  * 多选状态下的底部操作栏（紧凑样式）：
- * 左侧「☑ 全选」与「成套」菜单（组成套图 / 移入已有套图）；
+ * 左侧「☑ 全选」与「分类」菜单（组成套图 / 并入套图 / 设置分组 → 选择分组二级菜单）；
  * 右侧「隐藏」「删除」。删除在 Android 11+ 上走系统"移入回收站"弹窗。
  */
 @Composable
@@ -1802,11 +1811,13 @@ private fun SelectionBar(
     onSelectAll: () -> Unit,
     onCreateGroup: () -> Unit,
     onMoveToGroup: () -> Unit,
+    onSetCategory: (PhotoCategory) -> Unit,
     hasGroups: Boolean,
     onHide: () -> Unit,
     onDelete: () -> Unit,
 ) {
     var groupMenuExpanded by remember { mutableStateOf(false) }
+    var categoryMenuExpanded by remember { mutableStateOf(false) }
     SelectionBarShell(
         count = count,
         totalInView = totalInView,
@@ -1822,14 +1833,14 @@ private fun SelectionBar(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        "成套",
+                        "分类",
                         style = MaterialTheme.typography.labelLarge,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.primary,
                     )
                     Icon(
                         Icons.Filled.ArrowDropDown,
-                        contentDescription = "成套选项",
+                        contentDescription = "分类选项",
                         tint = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.size(20.dp),
                     )
@@ -1854,6 +1865,29 @@ private fun SelectionBar(
                             onMoveToGroup()
                         },
                     )
+                    CompactMenuItem(
+                        text = "设置分组",
+                        onClick = {
+                            groupMenuExpanded = false
+                            categoryMenuExpanded = true
+                        },
+                    )
+                }
+                // 「设置分组」的二级菜单：选择具体分组（证件照/动漫/人物/截图/其它）
+                CompactPopupMenu(
+                    expanded = categoryMenuExpanded,
+                    onDismissRequest = { categoryMenuExpanded = false },
+                ) {
+                    PhotoCategory.entries.forEach { category ->
+                        CompactMenuItem(
+                            text = category.label,
+                            dotColor = category.badgeColor,
+                            onClick = {
+                                categoryMenuExpanded = false
+                                onSetCategory(category)
+                            },
+                        )
+                    }
                 }
             }
         },
@@ -2195,7 +2229,7 @@ internal fun PhotoCell(
             ) {
                 Icon(
                     Icons.Filled.Check,
-                    contentDescription = if (AppFeatures.HAS_RECOGNITION_ENGINE) "已人工校正" else "已手动分组",
+                    contentDescription = if (AppFeatures.HAS_RECOGNITION_ENGINE) "已自定义分组" else "已手动分组",
                     tint = Color.White,
                     modifier = Modifier.size(12.dp),
                 )

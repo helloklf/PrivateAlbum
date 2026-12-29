@@ -208,11 +208,37 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
         }
     }
 
+    /** 批量设置分组：把选中的照片统一设为自定义分类（即使与模型判断相同也保留自定义标记） */
+    fun setUserLabels(mediaIds: List<Long>, label: PhotoCategory, onResult: (ok: Boolean, message: String) -> Unit) {
+        if (mediaIds.isEmpty()) {
+            onResult(false, "请先选择照片")
+            return
+        }
+        viewModelScope.launch {
+            try {
+                labelMutex.withLock {
+                    val at = System.currentTimeMillis()
+                    withContext(Dispatchers.IO) {
+                        mediaIds.chunked(500).forEach { chunk ->
+                            dao.setUserLabels(chunk, label.key, at)
+                        }
+                    }
+                }
+                onResult(true, "已将 ${mediaIds.size} 张照片设为「${label.label}」")
+            } catch (e: Exception) {
+                Log.w(TAG, "批量设置分组失败", e)
+                onResult(false, "设置分组失败：${e.message ?: "未知错误"}")
+            }
+        }
+    }
+
     private val labelMutex = Mutex()
 
     /**
-     * 人工校正。label 与模型判断一致时等价于"撤销校正"（存 null）。
-     * 传 null 直接清除校正。
+     * 人工设置分组：
+     * - 点击某个分类时保存为自定义标签，即使和模型判断相同也保留自定义标记；
+     * - 再次点击当前已自定义的同一分类时取消自定义，恢复跟随模型判断；
+     * - 传 null 直接清除自定义标签。
      */
     fun setUserLabel(mediaId: Long, label: PhotoCategory?) {
         viewModelScope.launch(Dispatchers.IO) {
@@ -221,9 +247,9 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
                 if (label == null) {
                     dao.setUserLabel(mediaId, null, null)
                 } else {
-                    // 只查这一张的模型类别，不再把整张照片表读一遍
-                    val machineCategory = dao.getCategoryOf(mediaId)
-                    if (label.key == machineCategory) {
+                    // 只查这一张当前的自定义标签，不再把整张照片表读一遍
+                    val current = dao.getUserLabelOf(mediaId)
+                    if (current == label.key) {
                         dao.setUserLabel(mediaId, null, null)
                     } else {
                         dao.setUserLabel(mediaId, label.key, System.currentTimeMillis())

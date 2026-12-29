@@ -55,6 +55,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -257,6 +258,18 @@ internal fun PhotoGroupDetailScreen(
     val thumbSizePx = with(LocalDensity.current) { 144.dp.roundToPx() }
 
     var selectedId by rememberSaveable { mutableStateOf<Long?>(null) }
+    // 当前套图成员 id 顺序；在分类页打开的套图会按分类裁剪，切换照片分组后当前照片可能离开本文件夹，
+    // 此时用切换前的顺序自动顺延到下一张，而不是直接关闭大图弹窗
+    val memberIds = remember(members) { members.map { it.mediaId } }
+    var detailOrder by remember { mutableStateOf<List<Long>>(emptyList()) }
+    LaunchedEffect(memberIds) {
+        val cur = selectedId
+        if (cur != null && cur !in memberIds) {
+            val idx = detailOrder.indexOf(cur)
+            selectedId = if (idx >= 0) detailOrder.drop(idx + 1).firstOrNull { it in memberIds } else null
+        }
+        detailOrder = memberIds
+    }
     // 套图详情内也支持长按多选：移出套图或批量删除
     var selectedIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
     val inSelection = selectedIds.isNotEmpty()
@@ -461,6 +474,7 @@ internal fun PhotoGroupDetailScreen(
                             if (inSelection) {
                                 selectedIds = if (photo.mediaId in selectedIds) selectedIds - photo.mediaId else selectedIds + photo.mediaId
                             } else {
+                                detailOrder = memberIds
                                 selectedId = photo.mediaId
                             }
                         },
@@ -518,7 +532,17 @@ internal fun PhotoGroupDetailScreen(
         )
     }
 
-    val selectedPhoto = selectedId?.let { photoById[it] }
+    // 当前照片已被移出本文件夹时，本帧先按切换前顺序顺延到下一张，避免大图弹窗闪一下关闭
+    val effectiveSelectedId = when {
+        selectedId == null -> null
+        selectedId in memberIds -> selectedId
+        else -> {
+            val cur = selectedId
+            val idx = detailOrder.indexOf(cur)
+            if (idx >= 0) detailOrder.drop(idx + 1).firstOrNull { it in memberIds } else null
+        }
+    }
+    val selectedPhoto = effectiveSelectedId?.let { photoById[it] }
     if (selectedPhoto != null && !inSelection) {
         PhotoDetailSheet(
             photos = members,

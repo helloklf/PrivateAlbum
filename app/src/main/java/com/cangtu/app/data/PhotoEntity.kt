@@ -56,7 +56,8 @@ data class PhotoEntity(
 
     val machineCategory: PhotoCategory get() = PhotoCategory.fromKey(category)
 
-    val corrected: Boolean get() = userLabel != null && userLabel != category
+    /** 用户手动点过分类（即使与模型类别相同）即为已自定义分组 */
+    val corrected: Boolean get() = userLabel != null
 
     val reasonsList: List<String> get() = if (reasons.isBlank()) emptyList() else reasons.split('\n')
 

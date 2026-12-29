@@ -55,12 +55,16 @@ interface PhotoDao {
     @Query("DELETE FROM photos")
     suspend fun clear()
 
-    /** 只取模型判断的类别：改标签时用来判断是否等价于撤销校正，避免整表读取 */
-    @Query("SELECT category FROM photos WHERE mediaId = :mediaId LIMIT 1")
-    suspend fun getCategoryOf(mediaId: Long): String?
+    /** 只取当前自定义标签：再次点击同一分类时用来判断是否取消自定义，避免整表读取 */
+    @Query("SELECT userLabel FROM photos WHERE mediaId = :mediaId LIMIT 1")
+    suspend fun getUserLabelOf(mediaId: Long): String?
 
     @Query("UPDATE photos SET userLabel = :label, userLabelAt = :at WHERE mediaId = :mediaId")
     suspend fun setUserLabel(mediaId: Long, label: String?, at: Long?)
+
+    /** 批量设置自定义分组（多选后统一指定分类） */
+    @Query("UPDATE photos SET userLabel = :label, userLabelAt = :at WHERE mediaId IN (:ids)")
+    suspend fun setUserLabels(ids: List<Long>, label: String?, at: Long?)
 
     // ---- 隐私相册（已隐藏的照片） ----
 

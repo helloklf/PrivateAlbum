@@ -383,7 +383,8 @@ private fun PhotoPageInfo(
     }
     val shownCategory = pendingCategory ?: photo.effectiveCategory
     val hasEngine = AppFeatures.HAS_RECOGNITION_ENGINE
-    val showsCorrected = hasEngine && shownCategory != photo.machineCategory
+    // 只要用户手动点过分类（包括点成和模型相同的类别）就算自定义分组
+    val showsCorrected = hasEngine && (pendingCategory != null || photo.userLabel != null)
 
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -427,9 +428,10 @@ private fun PhotoPageInfo(
                 label = category.label,
                 selected = selected,
                 onClick = {
-                    // 点模型原本的类别 = 认同模型 / 撤销校正
+                    // 点击分类始终记为自定义分组（即使与模型类别相同）；
+                    // 再次点击当前已自定义的同一分类时由 ViewModel 取消自定义
                     pendingCategory = category
-                    onSetLabel(photo.mediaId, if (category == photo.machineCategory) null else category)
+                    onSetLabel(photo.mediaId, category)
                 },
             )
         }
@@ -455,7 +457,7 @@ private fun PhotoPageInfo(
     if (showsCorrected) {
         Spacer(Modifier.height(6.dp))
         Text(
-            "已记为人工校正；点模型原本的类别可撤销。",
+            "已记为自定义分组；再次点击当前分组可恢复默认。",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.primary,
         )
