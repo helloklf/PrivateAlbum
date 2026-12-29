@@ -421,6 +421,8 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
                 failed > 0 -> "已保存 $ok 项到隐私相册，$failed 项失败"
                 else -> "已保存 $ok 项到隐私相册"
             }
+            // 与隐藏照片一致：新保存进隐私相册的内容在云盘可用时自动后台上传
+            if (ok > 0) autoUploadAfterHide()
             onResult(ok, failed, message)
         }
     }

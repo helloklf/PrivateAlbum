@@ -2385,7 +2385,8 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                 var retryTick by remember(cf.fileId) { mutableStateOf(0) }
                 LaunchedEffect(cf.fileId, retryTick, localMatch?.mediaId, streamFailed) {
                     loadState = 0
-                    if (!streamFailed) streamUrl = null
+                    // 本地已有下载副本时一律不走在线直链；只有云端独有的视频才取 CDN 地址
+                    streamUrl = null
                     if (isVideo && localMatch == null) {
                         if (streamFailed) {
                             // 在线播放失败，降级为下载到本地临时文件再播放
@@ -2711,60 +2712,21 @@ private fun PrivateVideoPlayer(
     modifier: Modifier = Modifier,
     onPlaybackError: () -> Unit = {},
 ) {
-    val context = LocalContext.current
-    Box(
-        modifier = modifier
-            .clip(RoundedCornerShape(14.dp))
-            .background(Color.Black),
-        contentAlignment = Alignment.Center,
-    ) {
-        when {
-            loading || (file == null && url == null && !failed) -> {
-                if (placeholder != null && placeholder.length() > 0) {
-                    AsyncImage(
-                        model = ImageRequest.Builder(context).data(placeholder).build(),
-                        contentDescription = null,
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier.fillMaxSize(),
-                    )
-                }
-                CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
-            }
-            failed || (file == null && url == null) -> {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text("视频加载失败", color = Color.White, style = MaterialTheme.typography.bodySmall)
-                    TextButton(onClick = onRetry) { Text("重试", color = Color.White) }
-                }
-            }
-            else -> AndroidView(
-                factory = { ctx ->
-                    VideoView(ctx).apply {
-                        val controller = MediaController(ctx)
-                        setMediaController(controller)
-                        controller.setAnchorView(this)
-                        if (url != null) {
-                            setVideoURI(
-                                Uri.parse(url),
-                                mapOf("User-Agent" to Cloud139Client.DESKTOP_UA),
-                            )
-                        } else if (file != null) {
-                            setVideoPath(file.absolutePath)
-                        }
-                        setOnPreparedListener { mp ->
-                            mp.isLooping = false
-                            start()
-                        }
-                        setOnErrorListener { _, _, _ ->
-                            onPlaybackError()
-                            true
-                        }
-                    }
-                },
-                modifier = Modifier.fillMaxSize(),
-                onRelease = { it.stopPlayback() },
-            )
-        }
+    // 本地文件优先（已下载到隐私相册的视频直接播本地，不走 CDN）
+    val input = when {
+        file != null -> VideoInput.Local(file)
+        url != null -> VideoInput.Remote(url, mapOf("User-Agent" to Cloud139Client.DESKTOP_UA))
+        else -> null
     }
+    UnifiedVideoPlayer(
+        input = input,
+        modifier = modifier,
+        placeholder = placeholder,
+        loading = loading,
+        failed = failed || (!loading && input == null),
+        onRetry = onRetry,
+        onPlaybackError = onPlaybackError,
+    )
 }
 
 @Composable

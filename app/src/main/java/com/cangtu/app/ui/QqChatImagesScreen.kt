@@ -1060,10 +1060,11 @@ private fun QqChatVideoPage(
     var videoFile by remember(item.path) { mutableStateOf<File?>(null) }
     var loading by remember(item.path) { mutableStateOf(true) }
     var failed by remember(item.path) { mutableStateOf(false) }
+    var retryTick by remember(item.path) { mutableStateOf(0) }
     var confirmDelete by remember(item.path) { mutableStateOf(false) }
     var deleting by remember(item.path) { mutableStateOf(false) }
 
-    LaunchedEffect(item.path) {
+    LaunchedEffect(item.path, retryTick) {
         loading = true
         failed = false
         val file = withContext(Dispatchers.IO) { runCatching { loader.prepareVideo(item) }.getOrNull() }
@@ -1083,40 +1084,16 @@ private fun QqChatVideoPage(
             .padding(horizontal = 20.dp)
             .padding(bottom = 14.dp),
     ) {
-        Box(
+        UnifiedVideoPlayer(
+            input = videoFile?.let { VideoInput.Local(it) },
             modifier = Modifier
                 .fillMaxWidth()
-                .weight(1f)
-                .clip(RoundedCornerShape(14.dp))
-                .background(Color.Black),
-            contentAlignment = Alignment.Center,
-        ) {
-            val file = videoFile
-            when {
-                loading -> CircularProgressIndicator()
-                failed || file == null -> Text(
-                    "无法播放该视频",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = Color.White,
-                )
-                else -> AndroidView(
-                    factory = { ctx ->
-                        VideoView(ctx).apply {
-                            val controller = MediaController(ctx)
-                            setMediaController(controller)
-                            controller.setAnchorView(this)
-                            setVideoPath(file.absolutePath)
-                            setOnPreparedListener { mp ->
-                                mp.isLooping = false
-                                start()
-                            }
-                        }
-                    },
-                    modifier = Modifier.fillMaxSize(),
-                    onRelease = { it.stopPlayback() },
-                )
-            }
-        }
+                .weight(1f),
+            placeholder = loader.cached(item.path),
+            loading = loading,
+            failed = failed || (!loading && videoFile == null),
+            onRetry = { retryTick++ },
+        )
         Spacer(Modifier.height(8.dp))
         Text(
             item.name,
