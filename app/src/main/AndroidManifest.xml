@@ -9,8 +9,9 @@
     <!-- 云备份前请求加入后台运行白名单（忽略电池优化） -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
-    <!-- Android 13+ 读取图片 -->
+    <!-- Android 13+ 读取图片与视频 -->
     <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_MEDIA_VIDEO" />
     <!-- Android 14+ 部分照片访问（用户只选部分照片时） -->
     <uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED" />
     <!-- Android 12 及以下 -->

@@ -14,8 +14,8 @@ android {
         // 只支持 Android 11（API 30）及以上，系统回收站、分区存储等能力可直接使用
         minSdk = 30
         targetSdk = 35
-        versionCode = 15
-        versionName = "1.5.0"
+        versionCode = 16
+        versionName = "1.6.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")

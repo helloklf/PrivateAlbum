@@ -7,7 +7,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
     entities = [PhotoEntity::class, HiddenPhotoEntity::class, CloudBackupEntity::class, PhotoGroupEntity::class, PhotoGroupItemEntity::class],
-    version = 16,
+    version = 17,
     exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -72,6 +72,14 @@ abstract class AppDatabase : RoomDatabase() {
                     "CREATE TABLE IF NOT EXISTS `photo_group_items` (" +
                         "`mediaId` INTEGER NOT NULL, `groupId` INTEGER NOT NULL, PRIMARY KEY(`mediaId`))",
                 )
+            }
+        }
+
+        /** v16 -> v17：照片表增加视频标记与视频时长（视频混排展示，不参与图片分类） */
+        val MIGRATION_16_17 = object : Migration(16, 17) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `photos` ADD COLUMN `isVideo` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `photos` ADD COLUMN `durationMs` INTEGER NOT NULL DEFAULT 0")
             }
         }
     }

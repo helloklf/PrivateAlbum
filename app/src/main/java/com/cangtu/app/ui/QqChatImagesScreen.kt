@@ -1,13 +1,16 @@
 package com.cangtu.app.ui
 
 import android.graphics.Bitmap
+import android.widget.MediaController
 import android.widget.Toast
+import android.widget.VideoView
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -50,6 +53,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilledTonalIconButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
@@ -68,6 +72,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -87,6 +92,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.FileProvider
 import com.cangtu.app.data.ChatImageSource
 import com.cangtu.app.data.QqChatImage
@@ -106,13 +112,14 @@ private enum class QqSort(val label: String, val defaultDescending: Boolean) {
     SIZE("文件大小", true),
 }
 
-/** 形状筛选：长图 = 高/宽 ≥ 4:3；宽图 = 宽/高 ≥ 4:3；方形 = 宽高相等；其它 = 其余 */
+/** 形状筛选：长图 = 高/宽 ≥ 4:3；宽图 = 宽/高 ≥ 4:3；方图 = 宽高相等；其它 = 其余；视频 = 仅视频 */
 private enum class ShapeFilter(val label: String) {
     ALL("全部"),
     TALL("长图"),
     WIDE("宽图"),
-    SQUARE("方形"),
+    SQUARE("方图"),
     OTHER("其它"),
+    VIDEO("视频"),
 }
 
 /** 文件大小筛选 */
@@ -128,16 +135,20 @@ private const val SIZE_KB = 1024L
 private const val SIZE_MB = 1024L * 1024L
 
 private fun matchesShape(item: QqChatImage, filter: ShapeFilter): Boolean {
-    if (filter == ShapeFilter.ALL) return true
+    // 「全部」只显示图片（视频通过单独的「视频」标签查看）
+    if (filter == ShapeFilter.ALL) return !item.isVideo
+    if (filter == ShapeFilter.VIDEO) return item.isVideo
+    if (item.isVideo) return false
     val w = item.width.toLong()
     val h = item.height.toLong()
     if (w <= 0 || h <= 0) return filter == ShapeFilter.OTHER
     return when (filter) {
-        ShapeFilter.ALL -> true
+        ShapeFilter.ALL -> false
         ShapeFilter.SQUARE -> w == h
         ShapeFilter.TALL -> h * 3 >= w * 4
         ShapeFilter.WIDE -> w * 3 >= h * 4
         ShapeFilter.OTHER -> w != h && h * 3 < w * 4 && w * 3 < h * 4
+        ShapeFilter.VIDEO -> false
     }
 }
 
@@ -149,7 +160,7 @@ private fun matchesSize(item: QqChatImage, filter: SizeFilter): Boolean = when (
     SizeFilter.HUGE -> item.size >= 5 * SIZE_MB
 }
 
-/** 聊天图片查看页（需要 root）：支持 QQ / 微信聊天图片，网格浏览、混淆识别/解混淆、排序、多选保存/删除 */
+/** 聊天图片查看页（需要 root）：支持 QQ / 微信 / 公众号 / Telegram 聊天图片与视频，网格浏览、混淆识别/解混淆、排序、多选保存/删除 */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun QqChatImagesScreen(
@@ -160,6 +171,7 @@ fun QqChatImagesScreen(
     val scope = rememberCoroutineScope()
     val loader = remember { QqChatImageLoader.get(context.applicationContext, source) }
     val gridState = rememberLazyGridState()
+    val isTelegram = source == ChatImageSource.TELEGRAM
 
     // 标记本页面是否已经扫描过：旋转屏幕时 rememberSaveable 保留，直接复用快照；
     // 退出后重新进入会重新扫描目录，检查文件列表变化。
@@ -169,6 +181,8 @@ fun QqChatImagesScreen(
     }
     var error by remember { mutableStateOf<String?>(null) }
     var viewingPath by rememberSaveable { mutableStateOf<String?>(null) }
+    // Telegram 视频播放路径（点视频格子进入视频查看器）
+    var playingPath by rememberSaveable { mutableStateOf<String?>(null) }
     var selectedPaths by remember { mutableStateOf(emptySet<String>()) }
     // 已保存哈希集合：进入页面一次性查询，列表格子直接内存判断
     var savedHashes by remember { mutableStateOf(emptySet<String>()) }
@@ -215,6 +229,10 @@ fun QqChatImagesScreen(
         }
         if (sortDescending) sorted.asReversed() else sorted
     }
+    // 图片查看器与视频查看器各自只接收同类型条目，避免在“全部”里左右滑动串到另一种媒体
+    val imageViewerList = remember(sortedImages) { sortedImages.filter { !it.isVideo } }
+    val videoViewerList = remember(sortedImages) { sortedImages.filter { it.isVideo } }
+    val pageTitle = if (shapeFilter == ShapeFilter.VIDEO) "Telegram聊天视频" else source.title
     val inSelection = selectedPaths.isNotEmpty()
 
     LaunchedEffect(Unit) {
@@ -232,12 +250,13 @@ fun QqChatImagesScreen(
         images = list
         if (list.isEmpty()) {
             error = "没有找到 ${source.title}\n目录：${source.rootDir}\n\n" +
-                "请确认手机已 root，且聊天目录下有图片。"
+                "请确认手机已 root，且聊天目录下有${if (isTelegram) "图片或视频" else "图片"}。"
         }
     }
 
     BackHandler(enabled = true) {
         when {
+            playingPath != null -> playingPath = null
             viewingPath != null -> viewingPath = null
             inSelection -> selectedPaths = emptySet()
             else -> onBack()
@@ -245,12 +264,12 @@ fun QqChatImagesScreen(
     }
 
     fun selectAll() {
-        val all = sortedImages.map { it.path }.toSet()
+        val all = sortedImages.filter { !it.isVideo }.map { it.path }.toSet()
         selectedPaths = if (selectedPaths.size >= all.size && all.isNotEmpty()) emptySet() else all
     }
 
     fun invertSelection() {
-        selectedPaths = sortedImages.map { it.path }.toSet() - selectedPaths
+        selectedPaths = sortedImages.filter { !it.isVideo }.map { it.path }.toSet() - selectedPaths
     }
 
     fun saveSelected(thenClear: Boolean) {
@@ -322,18 +341,17 @@ fun QqChatImagesScreen(
                     title = {
                         Column {
                             Text(
-                                if (inSelection) "已选 ${selectedPaths.size} 张" else source.title,
+                                if (inSelection) "已选 ${selectedPaths.size} 张" else pageTitle,
                                 style = MaterialTheme.typography.titleLarge,
                                 fontWeight = FontWeight.Bold,
                             )
                             val imgCount = images?.size
+                            // 顶部统一显示图片+视频合计，不随筛选条件或标签切换变化
                             val subtitle = when {
                                 inSelection -> "点按照片继续选择 · 点左上角取消"
-                                imgCount == null -> "正在扫描${source.title}…"
-                                imgCount == 0 -> "未找到图片"
-                                shapeFilter != ShapeFilter.ALL || sizeFilter != SizeFilter.ALL ->
-                                    "筛选 ${filteredImages.size} / 共 $imgCount 张"
-                                else -> "共 $imgCount 张"
+                                imgCount == null -> "正在扫描${pageTitle}…"
+                                imgCount == 0 -> if (isTelegram) "未找到图片或视频" else "未找到图片"
+                                else -> "共 $imgCount 项"
                             }
                             Text(
                                 subtitle,
@@ -347,6 +365,7 @@ fun QqChatImagesScreen(
                     navigationIcon = {
                         IconButton(onClick = {
                             when {
+                                playingPath != null -> playingPath = null
                                 viewingPath != null -> viewingPath = null
                                 inSelection -> selectedPaths = emptySet()
                                 else -> onBack()
@@ -414,7 +433,7 @@ fun QqChatImagesScreen(
                 if (inSelection) {
                     SelectionBarShell(
                         count = selectedPaths.size,
-                        totalInView = sortedImages.size,
+                        totalInView = sortedImages.count { !it.isVideo },
                         onSelectAll = { selectAll() },
                         onInvert = { invertSelection() },
                     ) {
@@ -436,120 +455,164 @@ fun QqChatImagesScreen(
                 }
             },
         ) { padding ->
-            val list = images
-            when {
-                list == null -> Box(
-                    Modifier.fillMaxSize().padding(padding),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    CircularProgressIndicator()
-                }
-                list.isEmpty() -> Box(
-                    Modifier.fillMaxSize().padding(padding).padding(horizontal = 32.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = error ?: "没有找到 ${source.title}",
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        style = MaterialTheme.typography.bodyMedium,
-                        textAlign = TextAlign.Center,
-                    )
-                }
-                else -> Column(Modifier.fillMaxSize().padding(padding)) {
-                    // 形状筛选标签 + 右侧排序按钮（与首页/隐私相册分组栏布局一致）
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+            Column(Modifier.fillMaxSize().padding(padding)) {
+                val list = images
+                when {
+                    list == null -> Box(
+                        Modifier.fillMaxWidth().weight(1f),
+                        contentAlignment = Alignment.Center,
                     ) {
-                        Row(
-                            modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(2.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            ShapeFilter.entries.forEach { filter ->
-                                QqFilterPill(
-                                    label = filter.label,
-                                    selected = shapeFilter == filter,
-                                    onClick = {
-                                        shapeName = filter.name
-                                        selectedPaths = emptySet()
-                                    },
-                                )
-                            }
-                        }
-                        VerticalDivider(
-                            modifier = Modifier.height(18.dp),
-                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
-                        )
-                        SortMenuButton(
-                            label = sort.label,
-                            descending = sortDescending,
-                            options = QqSort.entries.map { SortOption(it.name, it.label, it == sort) },
-                            onSelectOption = { key ->
-                                val picked = QqSort.entries.firstOrNull { it.name == key }
-                                if (picked != null && picked != sort) {
-                                    sortName = picked.name
-                                    sortDescending = picked.defaultDescending
-                                    qqPrefs.edit()
-                                        .putString("sort_name", picked.name)
-                                        .putBoolean("sort_desc", picked.defaultDescending)
-                                        .apply()
-                                }
-                            },
-                            onDescendingChange = {
-                                sortDescending = it
-                                qqPrefs.edit().putBoolean("sort_desc", it).apply()
-                            },
+                        CircularProgressIndicator()
+                    }
+                    list.isEmpty() -> Box(
+                        Modifier.fillMaxWidth().weight(1f).padding(horizontal = 32.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = error ?: "没有找到 ${source.title}",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodyMedium,
+                            textAlign = TextAlign.Center,
                         )
                     }
-                    if (sortedImages.isEmpty()) {
-                        Box(
-                            Modifier.fillMaxWidth().weight(1f),
-                            contentAlignment = Alignment.Center,
+                    else -> Column(Modifier.fillMaxWidth().weight(1f)) {
+                        val videoPaths = remember(sortedImages) {
+                            sortedImages.filter { it.isVideo }.mapTo(HashSet()) { it.path }
+                        }
+                        // 形状筛选标签 + 右侧排序按钮；Telegram 的「视频」标签与图片分辨率筛选之间用竖线分隔
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(start = 4.dp, end = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Text(
-                                "当前筛选条件下没有图片",
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                style = MaterialTheme.typography.bodyMedium,
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Row(
+                                    modifier = Modifier.weight(1f, fill = false).horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    ShapeFilter.entries
+                                        .filter { it != ShapeFilter.VIDEO }
+                                        .forEach { filter ->
+                                            QqFilterPill(
+                                                label = filter.label,
+                                                selected = shapeFilter == filter,
+                                                onClick = {
+                                                    shapeName = filter.name
+                                                    selectedPaths = emptySet()
+                                                },
+                                            )
+                                        }
+                                }
+                                if (isTelegram) {
+                                    VerticalDivider(
+                                        modifier = Modifier.height(18.dp).padding(horizontal = 3.dp),
+                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
+                                    )
+                                    QqFilterPill(
+                                        label = ShapeFilter.VIDEO.label,
+                                        selected = shapeFilter == ShapeFilter.VIDEO,
+                                        onClick = {
+                                            shapeName = ShapeFilter.VIDEO.name
+                                            selectedPaths = emptySet()
+                                        },
+                                    )
+                                }
+                            }
+                            VerticalDivider(
+                                modifier = Modifier.height(18.dp),
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
+                            )
+                            SortMenuButton(
+                                label = sort.label,
+                                descending = sortDescending,
+                                options = QqSort.entries.map { SortOption(it.name, it.label, it == sort) },
+                                onSelectOption = { key ->
+                                    val picked = QqSort.entries.firstOrNull { it.name == key }
+                                    if (picked != null && picked != sort) {
+                                        sortName = picked.name
+                                        sortDescending = picked.defaultDescending
+                                        qqPrefs.edit()
+                                            .putString("sort_name", picked.name)
+                                            .putBoolean("sort_desc", picked.defaultDescending)
+                                            .apply()
+                                    }
+                                },
+                                onDescendingChange = {
+                                    sortDescending = it
+                                    qqPrefs.edit().putBoolean("sort_desc", it).apply()
+                                },
                             )
                         }
-                    } else {
-                        LazyVerticalGrid(
-                            columns = GridCells.Adaptive(minSize = 112.dp),
-                            state = gridState,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .weight(1f)
-                                .gridDragSelect(
-                                    gridState = gridState,
-                                    currentKeys = sortedImages.map { it.path },
-                                    selected = selectedPaths,
-                                    onSelectedChange = { selectedPaths = it },
-                                ),
-                            contentPadding = PaddingValues(4.dp),
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            items(sortedImages, key = { it.path }) { item ->
-                                QqChatCell(
-                                    item = item,
-                                    loader = loader,
-                                    selectionMode = inSelection,
-                                    selected = item.path in selectedPaths,
-                                    saved = savedHashes.contains(QqChatManager.savedHash(item)),
-                                    onClick = {
-                                        if (inSelection) {
-                                            selectedPaths = if (item.path in selectedPaths) {
-                                                selectedPaths - item.path
-                                            } else {
-                                                selectedPaths + item.path
-                                            }
-                                        } else {
-                                            viewingPath = item.path
+                        if (sortedImages.isEmpty()) {
+                            Box(
+                                Modifier.fillMaxWidth().weight(1f),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    "当前筛选条件下没有${
+                                        when {
+                                            shapeFilter == ShapeFilter.VIDEO -> "视频"
+                                            isTelegram -> "内容"
+                                            else -> "图片"
                                         }
-                                    },
-                                    onLongClick = { selectedPaths = selectedPaths + item.path },
+                                    }",
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    style = MaterialTheme.typography.bodyMedium,
                                 )
+                            }
+                        } else {
+                            LazyVerticalGrid(
+                                columns = GridCells.Adaptive(minSize = 112.dp),
+                                state = gridState,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .weight(1f)
+                                    .gridDragSelect(
+                                        gridState = gridState,
+                                        currentKeys = sortedImages.map { it.path },
+                                        selected = selectedPaths,
+                                        onSelectedChange = { selectedPaths = it - videoPaths },
+                                    ),
+                                contentPadding = PaddingValues(4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                items(sortedImages, key = { it.path }) { item ->
+                                    QqChatCell(
+                                        item = item,
+                                        loader = loader,
+                                        selectionMode = inSelection,
+                                        selected = item.path in selectedPaths,
+                                        saved = !item.isVideo && savedHashes.contains(QqChatManager.savedHash(item)),
+                                        onClick = {
+                                            if (inSelection) {
+                                                if (item.isVideo) {
+                                                    Toast.makeText(context, "视频暂不支持多选", Toast.LENGTH_SHORT).show()
+                                                } else {
+                                                    selectedPaths = if (item.path in selectedPaths) {
+                                                        selectedPaths - item.path
+                                                    } else {
+                                                        selectedPaths + item.path
+                                                    }
+                                                }
+                                            } else if (item.isVideo) {
+                                                playingPath = item.path
+                                            } else {
+                                                viewingPath = item.path
+                                            }
+                                        },
+                                        onLongClick = {
+                                            if (item.isVideo) {
+                                                Toast.makeText(context, "视频暂不支持多选", Toast.LENGTH_SHORT).show()
+                                            } else {
+                                                selectedPaths = selectedPaths + item.path
+                                            }
+                                        },
+                                    )
+                                }
                             }
                         }
                     }
@@ -578,9 +641,9 @@ fun QqChatImagesScreen(
             }
         }
 
-        viewingPath?.let { path -> sortedImages.firstOrNull { it.path == path } }?.let { item ->
+        viewingPath?.let { path -> imageViewerList.firstOrNull { it.path == path } }?.let { item ->
             QqChatImageViewer(
-                images = sortedImages,
+                images = imageViewerList,
                 initialPath = item.path,
                 loader = loader,
                 source = source,
@@ -591,6 +654,21 @@ fun QqChatImagesScreen(
                     images = images?.filterNot { it.path == deleted.path }
                     selectedPaths = selectedPaths - deleted.path
                     viewingPath = null
+                },
+            )
+        }
+
+        playingPath?.let { path -> videoViewerList.firstOrNull { it.path == path } }?.let { item ->
+            QqChatVideoViewer(
+                images = videoViewerList,
+                initialPath = item.path,
+                loader = loader,
+                source = source,
+                onCurrentChange = { playingPath = it.path },
+                onClose = { playingPath = null },
+                onDeleted = { deleted ->
+                    images = images?.filterNot { it.path == deleted.path }
+                    playingPath = null
                 },
             )
         }
@@ -722,14 +800,14 @@ private fun QqChatCell(
     onLongClick: () -> Unit,
 ) {
     var bitmap by remember(item.path) { mutableStateOf(loader.cached(item.path)) }
-    var obfuscated by remember(item.path) { mutableStateOf(loader.isObfuscated(item.path) == true) }
+    var obfuscated by remember(item.path) { mutableStateOf(loader.isObfuscated(item) == true) }
     var failed by remember(item.path) { mutableStateOf(false) }
     LaunchedEffect(item.path) {
         if (bitmap == null) {
             val bmp = loader.loadThumb(item)
             if (bmp != null) bitmap = bmp else failed = true
         }
-        obfuscated = loader.isObfuscated(item.path) == true
+        obfuscated = loader.isObfuscated(item) == true
     }
     Box(
         modifier = Modifier
@@ -757,14 +835,17 @@ private fun QqChatCell(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-        if (obfuscated) {
+        if (item.isVideo) {
+            // Telegram 视频格子：显示播放角标（不显示混淆/已保存角标）
+            VideoPlayBadge(modifier = Modifier.align(Alignment.Center))
+        } else if (obfuscated) {
             ObfuscatedBadge(
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .padding(4.dp),
             )
         }
-        if (saved) {
+        if (saved && !item.isVideo) {
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
@@ -816,6 +897,234 @@ private fun QqChatCell(
     }
 }
 
+/** Telegram 视频查看器：顶部滑块下方是横向分页的视频播放页，支持左右滑动切换视频 */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun QqChatVideoViewer(
+    images: List<QqChatImage>,
+    initialPath: String,
+    loader: QqChatImageLoader,
+    source: ChatImageSource,
+    onCurrentChange: (QqChatImage) -> Unit,
+    onClose: () -> Unit,
+    onDeleted: (QqChatImage) -> Unit,
+) {
+    val configuration = LocalConfiguration.current
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val initialPage = remember(initialPath, images) {
+        images.indexOfFirst { it.path == initialPath }.coerceAtLeast(0)
+    }
+    val pagerState = rememberPagerState(initialPage = initialPage) { images.size }
+    val pagerFling = PagerDefaults.flingBehavior(
+        state = pagerState,
+        pagerSnapDistance = PagerSnapDistance.atMost(1),
+    )
+    LaunchedEffect(pagerState, images) {
+        snapshotFlow { pagerState.settledPage }.collect { page ->
+            images.getOrNull(page)?.let(onCurrentChange)
+        }
+    }
+    ModalBottomSheet(
+        onDismissRequest = onClose,
+        sheetState = sheetState,
+        sheetMaxWidth = configuration.screenWidthDp.dp,
+        dragHandle = {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .blockSheetSwipe()
+                    .padding(top = 6.dp, bottom = 4.dp),
+            ) {
+                Text(
+                    "视频",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.align(Alignment.CenterStart).padding(start = 20.dp),
+                )
+                if (images.size > 1) {
+                    Text(
+                        "${pagerState.currentPage + 1} / ${images.size}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.align(Alignment.CenterEnd).padding(end = 20.dp),
+                    )
+                }
+            }
+        },
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .fillMaxHeight(0.90f)
+                .blockSheetSwipe(),
+        ) {
+            HorizontalPager(
+                state = pagerState,
+                flingBehavior = pagerFling,
+                modifier = Modifier.fillMaxSize(),
+                pageSpacing = 16.dp,
+            ) { page ->
+                val item = images.getOrNull(page) ?: return@HorizontalPager
+                QqChatVideoPage(
+                    item = item,
+                    loader = loader,
+                    source = source,
+                    onDeleted = onDeleted,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun QqChatVideoPage(
+    item: QqChatImage,
+    loader: QqChatImageLoader,
+    source: ChatImageSource,
+    onDeleted: (QqChatImage) -> Unit,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var videoFile by remember(item.path) { mutableStateOf<File?>(null) }
+    var loading by remember(item.path) { mutableStateOf(true) }
+    var failed by remember(item.path) { mutableStateOf(false) }
+    var confirmDelete by remember(item.path) { mutableStateOf(false) }
+    var deleting by remember(item.path) { mutableStateOf(false) }
+
+    LaunchedEffect(item.path) {
+        loading = true
+        failed = false
+        val file = withContext(Dispatchers.IO) { runCatching { loader.prepareVideo(item) }.getOrNull() }
+        videoFile = file
+        failed = file == null
+        loading = false
+    }
+    DisposableEffect(item.path) {
+        onDispose {
+            runCatching { videoFile?.delete() }
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 20.dp)
+            .padding(bottom = 14.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .clip(RoundedCornerShape(14.dp))
+                .background(Color.Black),
+            contentAlignment = Alignment.Center,
+        ) {
+            val file = videoFile
+            when {
+                loading -> CircularProgressIndicator()
+                failed || file == null -> Text(
+                    "无法播放该视频",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = Color.White,
+                )
+                else -> AndroidView(
+                    factory = { ctx ->
+                        VideoView(ctx).apply {
+                            val controller = MediaController(ctx)
+                            setMediaController(controller)
+                            controller.setAnchorView(this)
+                            setVideoPath(file.absolutePath)
+                            setOnPreparedListener { mp ->
+                                mp.isLooping = false
+                                start()
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxSize(),
+                    onRelease = { it.stopPlayback() },
+                )
+            }
+        }
+        Spacer(Modifier.height(8.dp))
+        Text(
+            item.name,
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Spacer(Modifier.height(4.dp))
+        Text(
+            "大小：${formatQqSize(item.size)} · 修改时间：${formatQqTime(item.modifiedMs)}",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Text(
+            "位置：${item.path}",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 3,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Spacer(Modifier.height(8.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Spacer(Modifier.weight(1f))
+            TextButton(
+                onClick = { confirmDelete = true },
+                enabled = !deleting,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                colors = androidx.compose.material3.ButtonDefaults.textButtonColors(
+                    contentColor = MaterialTheme.colorScheme.error,
+                ),
+                modifier = Modifier.height(36.dp),
+            ) {
+                Icon(Icons.Filled.Delete, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(4.dp))
+                Text(if (deleting) "删除中…" else "删除", style = MaterialTheme.typography.labelLarge)
+            }
+        }
+    }
+
+    if (confirmDelete) {
+        AlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            title = { Text("删除这段${source.shortName}视频？") },
+            text = { Text("将从${source.shortName}的聊天视频缓存目录永久删除该文件，聊天记录里对应视频可能无法再查看，且无法恢复。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmDelete = false
+                    if (deleting) return@TextButton
+                    deleting = true
+                    scope.launch {
+                        val deleted = withContext(Dispatchers.IO) {
+                            QqChatManager.deleteFiles(listOf(item.path))
+                        }
+                        deleting = false
+                        if (item.path in deleted) {
+                            loader.evict(item.path)
+                            runCatching { videoFile?.delete() }
+                            videoFile = null
+                            Toast.makeText(context, "已删除", Toast.LENGTH_SHORT).show()
+                            onDeleted(item)
+                        } else {
+                            Toast.makeText(context, "删除失败", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }) {
+                    Text("删除", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDelete = false }) { Text("取消") }
+            },
+        )
+    }
+}
+
 private data class QqDetailImageState(
     val loading: Boolean = true,
     val bitmap: Bitmap? = null,
@@ -863,7 +1172,7 @@ private fun QqChatImageViewer(
         states[item.path] = QqDetailImageState(loading = true)
         scope.launch {
             val bmp = withContext(Dispatchers.IO) { loader.loadFull(item) }
-            val recognized = loader.isObfuscated(item.path) == true
+            val recognized = loader.isObfuscated(item) == true
             states[item.path] = QqDetailImageState(
                 loading = false,
                 bitmap = bmp,

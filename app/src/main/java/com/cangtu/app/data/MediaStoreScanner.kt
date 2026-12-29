@@ -24,13 +24,22 @@ data class MediaItem(
     val longitude: Double? = null,
     /** 媒体库索引的 ISO 感光度；0 表示没有 */
     val iso: Int = 0,
+    /** 是否为视频（视频 id 用负数编码，避免与图片表的 _ID 冲突） */
+    val isVideo: Boolean = false,
+    /** 视频时长（毫秒）；图片为 0 */
+    val durationMs: Long = 0,
 ) {
     /** 是否像相机原片：带拍摄时间、ISO 或 GPS 位置（混淆工具输出会抹掉这些元数据） */
     val looksLikeCameraOriginal: Boolean
         get() = dateTaken > 0L || iso > 0 || (
             latitude != null && longitude != null && !(latitude == 0.0 && longitude == 0.0)
             )
-    val signature: String get() = "$dateModified:$size:${width}x$height"
+    val signature: String
+        get() = if (isVideo) {
+            "$dateModified:$size:${width}x$height:v:$durationMs"
+        } else {
+            "$dateModified:$size:${width}x$height"
+        }
 
     /** 从文件名 / 相册名 / 分辨率看像手机截图（含微信、微博、QQ 转存后重新压缩过的截图） */
     fun isScreenshotLike(screenWidth: Int, screenHeight: Int): Boolean {
@@ -137,6 +146,82 @@ object MediaStoreScanner {
                     latitude = if (latCol >= 0 && !c.isNull(latCol)) c.getDouble(latCol) else null,
                     longitude = if (lonCol >= 0 && !c.isNull(lonCol)) c.getDouble(lonCol) else null,
                     iso = if (isoCol >= 0 && !c.isNull(isoCol)) c.getInt(isoCol) else 0,
+                )
+            }
+        }
+        return result
+    }
+
+    /**
+     * 查询设备相册中的全部视频，按修改时间倒序。需要已获得视频读取权限。
+     * 视频的 mediaId 取负数（-videoId），与图片表的主键空间隔离，避免两种媒体 _ID 冲突。
+     */
+    fun queryVideos(context: Context): List<MediaItem> {
+        val projection = arrayOf(
+            MediaStore.Video.Media._ID,
+            MediaStore.Video.Media.DISPLAY_NAME,
+            MediaStore.Video.Media.DATE_MODIFIED,
+            MediaStore.Video.Media.DATE_TAKEN,
+            MediaStore.Video.Media.SIZE,
+            MediaStore.Video.Media.BUCKET_DISPLAY_NAME,
+            MediaStore.Video.Media.WIDTH,
+            MediaStore.Video.Media.HEIGHT,
+            MediaStore.Video.Media.DURATION,
+            MediaStore.Video.Media.DATA,
+            MediaStore.Video.Media.RELATIVE_PATH,
+        )
+        // 排除未完成写入的和已移入系统回收站的视频
+        val selectionParts = ArrayList<String>()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            selectionParts += "${MediaStore.MediaColumns.IS_PENDING} = 0"
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            selectionParts += "${MediaStore.MediaColumns.IS_TRASHED} = 0"
+        }
+        val selection = selectionParts.joinToString(" AND ").ifEmpty { null }
+
+        val result = ArrayList<MediaItem>()
+        context.contentResolver.query(
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+            projection,
+            selection,
+            null,
+            "${MediaStore.Video.Media.DATE_MODIFIED} DESC",
+        )?.use { c ->
+            val idCol = c.getColumnIndexOrThrow(MediaStore.Video.Media._ID)
+            val nameCol = c.getColumnIndexOrThrow(MediaStore.Video.Media.DISPLAY_NAME)
+            val modifiedCol = c.getColumnIndexOrThrow(MediaStore.Video.Media.DATE_MODIFIED)
+            val takenCol = c.getColumnIndex(MediaStore.Video.Media.DATE_TAKEN)
+            val sizeCol = c.getColumnIndexOrThrow(MediaStore.Video.Media.SIZE)
+            val bucketCol = c.getColumnIndex(MediaStore.Video.Media.BUCKET_DISPLAY_NAME)
+            val widthCol = c.getColumnIndex(MediaStore.Video.Media.WIDTH)
+            val heightCol = c.getColumnIndex(MediaStore.Video.Media.HEIGHT)
+            val durationCol = c.getColumnIndex(MediaStore.Video.Media.DURATION)
+            val dataCol = c.getColumnIndex(MediaStore.Video.Media.DATA)
+            val relPathCol = c.getColumnIndex(MediaStore.Video.Media.RELATIVE_PATH)
+
+            while (c.moveToNext()) {
+                val videoId = c.getLong(idCol)
+                val size = c.getLong(sizeCol)
+                if (videoId <= 0L || size <= 0L) continue
+                // 隐私相册目录里的视频同样不能被重新扫回主相册
+                if (relPathCol >= 0) {
+                    val rel = c.getString(relPathCol) ?: ""
+                    if (rel.split('/').any { it == ".PrivateAlbum" || it == "_.PrivateAlbum" }) continue
+                }
+                result += MediaItem(
+                    id = -videoId,
+                    uri = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, videoId),
+                    displayName = c.getString(nameCol) ?: "VID_$videoId",
+                    bucketName = if (bucketCol >= 0) c.getString(bucketCol) else null,
+                    dateModified = c.getLong(modifiedCol) * 1000L,
+                    dateTaken = if (takenCol >= 0) c.getLong(takenCol) else 0L,
+                    size = size,
+                    width = if (widthCol >= 0) c.getInt(widthCol) else 0,
+                    height = if (heightCol >= 0) c.getInt(heightCol) else 0,
+                    dataPath = if (dataCol >= 0) c.getString(dataCol) else null,
+                    isVideo = true,
+                    durationMs = if (durationCol >= 0 && !c.isNull(durationCol)) c.getLong(durationCol) else 0L,
                 )
             }
         }

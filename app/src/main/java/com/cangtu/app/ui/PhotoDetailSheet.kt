@@ -6,7 +6,9 @@ import android.net.Uri
 import android.os.Build
 import android.provider.MediaStore
 import android.widget.Toast
+import android.widget.VideoView
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -30,6 +32,7 @@ import androidx.compose.foundation.pager.PagerDefaults
 import androidx.compose.foundation.pager.PagerSnapDistance
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -47,6 +50,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -65,12 +69,17 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
@@ -83,6 +92,7 @@ import com.cangtu.app.data.ImageObfuscator
 import com.cangtu.app.data.PhotoCategory
 import com.cangtu.app.data.PhotoEntity
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -166,13 +176,24 @@ fun PhotoDetailSheet(
                         .padding(start = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    ObfuscateMenuButton(
-                        activeMode = activeMode,
-                        busy = busy,
-                        enabled = currentPhoto != null,
-                        onSelect = { mode -> currentPhoto?.let { selectObfuscate(it, mode) } },
-                        onShowOriginal = { currentKey?.let { preview.showOriginal(it) } },
-                    )
+                    // 视频没有混淆/分类概念，隐藏混淆按钮，仅显示「视频」标记
+                    if (currentPhoto != null && currentPhoto.isVideo) {
+                        Text(
+                            "视频",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(start = 8.dp, end = 2.dp),
+                        )
+                    } else {
+                        ObfuscateMenuButton(
+                            activeMode = activeMode,
+                            busy = busy,
+                            enabled = currentPhoto != null,
+                            onSelect = { mode -> currentPhoto?.let { selectObfuscate(it, mode) } },
+                            onShowOriginal = { currentKey?.let { preview.showOriginal(it) } },
+                        )
+                    }
                     if (currentPhoto != null && currentPhoto.width > 0 && currentPhoto.height > 0) {
                         Text(
                             "${currentPhoto.width} × ${currentPhoto.height}",
@@ -240,6 +261,7 @@ fun PhotoDetailSheet(
             // 扫描阶段已识别出混淆图（obfuscated 标记），打开详情时自动解混淆显示
             val autoKey = photo.mediaId.toString()
             LaunchedEffect(photoUri) {
+                if (photo.isVideo) return@LaunchedEffect
                 if (preview.hasAutoChecked(autoKey)) return@LaunchedEffect
                 preview.markAutoChecked(autoKey)
                 if (photo.obfuscated && preview.modeOf(autoKey) == null) {
@@ -257,7 +279,7 @@ fun PhotoDetailSheet(
                 ) {
                     val pageKey = photo.mediaId.toString()
                     val pageMode = preview.modeOf(pageKey)
-                    PhotoImageBox(
+                    PhotoMediaBox(
                         photo = photo,
                         context = context,
                         overrideFile = preview.transformedFile(pageKey),
@@ -296,7 +318,7 @@ fun PhotoDetailSheet(
                 ) {
                     val pageKey = photo.mediaId.toString()
                     val pageMode = preview.modeOf(pageKey)
-                    PhotoImageBox(
+                    PhotoMediaBox(
                         photo = photo,
                         context = context,
                         overrideFile = preview.transformedFile(pageKey),
@@ -319,6 +341,225 @@ fun PhotoDetailSheet(
                 }
             }
         }
+        }
+    }
+}
+
+@Composable
+private fun PhotoMediaBox(
+    photo: PhotoEntity,
+    context: Context,
+    modifier: Modifier,
+    overrideFile: File? = null,
+    overrideMode: ObfuscateMode? = null,
+) {
+    if (photo.isVideo) {
+        VideoPlayerBox(photo = photo, context = context, modifier = modifier)
+    } else {
+        PhotoImageBox(
+            photo = photo,
+            context = context,
+            overrideFile = overrideFile,
+            overrideMode = overrideMode,
+            modifier = modifier,
+        )
+    }
+}
+
+/**
+ * 视频详情播放器：先显示首帧缩略图 + 播放按钮，点击后才创建 VideoView 播放，避免翻页时多个视频同时解码。
+ * 控制条：中央播放/暂停 + 底部进度条与时间；离开页面自动停止播放。
+ */
+@Composable
+private fun VideoPlayerBox(
+    photo: PhotoEntity,
+    context: Context,
+    modifier: Modifier,
+) {
+    val uri = remember(photo.uri) { Uri.parse(photo.uri) }
+    var started by remember(photo.uri) { mutableStateOf(false) }
+    var playing by remember(photo.uri) { mutableStateOf(false) }
+    var durationMs by remember(photo.uri) { mutableStateOf(photo.durationMs) }
+    var positionMs by remember(photo.uri) { mutableStateOf(0L) }
+    var seeking by remember { mutableStateOf(false) }
+    var error by remember(photo.uri) { mutableStateOf<String?>(null) }
+    // 用普通数组持有 VideoView 引用，避免在 AndroidView factory 里写 Compose 状态
+    val videoHolder = remember(photo.uri) { arrayOfNulls<VideoView>(1) }
+    LaunchedEffect(started, playing, seeking) {
+        while (started && playing && !seeking) {
+            val vv = videoHolder[0]
+            if (vv != null && vv.isPlaying) {
+                positionMs = vv.currentPosition.toLong()
+            }
+            delay(200)
+        }
+    }
+    DisposableEffect(photo.uri) {
+        onDispose {
+            runCatching { videoHolder[0]?.stopPlayback() }
+            videoHolder[0] = null
+        }
+    }
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color.Black),
+    ) {
+        if (!started) {
+            // 首帧封面（MediaStore 视频缩略图）+ 中央播放按钮
+            AsyncImage(
+                model = ImageRequest.Builder(context)
+                    .data(MediaThumb(uri, 1400))
+                    .crossfade(false)
+                    .build(),
+                contentDescription = photo.displayName,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.fillMaxSize(),
+            )
+            Box(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .size(64.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.45f))
+                    .clickable { started = true },
+                contentAlignment = Alignment.Center,
+            ) {
+                VideoPlayPauseGlyph(playing = false, tint = Color.White, modifier = Modifier.size(28.dp))
+            }
+        } else {
+            AndroidView(
+                factory = { ctx ->
+                    VideoView(ctx).apply {
+                        setVideoURI(uri)
+                        setOnPreparedListener { mp ->
+                            if (mp.duration > 0) durationMs = mp.duration.toLong()
+                            mp.isLooping = false
+                            start()
+                            playing = true
+                        }
+                        setOnCompletionListener {
+                            playing = false
+                            positionMs = durationMs
+                        }
+                        setOnErrorListener { _, _, _ ->
+                            playing = false
+                            error = "视频无法播放"
+                            true
+                        }
+                        videoHolder[0] = this
+                    }
+                },
+                modifier = Modifier.fillMaxSize(),
+            )
+            val err = error
+            if (err != null) {
+                Text(
+                    err,
+                    color = Color.White,
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.align(Alignment.Center),
+                )
+            }
+            // 中央播放 / 暂停
+            Box(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .size(56.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.38f))
+                    .clickable {
+                        val vv = videoHolder[0] ?: return@clickable
+                        if (vv.isPlaying) {
+                            vv.pause()
+                            playing = false
+                        } else {
+                            if (durationMs > 0 && positionMs >= durationMs) {
+                                vv.seekTo(0)
+                                positionMs = 0L
+                            }
+                            vv.start()
+                            playing = true
+                        }
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                VideoPlayPauseGlyph(playing = playing, tint = Color.White, modifier = Modifier.size(24.dp))
+            }
+            // 底部进度条 + 时间
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .background(Color.Black.copy(alpha = 0.42f))
+                    .padding(horizontal = 10.dp, vertical = 2.dp),
+            ) {
+                Slider(
+                    value = positionMs.coerceIn(0L, durationMs.coerceAtLeast(1L)).toFloat(),
+                    onValueChange = {
+                        seeking = true
+                        positionMs = it.toLong()
+                    },
+                    onValueChangeFinished = {
+                        videoHolder[0]?.seekTo(positionMs.toInt())
+                        seeking = false
+                    },
+                    valueRange = 0f..durationMs.coerceAtLeast(1L).toFloat(),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        formatVideoDuration(positionMs),
+                        color = Color.White,
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                    Spacer(Modifier.weight(1f))
+                    Text(
+                        formatVideoDuration(durationMs),
+                        color = Color.White,
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** 播放器中央按钮的小图标：播放三角 / 暂停双竖条 */
+@Composable
+private fun VideoPlayPauseGlyph(
+    playing: Boolean,
+    tint: Color,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier) {
+        if (playing) {
+            val barWidth = size.width * 0.2f
+            val gap = size.width * 0.14f
+            val left = (size.width - barWidth * 2 - gap) / 2f
+            drawRoundRect(
+                color = tint,
+                topLeft = Offset(left, size.height * 0.12f),
+                size = androidx.compose.ui.geometry.Size(barWidth, size.height * 0.76f),
+                cornerRadius = androidx.compose.ui.geometry.CornerRadius(barWidth * 0.3f),
+            )
+            drawRoundRect(
+                color = tint,
+                topLeft = Offset(left + barWidth + gap, size.height * 0.12f),
+                size = androidx.compose.ui.geometry.Size(barWidth, size.height * 0.76f),
+                cornerRadius = androidx.compose.ui.geometry.CornerRadius(barWidth * 0.3f),
+            )
+        } else {
+            val triangle = Path().apply {
+                moveTo(size.width * 0.18f, 0f)
+                lineTo(size.width * 0.96f, size.height / 2f)
+                lineTo(size.width * 0.18f, size.height)
+                close()
+            }
+            drawPath(triangle, tint)
         }
     }
 }
@@ -374,6 +615,11 @@ private fun PhotoPageInfo(
     activeMode: ObfuscateMode? = null,
     transformedFile: File? = null,
 ) {
+    // 视频没有分类/判断依据，使用精简的信息与操作区
+    if (photo.isVideo) {
+        VideoPageInfo(photo, context, fullPath, onDelete)
+        return
+    }
     // 改标签先更新本地选中态，再异步写库：写库 + 整表刷新回来前界面就能立刻响应
     var pendingCategory by remember(photo.mediaId) { mutableStateOf<PhotoCategory?>(null) }
     LaunchedEffect(photo.mediaId, photo.effectiveCategory, pendingCategory) {
@@ -550,6 +796,77 @@ private fun PhotoPageInfo(
     }
 }
 
+/** 视频详情信息区：不显示图片分类/判断依据/设为壁纸，只保留基础信息、分享与删除 */
+@Composable
+private fun VideoPageInfo(
+    photo: PhotoEntity,
+    context: Context,
+    fullPath: String?,
+    onDelete: (PhotoEntity) -> Unit,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Surface(
+            shape = RoundedCornerShape(50),
+            color = MaterialTheme.colorScheme.primaryContainer,
+            contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+        ) {
+            Text(
+                "视频",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            )
+        }
+        Text(
+            "视频 · ${formatVideoDuration(photo.durationMs)}",
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.weight(1f),
+        )
+    }
+
+    Spacer(Modifier.height(10.dp))
+    Text(
+        "${photo.width}×${photo.height} · ${formatVideoDuration(photo.durationMs)} · ${formatSize(photo.size)} · ${formatDate(photo.dateModified)}",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+    Text(
+        "位置：${fullPath ?: photo.bucketName ?: photo.displayName}",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+
+    Spacer(Modifier.height(10.dp))
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        FilledTonalButton(
+            onClick = { sharePhoto(context, photo.uri, "video/*", "分享视频") },
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+            modifier = Modifier.height(36.dp),
+        ) {
+            Text("分享", style = MaterialTheme.typography.labelLarge)
+        }
+        Spacer(Modifier.weight(1f))
+        TextButton(
+            onClick = { onDelete(photo) },
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+            colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
+            modifier = Modifier.height(36.dp),
+        ) {
+            Icon(Icons.Filled.Delete, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(4.dp))
+            Text("删除", style = MaterialTheme.typography.labelLarge)
+        }
+    }
+}
+
 /** 详情里的小号分类标签：内边距更紧凑，5 个分类尽量一行放完 */
 @Composable
 private fun CompactCategoryChip(
@@ -592,16 +909,21 @@ private fun CompactCategoryChip(
     }
 }
 
-/** 调起系统分享面板 */
-internal fun sharePhoto(context: Context, uriString: String) {
+/** 调起系统分享面板（默认分享图片；视频传入 video 类型与对应标题） */
+internal fun sharePhoto(
+    context: Context,
+    uriString: String,
+    mimeType: String = "image/*",
+    chooserTitle: String = "分享照片",
+) {
     try {
         val uri = Uri.parse(uriString)
         val intent = Intent(Intent.ACTION_SEND).apply {
-            type = "image/*"
+            type = mimeType
             putExtra(Intent.EXTRA_STREAM, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        context.startActivity(Intent.createChooser(intent, "分享照片"))
+        context.startActivity(Intent.createChooser(intent, chooserTitle))
     } catch (e: Exception) {
         Toast.makeText(context, "无法分享：${e.message ?: "未知错误"}", Toast.LENGTH_SHORT).show()
     }

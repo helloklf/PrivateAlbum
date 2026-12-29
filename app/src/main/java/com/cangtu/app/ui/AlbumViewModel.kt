@@ -276,7 +276,7 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
         }
         viewModelScope.launch {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val uris = ids.map { ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, it) }
+                val uris = ids.map { mediaUriForId(it) }
                 val resolver = app.contentResolver
                 val sender = try {
                     // 移入系统回收站（可恢复）
@@ -293,7 +293,7 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
                 val deleted = withContext(Dispatchers.IO) {
                     val okIds = ArrayList<Long>()
                     ids.forEach { id ->
-                        val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+                        val uri = mediaUriForId(id)
                         try {
                             if (app.contentResolver.delete(uri, null, null) > 0) okIds += id
                         } catch (_: Exception) {
@@ -306,6 +306,14 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
             }
         }
     }
+
+    /** 照片表里的 mediaId 到 MediaStore URI：负数表示视频（-videoId），正数表示图片 */
+    private fun mediaUriForId(id: Long): Uri =
+        if (id < 0) {
+            ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, -id)
+        } else {
+            ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+        }
 
     /** 系统确认删除/移入回收站成功后，清理本地分析记录 */
     fun completeDelete(ids: List<Long>) {

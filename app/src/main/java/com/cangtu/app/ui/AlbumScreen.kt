@@ -178,6 +178,10 @@ private sealed interface AlbumGridEntry {
 /** 相册瘦身弹窗的连续阶段：检索/比对 -> 选择方式 -> 确认 -> 执行 -> 结果提示 */
 private enum class CleanupStage { HIDDEN, SELECT, SCANNING, CONFIRM, EXECUTING, MESSAGE }
 
+// 首页标签页下标：0 = 全部，1.. = PhotoCategory.entries，最后 = 视频（追加在分类末尾）
+private const val TAB_ALL = 0
+private val TAB_VIDEO = PhotoCategory.entries.size + 1
+
 // 首页排序方式上次选择（排序字段 + 方向分开存，与隐私相册互不影响）
 private const val KEY_ALBUM_SORT = "album_sort"
 private const val KEY_ALBUM_SORT_DESC = "album_sort_desc"
@@ -202,7 +206,7 @@ private fun formatCleanupSize(bytes: Long): String = when {
     else -> "$bytes B"
 }
 
-/** 按分组下标（0=全部，其余对应 PhotoCategory.entries）筛选并排序首页照片 */
+/** 按标签页下标筛选并排序首页内容：0=全部，1..=对应 PhotoCategory.entries，末尾=视频 */
 private fun filterAlbumPhotos(
     photos: List<PhotoEntity>,
     tab: Int,
@@ -210,24 +214,28 @@ private fun filterAlbumPhotos(
     sort: AlbumSort,
     descending: Boolean,
 ): List<PhotoEntity> {
-    val base = if (tab == 0) {
-        photos
-    } else {
-        val target = PhotoCategory.entries[tab - 1]
-        photos.filter { categoryOf[it.mediaId] == target }
+    val base = when (tab) {
+        TAB_ALL -> photos
+        TAB_VIDEO -> photos.filter { it.isVideo }
+        else -> {
+            // 视频不参与图片分类，只在「全部」和「视频」页展示
+            val target = PhotoCategory.entries.getOrNull(tab - 1) ?: return emptyList()
+            photos.filter { !it.isVideo && categoryOf[it.mediaId] == target }
+        }
     }
     return sortAlbumPhotos(base, sort, descending)
 }
 
-/** 按分组下标裁剪图集：非「全部」页只保留属于该分组的成员，并重算数量与封面 */
+/** 按标签页下标裁剪图集：全部保留整套，视频页没有图集，分类页只保留属于该分组的成员并重算数量与封面 */
 private fun scopeGroupsForTab(
     photoGroups: List<PhotoGroup>,
     tab: Int,
     categoryOf: Map<Long, PhotoCategory>,
     filtered: List<PhotoEntity>,
 ): List<PhotoGroup> {
-    if (tab == 0) return photoGroups
-    val target = PhotoCategory.entries[tab - 1]
+    if (tab == TAB_ALL) return photoGroups
+    if (tab == TAB_VIDEO) return emptyList()
+    val target = PhotoCategory.entries.getOrNull(tab - 1) ?: return emptyList()
     return photoGroups.mapNotNull { group ->
         val scopedIds = group.memberIds.filterTo(HashSet()) { categoryOf[it] == target }
         if (scopedIds.isEmpty()) {
@@ -287,10 +295,10 @@ fun AlbumScreen(vm: AlbumViewModel) {
     // 分类分页：横向滑动切换分组时内容跟手连续滑动
     val pagerState = rememberPagerState(
         initialPage = selectedTab,
-        pageCount = { PhotoCategory.entries.size + 1 },
+        pageCount = { PhotoCategory.entries.size + 2 },
     )
     // 每个分组各自记住网格滚动位置，进图集详情再返回或滑回原分组时保持原来的浏览位置
-    val pageGridStates = List(PhotoCategory.entries.size + 1) { rememberLazyGridState() }
+    val pageGridStates = List(PhotoCategory.entries.size + 2) { rememberLazyGridState() }
     var openedGroupId by rememberSaveable { mutableStateOf<Long?>(null) }
     // 详情关闭后仍保留最近打开的图集 id，等退场动画结束后再真正卸载内容
     var displayedGroupId by rememberSaveable { mutableStateOf<Long?>(null) }
@@ -337,6 +345,12 @@ fun AlbumScreen(vm: AlbumViewModel) {
     var showWechatMp by rememberSaveable { mutableStateOf(false) }
     if (showWechatMp) {
         QqChatImagesScreen(source = ChatImageSource.WECHAT_MP, onBack = { showWechatMp = false })
+        return
+    }
+    // Telegram 聊天图片查看页（需要 root，读取 Telegram 缓存目录）
+    var showTelegramChat by rememberSaveable { mutableStateOf(false) }
+    if (showTelegramChat) {
+        QqChatImagesScreen(source = ChatImageSource.TELEGRAM, onBack = { showTelegramChat = false })
         return
     }
 
@@ -561,7 +575,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
 
     // 切换分组（点击标签页）：越界忽略，并清空当前选择避免误删不在视野里的照片
     fun switchCategoryTab(target: Int) {
-        if (target !in 0..PhotoCategory.entries.size) return
+        if (target !in 0..(PhotoCategory.entries.size + 1)) return
         selectedIds = emptySet()
         selectedTab = target
         scope.launch {
@@ -590,6 +604,8 @@ fun AlbumScreen(vm: AlbumViewModel) {
         val byId = HashMap<Long, PhotoCategory>(photos.size * 2)
         val counts = PhotoCategory.entries.associateWith { 0 }.toMutableMap()
         for (p in photos) {
+            // 视频不参与图片分类，也不计入各分组数量
+            if (p.isVideo) continue
             val c = if (strictGrouping) p.strictCategory else p.effectiveCategory
             byId[p.mediaId] = c
             counts[c] = (counts[c] ?: 0) + 1
@@ -597,6 +613,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
         byId to counts.toMap()
     }
     val counts = categoryIndex.second
+    val videoCount = remember(photos) { photos.count { it.isVideo } }
     val filtered = remember(photos, selectedTab, albumSort, albumSortDescending, categoryIndex) {
         filterAlbumPhotos(photos, selectedTab, categoryIndex.first, albumSort, albumSortDescending)
     }
@@ -689,7 +706,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
         cleanupBytes = 0L
         cleanupMode = CleanupMode.TRASH
         cleanupStage = CleanupStage.SCANNING
-        vm.scanCloudBackedUpPhotos(photos) { r ->
+        vm.scanCloudBackedUpPhotos(photos.filter { !it.isVideo }) { r ->
             if (cleanupStage != CleanupStage.SCANNING) return@scanCloudBackedUpPhotos
             val error = r.error
             when {
@@ -812,8 +829,9 @@ fun AlbumScreen(vm: AlbumViewModel) {
                                 }
                                 if (menuTransition.currentState || menuTransition.targetState) {
                                     val density = LocalDensity.current
-                                    val menuWidth = (LocalConfiguration.current.screenWidthDp.dp - 24.dp)
-                                        .coerceAtMost(320.dp)
+                                    // 应用数据一行改为 4 宫格后，宽度上限从 320dp 放宽到 336dp，给每个卡片多留一点空间
+                                    val menuWidth = (LocalConfiguration.current.screenWidthDp.dp - 16.dp)
+                                        .coerceAtMost(336.dp)
                                     Popup(
                                         alignment = Alignment.TopEnd,
                                         offset = IntOffset(0, with(density) { 46.dp.roundToPx() }),
@@ -872,7 +890,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
                                                     thickness = 1.dp,
                                                     color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f),
                                                 )
-                                                // 第二行：QQ / 微信 / 微信公众号
+                                                // 第二行：QQ / 微信 / 微信公众号 / Telegram
                                                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                                     Text(
                                                         text = "应用数据(需ROOT)",
@@ -929,6 +947,22 @@ fun AlbumScreen(vm: AlbumViewModel) {
                                                             }
                                                         },
                                                     )
+                                                    MenuRootCard(
+                                                        title = "Telegram",
+                                                        icon = { MenuTelegramIcon() },
+                                                        modifier = Modifier.weight(1f),
+                                                        onClick = {
+                                                            showMenu = false
+                                                            scope.launch {
+                                                                val rootOk = withContext(Dispatchers.IO) { RootHelper.probeFresh() }
+                                                                if (rootOk) {
+                                                                    showTelegramChat = true
+                                                                } else {
+                                                                    Toast.makeText(context, "需要 root 权限才能查看 Telegram 聊天图片", Toast.LENGTH_SHORT).show()
+                                                                }
+                                                            }
+                                                        },
+                                                    )
                                                     }
                                                 }
                                                 HorizontalDivider(
@@ -950,6 +984,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
                                                         startCleanupLoad()
                                                     }
                                                 }
+                                                // 按上方「应用数据」4 列网格对齐：重新分析 / 相册瘦身各占 1 列，精准匹配占 2 列
                                                 if (AppFeatures.HAS_RECOGNITION_ENGINE) {
                                                     Row(
                                                         modifier = Modifier.fillMaxWidth(),
@@ -959,17 +994,17 @@ fun AlbumScreen(vm: AlbumViewModel) {
                                                         MenuRescanButton(
                                                             busy = progress.isBusy,
                                                             hasEngine = true,
-                                                            modifier = Modifier.width(76.dp),
+                                                            modifier = Modifier.weight(1f),
                                                             onClick = onRescan,
                                                         )
                                                         MenuCleanupButton(
                                                             enabled = !opProgress.active,
-                                                            modifier = Modifier.width(76.dp),
+                                                            modifier = Modifier.weight(1f),
                                                             onClick = onCleanup,
                                                         )
                                                         MenuStrictToggle(
                                                             checked = strictGrouping,
-                                                            modifier = Modifier.weight(1f),
+                                                            modifier = Modifier.weight(2f),
                                                             onCheckedChange = {
                                                                 strictGrouping = it
                                                                 prefs.edit()
@@ -980,7 +1015,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
                                                         )
                                                     }
                                                 } else {
-                                                    // Lite 版只有两个按钮：各占 1/3（合计 2/3 宽度），靠左排列，右侧留 1/3 空位
+                                                    // Lite 版只有两个按钮：各占 1 列，右侧留 2 列空位，与上方 4 列网格对齐
                                                     Row(
                                                         modifier = Modifier.fillMaxWidth(),
                                                         verticalAlignment = Alignment.CenterVertically,
@@ -997,7 +1032,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
                                                             modifier = Modifier.weight(1f),
                                                             onClick = onCleanup,
                                                         )
-                                                        Spacer(Modifier.weight(1f))
+                                                        Spacer(Modifier.weight(2f))
                                                     }
                                                 }
                                                 HorizontalDivider(
@@ -1048,10 +1083,10 @@ fun AlbumScreen(vm: AlbumViewModel) {
             if (inSelection) {
                 SelectionBar(
                     count = selectedIds.size,
-                    totalInView = filtered.size,
-                    // 全选：未全选时全选当前分组，已全选时清空（退出选择）
+                    totalInView = filtered.count { !it.isVideo },
+                    // 全选：未全选时全选当前分组，已全选时清空（退出选择）；视频暂不参与多选
                     onSelectAll = {
-                        val all = filtered.map { it.mediaId }.toSet()
+                        val all = filtered.filter { !it.isVideo }.map { it.mediaId }.toSet()
                         selectedIds = if (selectedIds.size >= all.size && all.isNotEmpty()) emptySet() else all
                     },
                     onCreateGroup = {
@@ -1109,6 +1144,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
                                 counts = counts,
                                 selected = selectedTab,
                                 onSelect = { switchCategoryTab(it) },
+                                extraTabs = listOf("视频" to videoCount),
                             )
                         }
                         VerticalDivider(
@@ -1156,7 +1192,11 @@ fun AlbumScreen(vm: AlbumViewModel) {
                         if (pageFiltered.isEmpty()) {
                             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                                 Text(
-                                    if (strictGrouping && page != 0) "这个分组里没有精准匹配的照片" else "这个分组里还没有照片",
+                                    when {
+                                        page == TAB_VIDEO -> "还没有视频"
+                                        strictGrouping && page != TAB_ALL -> "这个分组里没有精准匹配的照片"
+                                        else -> "这个分组里还没有照片"
+                                    },
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 )
                             }
@@ -1171,18 +1211,26 @@ fun AlbumScreen(vm: AlbumViewModel) {
                                 selectedIdsState = selectedIdsState,
                                 onPhotoClick = { photo ->
                                     if (inSelection) {
-                                        selectedIds = if (photo.mediaId in selectedIds) selectedIds - photo.mediaId else selectedIds + photo.mediaId
+                                        if (photo.isVideo) {
+                                            Toast.makeText(context, "视频暂不支持多选", Toast.LENGTH_SHORT).show()
+                                        } else {
+                                            selectedIds = if (photo.mediaId in selectedIds) selectedIds - photo.mediaId else selectedIds + photo.mediaId
+                                        }
                                     } else {
                                         detailIds = if (groupDisplayEnabled) pageDetailSingleIds else pageFiltered.map { it.mediaId }
                                         selectedId = photo.mediaId
                                     }
                                 },
                                 onPhotoLongClick = { photo ->
-                                    selectedIds = selectedIds + photo.mediaId
+                                    if (photo.isVideo) {
+                                        Toast.makeText(context, "视频暂不支持多选", Toast.LENGTH_SHORT).show()
+                                    } else {
+                                        selectedIds = selectedIds + photo.mediaId
+                                    }
                                 },
                                 onFolderClick = { folder, bounds ->
                                     if (inSelection) {
-                                        val ids = folder.group.memberIds
+                                        val ids = folder.group.memberIds.filter { photoById[it]?.isVideo != true }
                                         val allSelected = ids.isNotEmpty() && ids.all { it in selectedIds }
                                         selectedIds = if (allSelected) selectedIds - ids.toSet() else selectedIds + ids
                                     } else {
@@ -1192,7 +1240,8 @@ fun AlbumScreen(vm: AlbumViewModel) {
                                     }
                                 },
                                 onFolderLongClick = { folder ->
-                                    selectedIds = selectedIds + folder.group.memberIds
+                                    val ids = folder.group.memberIds.filter { photoById[it]?.isVideo != true }
+                                    if (ids.isNotEmpty()) selectedIds = selectedIds + ids
                                 },
                             )
                         }
@@ -1709,7 +1758,7 @@ private fun MenuBigCard(
     }
 }
 
-/** 设置菜单第二行的小卡片：QQ图片 / 微信图片 / 微信公众号 */
+/** 设置菜单第二行的小卡片：QQ图片 / 微信图片 / 微信公众号 / Telegram */
 @Composable
 private fun MenuRootCard(
     title: String,
@@ -2112,6 +2161,12 @@ private fun PhotoGrid(
 ) {
     // 拖拽过程中列表可能变化，用 rememberUpdatedState 让 pointerInput 闭包始终读到最新列表
     val currentEntries by rememberUpdatedState(entries)
+    // 视频暂不参与多选，框选时跳过视频格子
+    val videoIds = remember(entries) {
+        entries.filterIsInstance<AlbumGridEntry.Single>()
+            .filter { it.photo.isVideo }
+            .mapTo(HashSet()) { it.photo.mediaId }
+    }
     val horizontalActivate = with(LocalDensity.current) { 22.dp.toPx() }
     // 网格缩略图请求的像素尺寸（读取 MediaStore 缩略图缓存用）
     val thumbSizePx = with(LocalDensity.current) { 144.dp.roundToPx() }
@@ -2133,6 +2188,8 @@ private fun PhotoGrid(
                         val downPos = down.position
                         val anchor = gridItemAt(gridState, downPos) ?: continue
                         val anchorEntry = currentEntries.getOrNull(anchor.index) ?: continue
+                        // 从视频格子起手不激活框选
+                        if (anchorEntry is AlbumGridEntry.Single && anchorEntry.photo.isVideo) continue
                         val anchorIndex = anchor.index
                         // 按下时该格子的选中状态决定本次框选是"加选"还是"取消"：
                         // 长按未选中的格子进入选择态后框选 = 加选；从已选中的格子框选 = 取消
@@ -2164,6 +2221,7 @@ private fun PhotoGrid(
                             change.consume()
                             val item = gridItemAt(gridState, pos) ?: continue
                             val ids = rangeIds(currentEntries, anchorIndex, item.index)
+                                .filterTo(HashSet()) { it !in videoIds }
                             if (ids.isNotEmpty()) {
                                 selectedIdsState.value = if (paintAdd) baseSet + ids else baseSet - ids
                             }
@@ -2277,18 +2335,27 @@ internal fun PhotoCell(
                 if (thumbAttempt < 2) thumbAttempt++
             },
         )
-        if (showBadge) {
-            CategoryBadge(
-                category = badgeCategory,
-                modifier = Modifier.align(Alignment.TopStart).padding(4.dp),
+        if (photo.isVideo) {
+            // 视频格子：中央播放角标 + 右下角时长，不显示分类角标
+            VideoPlayBadge(modifier = Modifier.align(Alignment.Center))
+            VideoDurationBadge(
+                durationMs = photo.durationMs,
+                modifier = Modifier.align(Alignment.BottomEnd).padding(4.dp),
             )
-        }
-        if (photo.obfuscated) {
-            ObfuscatedBadge(
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .padding(4.dp),
-            )
+        } else {
+            if (showBadge) {
+                CategoryBadge(
+                    category = badgeCategory,
+                    modifier = Modifier.align(Alignment.TopStart).padding(4.dp),
+                )
+            }
+            if (photo.obfuscated) {
+                ObfuscatedBadge(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(4.dp),
+                )
+            }
         }
         if (selectionMode) {
             if (selected) {

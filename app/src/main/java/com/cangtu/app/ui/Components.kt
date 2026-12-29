@@ -1246,6 +1246,81 @@ fun MenuOfficialIcon(
     }
 }
 
+/** 视频时长格式化：不足 1 小时显示 m:ss，否则 h:mm:ss */
+internal fun formatVideoDuration(ms: Long): String {
+    val totalSec = (ms.coerceAtLeast(0L) / 1000L)
+    val h = totalSec / 3600
+    val m = (totalSec % 3600) / 60
+    val s = totalSec % 60
+    return if (h > 0) String.format(java.util.Locale.US, "%d:%02d:%02d", h, m, s)
+    else String.format(java.util.Locale.US, "%d:%02d", m, s)
+}
+
+/** 宫格视频封面中央的播放角标 */
+@Composable
+internal fun VideoPlayBadge(modifier: Modifier = Modifier) {
+    Box(
+        modifier = modifier
+            .size(34.dp)
+            .clip(CircleShape)
+            .background(Color.Black.copy(alpha = 0.42f)),
+        contentAlignment = Alignment.Center,
+    ) {
+        Canvas(Modifier.size(14.dp)) {
+            val triangle = Path().apply {
+                moveTo(size.width * 0.14f, 0f)
+                lineTo(size.width, size.height / 2f)
+                lineTo(size.width * 0.14f, size.height)
+                close()
+            }
+            drawPath(triangle, Color.White)
+        }
+    }
+}
+
+/** 宫格视频封面右下角的时长标签 */
+@Composable
+internal fun VideoDurationBadge(durationMs: Long, modifier: Modifier = Modifier) {
+    if (durationMs <= 0L) return
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(4.dp))
+            .background(Color.Black.copy(alpha = 0.62f))
+            .padding(horizontal = 4.dp, vertical = 1.dp),
+    ) {
+        Text(
+            text = formatVideoDuration(durationMs),
+            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+            color = Color.White,
+            maxLines = 1,
+        )
+    }
+}
+
+/** 设置菜单「Telegram」图标：纸飞机（线宽与菜单里其它线性图标一致） */
+@Composable
+fun MenuTelegramIcon(
+    modifier: Modifier = Modifier,
+    tint: Color = LocalContentColor.current,
+) {
+    Canvas(modifier.size(24.dp)) {
+        val s = size.width / 24f
+        val stroke = 2.0f * s
+        val style = Stroke(width = stroke, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        // 纸飞机外轮廓：机头右上 → 左翼 → 中心折点 → 机尾 → 机头
+        val plane = Path().apply {
+            moveTo(21.2f * s, 3.4f * s)
+            lineTo(3.0f * s, 10.6f * s)
+            lineTo(10.0f * s, 13.4f * s)
+            lineTo(13.4f * s, 20.6f * s)
+            close()
+        }
+        drawPath(plane, tint, style = style)
+        // 机头到中心折点的折痕
+        drawLine(tint, Offset(21.2f * s, 3.4f * s), Offset(10.0f * s, 13.4f * s), strokeWidth = stroke, cap = StrokeCap.Round)
+    }
+}
+
 /** 设置菜单「QQ 聊天图片」图标：聊天气泡里带一张小图（线宽与菜单里其它线性图标一致） */
 @Composable
 fun MenuChatIcon(
@@ -1315,13 +1390,18 @@ fun CategoryTabs(
     selected: Int,
     onSelect: (Int) -> Unit,
     categories: List<PhotoCategory> = PhotoCategory.entries,
+    /** 追加在分类后面的额外标签页（如「视频」），默认空 */
+    extraTabs: List<Pair<String, Int>> = emptyList(),
 ) {
     val labels = buildList {
         add("全部" to total)
         categories.forEach { add(it.label to (counts[it] ?: 0)) }
+        extraTabs.forEach { add(it) }
     }
     val scrollState = rememberScrollState()
-    val bringIntoView = remember(categories.size) { List(categories.size + 1) { BringIntoViewRequester() } }
+    val bringIntoView = remember(categories.size, extraTabs.size) {
+        List(categories.size + extraTabs.size + 1) { BringIntoViewRequester() }
+    }
     LaunchedEffect(selected, bringIntoView.size) {
         bringIntoView.getOrNull(selected)?.bringIntoView()
     }

@@ -70,7 +70,10 @@ class AnalysisManager(
     private suspend fun run(force: Boolean) {
         _progress.value = AnalysisProgress(AnalysisProgress.Phase.SCANNING, message = "正在扫描相册…")
         val media = try {
-            withContext(Dispatchers.IO) { MediaStoreScanner.queryImages(context) }
+            withContext(Dispatchers.IO) {
+                // 图片 + 视频混排；视频不参与图片分类，仅在扫描阶段登记基本信息
+                MediaStoreScanner.queryImages(context) + MediaStoreScanner.queryVideos(context)
+            }
         } catch (e: SecurityException) {
             _progress.value = AnalysisProgress(AnalysisProgress.Phase.ERROR, message = "没有相册读取权限")
             return
@@ -123,7 +126,19 @@ class AnalysisManager(
                         }
                         try {
                             for (item in channel) {
-                                val result = try {
+                                val result = if (item.isVideo) {
+                                    // 视频不送去视觉模型/OCR 分类，统一归入「其它」（仅展示与播放）
+                                    AnalysisResult(
+                                        category = PhotoCategory.OTHER,
+                                        confidence = 0f,
+                                        reasons = listOf("视频（不参与图片分类）"),
+                                        faceCount = 0,
+                                        animeScore = 0f,
+                                        realScore = 0f,
+                                        clipProbs = emptyList(),
+                                        aspectRatio = if (item.height > 0) item.width.toFloat() / item.height else 0f,
+                                    )
+                                } else try {
                                     worker.analyze(context.contentResolver, item)
                                 } catch (e: CancellationException) {
                                     throw e
@@ -216,4 +231,6 @@ private fun MediaItem.toEntity(result: AnalysisResult, keepUserLabel: String?, k
         userLabelAt = keepUserLabelAt,
         error = result.error,
         obfuscated = result.obfuscated,
+        isVideo = isVideo,
+        durationMs = durationMs,
     )

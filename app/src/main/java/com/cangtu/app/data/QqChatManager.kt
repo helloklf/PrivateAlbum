@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
+import android.media.MediaMetadataRetriever
 import android.os.Environment
 import android.os.Process
 import android.provider.MediaStore
@@ -51,7 +52,31 @@ enum class ChatImageSource(
         workDirName = "wechat_mp_work",
         prefsName = "wechat_mp_images_settings",
     ),
+    TELEGRAM(
+        shortName = "Telegram",
+        title = "Telegram聊天图片",
+        // Telegram 缓存的完整尺寸聊天图片（明文 JPEG），cache 目录里的小图是头像/贴纸/视频预览，不展示
+        rootDir = "/storage/emulated/0/Android/data/org.telegram.messenger/files/Telegram/Telegram Images",
+        thumbDirName = "telegram_chat_thumbs",
+        workDirName = "telegram_chat_work",
+        prefsName = "telegram_chat_images_settings",
+    ),
+    TELEGRAM_VIDEO(
+        shortName = "Telegram",
+        title = "Telegram聊天视频",
+        // Telegram 缓存的聊天视频（mp4）
+        rootDir = "/storage/emulated/0/Android/data/org.telegram.messenger/files/Telegram/Telegram Video",
+        thumbDirName = "telegram_video_thumbs",
+        workDirName = "telegram_video_work",
+        prefsName = "telegram_video_settings",
+    ),
 }
+
+/** 常见图片扩展名（Telegram 缓存目录里可能混有非图片文件，按扩展名过滤） */
+private val CHAT_IMAGE_EXTS = setOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "heif")
+
+/** 常见视频扩展名（Telegram 视频目录按扩展名过滤） */
+private val CHAT_VIDEO_EXTS = setOf("mp4", "mkv", "mov", "webm", "3gp", "m4v", "avi")
 
 /** 聊天目录里的一张图片（多无扩展名，按文件内容识别格式） */
 data class QqChatImage(
@@ -63,6 +88,8 @@ data class QqChatImage(
     /** 图片宽高（通过 root 的 file 命令读取文件头得到；未知为 0） */
     val width: Int = 0,
     val height: Int = 0,
+    /** 是否为视频（目前仅 Telegram 视频目录） */
+    val isVideo: Boolean = false,
 )
 
 /**
@@ -87,10 +114,12 @@ object QqChatManager {
      * 每次进入页面都会重新扫描文件列表，同时清理已不存在文件的缩略图/识别缓存（同文件仍直接复用缓存）。
      */
     fun listImages(context: Context, source: ChatImageSource = ChatImageSource.QQ): List<QqChatImage> {
-        val scanned = if (source == ChatImageSource.WECHAT_MP) {
-            scanWechatMp(context, source)
-        } else {
-            scanImages(source)
+        val scanned = when {
+            source == ChatImageSource.WECHAT_MP -> scanWechatMp(context, source)
+            // Telegram 图片页同时合并图片与视频，界面用「视频」分辨率标签筛选
+            source == ChatImageSource.TELEGRAM ->
+                scanImages(ChatImageSource.TELEGRAM) + scanImages(ChatImageSource.TELEGRAM_VIDEO)
+            else -> scanImages(source)
         }
         cachedImages[source] = scanned
         // 与当前文件列表对齐：删掉已不存在文件的缩略图、识别标记、内存缓存与临时导出文件
@@ -113,6 +142,10 @@ object QqChatManager {
         ChatImageSource.WECHAT ->
             "find ${source.rootDir} -type f 2>/dev/null | grep -E '/(image|web_preload_image)/'"
         ChatImageSource.WECHAT_MP -> ""
+        // 路径含空格（Telegram Images / Telegram Video），必须加引号
+        ChatImageSource.TELEGRAM,
+        ChatImageSource.TELEGRAM_VIDEO ->
+            "find '${source.rootDir}' -maxdepth 1 -type f 2>/dev/null"
     }
 
     /** 以 NUL 分隔输出路径，供 xargs -0 批量交给 stat/file，避免每张图各起两个外部进程 */
@@ -122,6 +155,9 @@ object QqChatManager {
         ChatImageSource.WECHAT ->
             "find ${source.rootDir} -type f \\( -path '*/image/*' -o -path '*/web_preload_image/*' \\) -print0 2>/dev/null"
         ChatImageSource.WECHAT_MP -> ""
+        ChatImageSource.TELEGRAM,
+        ChatImageSource.TELEGRAM_VIDEO ->
+            "find '${source.rootDir}' -maxdepth 1 -type f -print0 2>/dev/null"
     }
 
     private fun isValidPath(source: ChatImageSource, path: String): Boolean = when (source) {
@@ -131,6 +167,12 @@ object QqChatManager {
             path.startsWith(source.rootDir) &&
                 (path.contains("/image/") || path.contains("/web_preload_image/"))
         ChatImageSource.WECHAT_MP -> false
+        ChatImageSource.TELEGRAM ->
+            path.startsWith("${source.rootDir}/") &&
+                path.substringAfterLast('/').substringAfterLast('.', "").lowercase() in CHAT_IMAGE_EXTS
+        ChatImageSource.TELEGRAM_VIDEO ->
+            path.startsWith("${source.rootDir}/") &&
+                path.substringAfterLast('/').substringAfterLast('.', "").lowercase() in CHAT_VIDEO_EXTS
     }
 
     private fun scanImages(source: ChatImageSource): List<QqChatImage> {
@@ -169,6 +211,7 @@ object QqChatManager {
                 size = size,
                 width = wh?.first ?: 0,
                 height = wh?.second ?: 0,
+                isVideo = source == ChatImageSource.TELEGRAM_VIDEO,
             )
         }
         if (parsed.isNotEmpty()) return parsed.sortedByDescending { it.modifiedMs }
@@ -178,7 +221,7 @@ object QqChatManager {
         return listOut.lineSequence()
             .map { it.trim() }
             .filter { isValidPath(source, it) }
-            .map { path -> QqChatImage(path, path.substringAfterLast('/'), 0L, 0L) }
+            .map { path -> QqChatImage(path, path.substringAfterLast('/'), 0L, 0L, isVideo = source == ChatImageSource.TELEGRAM_VIDEO) }
             .toList()
             .sortedByDescending { it.name }
     }
@@ -480,11 +523,61 @@ class QqChatImageLoader(context: Context, private val source: ChatImageSource) {
 
     fun cached(path: String): Bitmap? = memory.get(path)
 
-    /** 该图是否已识别为混淆图；还没检测过返回 null */
+    /** 该图是否已识别为混淆图；还没检测过返回 null（视频不参与混淆识别） */
+    fun isObfuscated(item: QqChatImage): Boolean? {
+        if (item.isVideo) return false
+        return isObfuscated(item.path)
+    }
+
     fun isObfuscated(path: String): Boolean? = obfuscated[path] ?: readFlag(path)
+
+    /** 把 Telegram 视频通过 root 复制到 App 缓存目录，返回可交给 VideoView 播放的本地文件 */
+    suspend fun prepareVideo(item: QqChatImage): File? = withContext(Dispatchers.IO) {
+        val key = md5(item.path)
+        val dst = File(workDir, "$key.mp4")
+        if (dst.exists() && dst.length() > 0L) return@withContext dst
+        if (copySourceToWork(item, dst)) dst else null
+    }
+
+    /** 视频缩略图：取视频首帧（1 秒处），落盘缓存复用 */
+    private suspend fun loadVideoThumb(item: QqChatImage, key: String, thumbFile: File): Bitmap? {
+        memory.get(item.path)?.let { return it }
+        if (thumbFile.exists() && thumbFile.length() > 0L) {
+            runCatching { BitmapFactory.decodeFile(thumbFile.absolutePath) }.getOrNull()?.let {
+                memory.put(item.path, it)
+                return it
+            }
+        }
+        val tmp = File(workDir, key)
+        if (!copySourceToWork(item, tmp)) return null
+        val retriever = MediaMetadataRetriever()
+        try {
+            retriever.setDataSource(tmp.absolutePath)
+            val frame = retriever.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                ?: retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                ?: return null
+            val bitmap = scaleBitmapToMax(frame, THUMB_MAX_SIDE)
+            if (bitmap != null) {
+                runCatching {
+                    thumbFile.outputStream().use { bitmap.compress(Bitmap.CompressFormat.JPEG, 85, it) }
+                }
+                memory.put(item.path, bitmap)
+            }
+            return bitmap
+        } catch (_: Throwable) {
+            return null
+        } finally {
+            runCatching { retriever.release() }
+            runCatching { tmp.delete() }
+        }
+    }
 
     suspend fun loadThumb(item: QqChatImage): Bitmap? = withContext(Dispatchers.IO) {
         memory.get(item.path)?.let { return@withContext it }
+        if (item.isVideo) {
+            val vKey = md5(item.path)
+            return@withContext loadVideoThumb(item, vKey, File(thumbDir, "$vKey.jpg"))
+        }
         val key = md5(item.path)
         val thumbFile = File(thumbDir, "$key.jpg")
         val known = readFlag(item.path)
@@ -671,6 +764,7 @@ class QqChatImageLoader(context: Context, private val source: ChatImageSource) {
         val key = md5(path)
         runCatching { File(thumbDir, "$key.jpg").delete() }
         runCatching { File(thumbDir, "$key.flag").delete() }
+        runCatching { File(workDir, "$key.mp4").delete() }
     }
 
     /**

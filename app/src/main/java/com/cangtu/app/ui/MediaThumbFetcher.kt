@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
 import android.graphics.drawable.BitmapDrawable
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.util.Log
@@ -71,8 +72,26 @@ class MediaThumbFetcher(
         } catch (e: Throwable) {
             Log.w(TAG, "loadThumbnail 失败，降级解码原图：${data.uri}", e)
             null
-        } ?: decodeScaled(resolver)
+        } ?: loadVideoFrame()
+            ?: decodeScaled(resolver)
             ?: throw java.io.IOException("无法读取缩略图：${data.uri}")
+    }
+
+    /** 视频封面兜底：部分机型/编码 loadThumbnail 取不到视频缩略图时，用 MediaMetadataRetriever 解首帧 */
+    private fun loadVideoFrame(): Bitmap? {
+        if (!data.uri.path.orEmpty().contains("/video/")) return null
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(options.context, data.uri)
+            val frame = retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                ?: return null
+            scaleToMaxSide(frame, data.sizePx)
+        } catch (e: Throwable) {
+            Log.w(TAG, "视频首帧提取失败：${data.uri}", e)
+            null
+        } finally {
+            runCatching { retriever.release() }
+        }
     }
 
     /**

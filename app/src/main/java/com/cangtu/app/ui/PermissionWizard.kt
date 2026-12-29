@@ -163,9 +163,9 @@ private fun PermissionWizardScreen(
                     hasAlbumAccess -> "已获得完整的相册读取权限。"
                     hasPartialAccess -> "当前只允许访问部分照片，请在权限弹窗中选择「允许访问所有照片」，或到系统设置中开启完整访问。"
                     else -> if (AppFeatures.HAS_RECOGNITION_ENGINE) {
-                        "需要读取相册中的照片用于离线扫描、分类和展示。"
+                        "需要读取相册中的照片和视频，用于离线扫描、分类、展示与播放。"
                     } else {
-                        "需要读取相册中的照片用于扫描和展示。"
+                        "需要读取相册中的照片和视频，用于扫描、展示与播放。"
                     }
                 },
                 done = hasAlbumAccess,

@@ -1,6 +1,8 @@
 package com.cangtu.app
 
+import android.os.Build
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -18,6 +20,16 @@ import com.cangtu.app.ui.theme.CangTuTheme
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // 隐私防窥：切成后台时不在最近任务里显示应用画面预览。
+        // Android 13+ 只需关闭最近任务缩略图（App 内仍可正常截图）；Android 12 及以下没有该接口，退化为 FLAG_SECURE。
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            setRecentsScreenshotEnabled(false)
+        } else {
+            window.setFlags(
+                WindowManager.LayoutParams.FLAG_SECURE,
+                WindowManager.LayoutParams.FLAG_SECURE,
+            )
+        }
         enableEdgeToEdge()
         setContent {
             CangTuTheme {

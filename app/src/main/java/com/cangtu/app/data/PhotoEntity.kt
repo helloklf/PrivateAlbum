@@ -50,6 +50,10 @@ data class PhotoEntity(
     val error: String? = null,
     /** 扫描时识别为混淆图（元数据标记或像素特征）：详情页打开时自动解混淆显示 */
     @ColumnInfo(defaultValue = "0") val obfuscated: Boolean = false,
+    /** 是否为视频（视频不参与图片分类，仅展示与播放） */
+    @ColumnInfo(defaultValue = "0") val isVideo: Boolean = false,
+    /** 视频时长（毫秒）；图片为 0 */
+    @ColumnInfo(defaultValue = "0") val durationMs: Long = 0,
 ) {
     /** 最终生效的类别：人工校正优先 */
     val effectiveCategory: PhotoCategory get() = PhotoCategory.fromKey(userLabel ?: category)
