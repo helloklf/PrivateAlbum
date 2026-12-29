@@ -217,8 +217,8 @@ class Cloud139Client(
         out
     }
 
-    /** 获取 fileId 的下载直链并下载到 dest 临时文件 */
-    suspend fun downloadFile(fileId: String, dest: File): Unit = withContext(Dispatchers.IO) {
+    /** 获取 fileId 的下载直链（用于在线播放 / 下载） */
+    suspend fun getDownloadUrl(fileId: String): String = withContext(Dispatchers.IO) {
         val data = personalPost(
             "/file/getDownloadUrl",
             JSONObject().apply { put("fileId", fileId) },
@@ -229,10 +229,15 @@ class Cloud139Client(
         })
         // optString 对 JSON null 会返回字符串 "null"，这里必须当空处理，否则会拿 "null" 当 URL
         fun field(key: String): String = if (data.isNull(key)) "" else data.optString(key)
-        val url = sequenceOf("cdnUrl", "url", "downloadUrl", "downloadURL", "cdnDownloadUrl")
+        sequenceOf("cdnUrl", "url", "downloadUrl", "downloadURL", "cdnDownloadUrl")
             .map { field(it) }
             .firstOrNull { it.isNotBlank() && it != "null" }
             ?: throw CloudException("云端未返回下载地址")
+    }
+
+    /** 获取 fileId 的下载直链并下载到 dest 临时文件 */
+    suspend fun downloadFile(fileId: String, dest: File): Unit = withContext(Dispatchers.IO) {
+        val url = getDownloadUrl(fileId)
         dest.delete()
         val req = Request.Builder()
             .url(url)
@@ -570,7 +575,7 @@ class Cloud139Client(
         private const val ROUTE_URL = "https://user-njs.yun.139.com/user/route/qryRoutePolicy"
         private const val REFRESH_URL = "https://aas.caiyun.feixin.10086.cn:443/tellin/authTokenRefresh.do"
         private const val DEFAULT_PART_SIZE = 100L * 1024 * 1024
-        private const val DESKTOP_UA =
+        const val DESKTOP_UA =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
         private const val REFRESH_BEFORE_MS = 15L * 24 * 60 * 60 * 1000
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()

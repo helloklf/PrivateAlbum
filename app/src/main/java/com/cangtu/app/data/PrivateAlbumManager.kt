@@ -8,6 +8,7 @@ import android.database.sqlite.SQLiteConstraintException
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
+import android.media.MediaMetadataRetriever
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
@@ -121,15 +122,78 @@ class PrivateAlbumManager(
         return File(dir, "$mediaId.jpg")
     }
 
+    /** 照片表 mediaId → MediaStore URI：负数表示视频（-videoId），正数表示图片 */
+    private fun mediaUriOf(mediaId: Long): Uri =
+        if (mediaId < 0) {
+            ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, -mediaId)
+        } else {
+            ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, mediaId)
+        }
+
+    /** 视频首帧生成正方形预览图（与图片预览同尺寸规则） */
+    private fun saveVideoPreview(retriever: MediaMetadataRetriever, dst: File): Boolean {
+        return try {
+            val frame = retriever.getFrameAtTime(-1L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                ?: retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                ?: return false
+            val square = scaleToSquare(frame, PREVIEW_SIZE)
+            dst.outputStream().use { square.compress(Bitmap.CompressFormat.JPEG, 82, it) }
+            square.recycle()
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun saveVideoPreviewFromFile(src: File, dst: File): Boolean {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(src.absolutePath)
+            saveVideoPreview(retriever, dst)
+        } catch (_: Throwable) {
+            false
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
+    private fun saveVideoPreviewFromStream(input: InputStream, dst: File): Boolean {
+        val tmp = File(context.cacheDir, "hidden_video_preview_${System.nanoTime()}.tmp")
+        return try {
+            tmp.outputStream().use { out -> input.copyTo(out) }
+            saveVideoPreviewFromFile(tmp, dst)
+        } catch (_: Throwable) {
+            false
+        } finally {
+            runCatching { tmp.delete() }
+        }
+    }
+
     /**
      * 隐藏前：通过 MediaStore content URI 解码并生成正方形预览图存到私有目录。
      * 最短边缩到 min(400, 原最短边)，再居中裁成正方形：
      * 例如 800×1600 -> 0.5 倍后裁 400×400；200×800 不放大，裁 200×200。
+     * 视频取首帧生成预览。
      */
-    private suspend fun generatePreviewFromUri(mediaId: Long, obfuscated: Boolean = false): Boolean =
+    private suspend fun generatePreviewFromUri(
+        mediaId: Long,
+        obfuscated: Boolean = false,
+        video: Boolean = false,
+    ): Boolean =
         withContext(Dispatchers.IO) {
+            if (video) {
+                val retriever = MediaMetadataRetriever()
+                return@withContext try {
+                    retriever.setDataSource(context, mediaUriOf(mediaId))
+                    saveVideoPreview(retriever, previewFile(mediaId))
+                } catch (_: Throwable) {
+                    false
+                } finally {
+                    runCatching { retriever.release() }
+                }
+            }
             try {
-                val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, mediaId)
+                val uri = mediaUriOf(mediaId)
                 if (obfuscated) {
                     // 混淆图：先完整解码做逆置换，再生成 400px 正方形预览
                     return@withContext saveDeobfuscatedPreview(
@@ -235,15 +299,23 @@ class PrivateAlbumManager(
             for (item in missing) {
                 val docUri = hiddenDocUri(item) ?: continue
                 try {
-                    val saved = if (item.obfuscated) {
-                        saveDeobfuscatedPreview(
-                            { context.contentResolver.openInputStream(docUri) },
-                            previewFile(item.mediaId),
-                        )
-                    } else {
-                        context.contentResolver.openInputStream(docUri)?.use { input ->
-                            savePreviewFromStream(input, previewFile(item.mediaId))
-                        } ?: false
+                    val saved = when {
+                        item.photoCategory == PhotoCategory.VIDEO -> {
+                            context.contentResolver.openInputStream(docUri)?.use { input ->
+                                saveVideoPreviewFromStream(input, previewFile(item.mediaId))
+                            } ?: false
+                        }
+                        item.obfuscated -> {
+                            saveDeobfuscatedPreview(
+                                { context.contentResolver.openInputStream(docUri) },
+                                previewFile(item.mediaId),
+                            )
+                        }
+                        else -> {
+                            context.contentResolver.openInputStream(docUri)?.use { input ->
+                                savePreviewFromStream(input, previewFile(item.mediaId))
+                            } ?: false
+                        }
                     }
                     if (saved) ok++
                 } catch (_: Exception) {
@@ -431,7 +503,7 @@ class PrivateAlbumManager(
             val plans = ArrayList<HidePlan>(ids.size)
             // 第一步：查原信息（顺序、轻量）
             for (id in ids) {
-                val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+                val uri = mediaUriOf(id)
                 var relPath = ""
                 var name = ""
                 var size = 0L
@@ -465,9 +537,13 @@ class PrivateAlbumManager(
                     failed++
                     continue
                 }
-                val category = photoMap[id]?.effectiveCategory ?: PhotoCategory.OTHER
+                val category = if (id < 0) {
+                    PhotoCategory.VIDEO
+                } else {
+                    photoMap[id]?.effectiveCategory ?: PhotoCategory.OTHER
+                }
                 val targetRelNoSlash = "$HIDDEN_ROOT_REL/${category.label}"
-                val obfuscated = photoMap[id]?.obfuscated == true
+                val obfuscated = id >= 0 && photoMap[id]?.obfuscated == true
                 plans += HidePlan(id, uri, relPath, name, size, dateModified, category, targetRelNoSlash, mime, obfuscated)
             }
 
@@ -487,7 +563,7 @@ class PrivateAlbumManager(
                         launch {
                             semaphore.withPermit {
                                 // 隐藏后无法按原路径读取，必须先存好预览
-                                runCatching { generatePreviewFromUri(plan.id, plan.obfuscated) }
+                                runCatching { generatePreviewFromUri(plan.id, plan.obfuscated, video = plan.id < 0) }
                                 val h = runCatching {
                                     HashName.hashMedia(context, plan.uri, srcPathOf(plan), plan.originalName, plan.mime)
                                 }.getOrNull()
@@ -832,7 +908,7 @@ class PrivateAlbumManager(
                     if (stale.isNotEmpty()) {
                         android.util.Log.i("CangTu", "hide: 扫描后仍有 ${stale.size} 条原记录，尝试直接删除")
                         for (id in stale.keys) {
-                            val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+                            val uri = mediaUriOf(id)
                             runCatching { context.contentResolver.delete(uri, null, null) }
                         }
                         val remain = findStillIndexed(idList)
@@ -908,7 +984,7 @@ class PrivateAlbumManager(
             val plans = ArrayList<HidePlan>(ids.size)
             // 第一步：查原信息（顺序、轻量）
             for (id in ids) {
-                val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+                val uri = mediaUriOf(id)
                 var relPath = ""
                 var name = ""
                 var size = 0L
@@ -942,9 +1018,13 @@ class PrivateAlbumManager(
                     failed++
                     continue
                 }
-                val category = photoMap[id]?.effectiveCategory ?: PhotoCategory.OTHER
+                val category = if (id < 0) {
+                    PhotoCategory.VIDEO
+                } else {
+                    photoMap[id]?.effectiveCategory ?: PhotoCategory.OTHER
+                }
                 val targetRelNoSlash = "$HIDDEN_ROOT_REL/${category.label}"
-                val obfuscated = photoMap[id]?.obfuscated == true
+                val obfuscated = id >= 0 && photoMap[id]?.obfuscated == true
                 plans += HidePlan(id, uri, relPath, name, size, dateModified, category, targetRelNoSlash, mime, obfuscated)
             }
 
@@ -961,7 +1041,7 @@ class PrivateAlbumManager(
                     for (plan in plans) {
                         launch {
                             semaphore.withPermit {
-                                runCatching { generatePreviewFromUri(plan.id, plan.obfuscated) }
+                                runCatching { generatePreviewFromUri(plan.id, plan.obfuscated, video = plan.id < 0) }
                                 val h = runCatching {
                                     HashName.hashMedia(context, plan.uri, srcPathOf(plan), plan.originalName, plan.mime)
                                 }.getOrNull()
@@ -1894,6 +1974,8 @@ class PrivateAlbumManager(
         fileName: String,
         categoryKey: String,
         mediaId: Long,
+        source: Int = HiddenPhotoEntity.SOURCE_CLOUD,
+        displayName: String = fileName,
     ): HiddenPhotoEntity? = withContext(Dispatchers.IO) {
         if (RootHelper.peek() != true && !RootHelper.isRootAvailable() && !hasSafTree()) return@withContext null
         if (!temp.exists() || temp.length() <= 0) return@withContext null
@@ -1909,16 +1991,18 @@ class PrivateAlbumManager(
             importHiddenViaSaf(temp, dirRel, name)
         }) ?: return@withContext null
         val (actualRel, actualName) = written
-        val obfuscated = runCatching {
+        val isVideo = categoryKey == PhotoCategory.VIDEO.key ||
+            HashName.extFromName(fileName) in VIDEO_EXTS
+        val obfuscated = if (isVideo) false else runCatching {
             ImageObfuscator.detectObfuscated(temp, restore = false).obfuscated
         }.getOrDefault(false)
-        // 预览图（供隐私相册网格显示）
+        // 预览图（供隐私相册网格显示；视频取首帧）
         try {
             if (!previewFile(mediaId).exists()) {
-                if (obfuscated) {
-                    saveDeobfuscatedPreview({ temp.inputStream() }, previewFile(mediaId))
-                } else {
-                    savePreviewFromStream(temp.inputStream(), previewFile(mediaId))
+                when {
+                    isVideo -> saveVideoPreviewFromFile(temp, previewFile(mediaId))
+                    obfuscated -> saveDeobfuscatedPreview({ temp.inputStream() }, previewFile(mediaId))
+                    else -> savePreviewFromStream(temp.inputStream(), previewFile(mediaId))
                 }
             }
         } catch (_: Exception) {
@@ -1926,14 +2010,14 @@ class PrivateAlbumManager(
         val now = System.currentTimeMillis()
         HiddenPhotoEntity(
             hiddenPath = "$ROOT_PREFIX$actualRel/$actualName",
-            originalPath = "${ROOT_PREFIX}Pictures/$actualName",
-            displayName = actualName,
+            originalPath = "${ROOT_PREFIX}Pictures/$displayName",
+            displayName = displayName,
             category = categoryKey,
             mediaId = mediaId,
             size = size,
             dateModified = now,
             hiddenAt = now,
-            source = HiddenPhotoEntity.SOURCE_CLOUD,
+            source = source,
             obfuscated = obfuscated,
         )
     }
@@ -2087,7 +2171,13 @@ class PrivateAlbumManager(
      */
     suspend fun loadHiddenOriginal(item: HiddenPhotoEntity): HiddenOriginal = withContext(Dispatchers.IO) {
         val dir = File(context.cacheDir, "hidden_detail").apply { mkdirs() }
-        val dst = File(dir, "${item.mediaId}.img")
+        // 视频用原扩展名缓存，交给播放器时能直接被系统识别解析
+        val ext = if (item.photoCategory == PhotoCategory.VIDEO) {
+            item.displayName.substringAfterLast('.', "mp4").lowercase().ifBlank { "mp4" }
+        } else {
+            "img"
+        }
+        val dst = File(dir, "${item.mediaId}.$ext")
         val file: File? = if (dst.exists() && dst.length() > 0 && (item.size <= 0 || dst.length() == item.size)) {
             dst.setLastModified(System.currentTimeMillis())
             dst
@@ -2197,6 +2287,10 @@ class PrivateAlbumManager(
         onProgress: (done: Int, total: Int) -> Unit = { _, _ -> },
     ): OpResult = withContext(Dispatchers.IO) {
         if (items.isEmpty()) return@withContext OpResult(0, 0, "没有选中照片")
+        // 视频是独立分组：既不把图片移进「视频」，也禁止移动视频本身
+        if (target == PhotoCategory.VIDEO || items.any { it.photoCategory == PhotoCategory.VIDEO }) {
+            return@withContext OpResult(0, items.size, "视频暂不支持移动分组")
+        }
         val pending = items.filter { it.photoCategory != target }
         val skipped = items.size - pending.size
         if (pending.isEmpty()) {
@@ -2770,7 +2864,8 @@ class PrivateAlbumManager(
                 val useDirRel = if (topDir in STANDARD_TOP_DIRS) origDirRel else "Pictures"
                 val displayName = uniqueMediaName(useDirRel, origName)
                 val ext = displayName.substringAfterLast('.', "").lowercase()
-                val mime = MIME_BY_EXT[ext] ?: "image/*"
+                val itemVideo = item.photoCategory == PhotoCategory.VIDEO || ext in VIDEO_EXTS
+                val mime = MIME_BY_EXT[ext] ?: if (itemVideo) "video/mp4" else "image/*"
 
                 var inserted: Uri? = null
                 try {
@@ -2783,7 +2878,12 @@ class PrivateAlbumManager(
                             runCatching { put(MediaStore.MediaColumns.DATE_TAKEN, item.dateModified) }
                         }
                     }
-                    inserted = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                    val collection = if (itemVideo) {
+                        MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                    } else {
+                        MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                    }
+                    inserted = context.contentResolver.insert(collection, values)
                         ?: throw IllegalStateException("insert 失败")
                     var copied = false
                     context.contentResolver.openInputStream(docUri)?.use { input ->
@@ -2871,7 +2971,10 @@ class PrivateAlbumManager(
         private val MIME_BY_EXT = mapOf(
             "jpg" to "image/jpeg", "jpeg" to "image/jpeg", "png" to "image/png", "webp" to "image/webp",
             "gif" to "image/gif", "heic" to "image/heic", "heif" to "image/heif", "bmp" to "image/bmp",
+            "mp4" to "video/mp4", "mkv" to "video/x-matroska", "mov" to "video/quicktime",
+            "webm" to "video/webm", "3gp" to "video/3gpp", "m4v" to "video/mp4",
         )
+        private val VIDEO_EXTS = setOf("mp4", "mkv", "mov", "webm", "3gp", "m4v", "avi")
         private const val PREFS = "private_album"
         private const val KEY_TREE_URI = "saf_tree_uri"
         private const val KEY_DIRS_READY = "hidden_dirs_ready"

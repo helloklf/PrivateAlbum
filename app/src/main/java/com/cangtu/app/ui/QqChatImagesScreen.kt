@@ -165,6 +165,7 @@ private fun matchesSize(item: QqChatImage, filter: SizeFilter): Boolean = when (
 @Composable
 fun QqChatImagesScreen(
     source: ChatImageSource = ChatImageSource.QQ,
+    vm: AlbumViewModel,
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -234,11 +235,7 @@ fun QqChatImagesScreen(
     val videoViewerList = remember(sortedImages) { sortedImages.filter { it.isVideo } }
     val pageTitle = if (shapeFilter == ShapeFilter.VIDEO) "Telegram聊天视频" else source.title
     val inSelection = selectedPaths.isNotEmpty()
-    // 选区里包含视频时「保存」不可用（视频暂不支持保存），删除仍可用
-    val selectionHasVideo = remember(selectedPaths, images) {
-        val selected = selectedPaths
-        images.orEmpty().any { it.isVideo && it.path in selected }
-    }
+    var saveMenuExpanded by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         savedHashes = withContext(Dispatchers.IO) {
@@ -283,24 +280,43 @@ fun QqChatImagesScreen(
         scope.launch {
             var ok = 0
             var skipped = 0
+            var failed = 0
             val outDir = File(context.cacheDir, "qq_chat_work").apply { mkdirs() }
             targets.forEachIndexed { index, item ->
                 busyText = "正在保存 ${index + 1}/${targets.size}…"
-                if (withContext(Dispatchers.IO) { QqChatManager.isSaved(context, item) }) {
+                if (!item.isVideo && withContext(Dispatchers.IO) { QqChatManager.isSaved(context, item) }) {
+                    skipped++
+                    return@forEachIndexed
+                }
+                val videoExt = if (item.isVideo) item.name.substringAfterLast('.', "mp4").lowercase().ifBlank { "mp4" } else ""
+                val videoName = if (item.isVideo) QqChatManager.savedFileName(item, videoExt) else ""
+                if (item.isVideo && withContext(Dispatchers.IO) { QqChatManager.isVideoSaved(context, videoName) }) {
                     skipped++
                     return@forEachIndexed
                 }
                 val out = File(outDir, "qq_save_${System.nanoTime()}")
                 val exported = loader.exportOriginal(item, out)
                 if (exported) {
-                    val fmt = withContext(Dispatchers.IO) { QqChatManager.probeImageFormat(out) }
-                    val saved = saveImageToGallery(
-                        context,
-                        out,
-                        QqChatManager.savedFileName(item, fmt.ext),
-                        fmt.mime,
-                    )
-                    if (saved) ok++ else if (withContext(Dispatchers.IO) { QqChatManager.isSaved(context, item) }) skipped++
+                    if (item.isVideo) {
+                        val saved = saveVideoToGallery(
+                            context,
+                            out,
+                            videoName,
+                            videoMimeType(videoExt),
+                        )
+                        if (saved) ok++ else if (withContext(Dispatchers.IO) { QqChatManager.isVideoSaved(context, videoName) }) skipped++ else failed++
+                    } else {
+                        val fmt = withContext(Dispatchers.IO) { QqChatManager.probeImageFormat(out) }
+                        val saved = saveImageToGallery(
+                            context,
+                            out,
+                            QqChatManager.savedFileName(item, fmt.ext),
+                            fmt.mime,
+                        )
+                        if (saved) ok++ else if (withContext(Dispatchers.IO) { QqChatManager.isSaved(context, item) }) skipped++ else failed++
+                    }
+                } else {
+                    failed++
                 }
                 runCatching { out.delete() }
             }
@@ -308,12 +324,53 @@ fun QqChatImagesScreen(
             if (thenClear) selectedPaths = emptySet()
             savedHashes = withContext(Dispatchers.IO) { QqChatManager.loadSavedHashes(context) }
             val msg = buildString {
-                append("已保存 $ok 张")
-                if (skipped > 0) append("，跳过 $skipped 张已保存")
-                val failed = targets.size - ok - skipped
-                if (failed > 0) append("，失败 $failed 张")
+                append("已保存 $ok 项到本地相册")
+                if (skipped > 0) append("，跳过 $skipped 项已保存")
+                if (failed > 0) append("，失败 $failed 项")
             }
             Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    /** 把选中的聊天图片 / 视频导出到临时文件后写入隐私相册（图片进「其它」、视频进「视频」分组） */
+    fun saveSelectedToPrivacy() {
+        val targets = sortedImages.filter { it.path in selectedPaths }
+        if (targets.isEmpty() || busyText != null) return
+        scope.launch {
+            val outDir = File(context.cacheDir, "qq_chat_work").apply { mkdirs() }
+            val imports = ArrayList<PrivacyImportFile>()
+            var prepareFailed = 0
+            targets.forEachIndexed { index, item ->
+                busyText = "正在准备 ${index + 1}/${targets.size}…"
+                val out = File(outDir, "qq_priv_${System.nanoTime()}")
+                val exported = withContext(Dispatchers.IO) { loader.exportOriginal(item, out) }
+                if (exported) {
+                    val name = if (item.isVideo) {
+                        val ext = item.name.substringAfterLast('.', "mp4").lowercase().ifBlank { "mp4" }
+                        QqChatManager.savedFileName(item, ext)
+                    } else {
+                        val fmt = withContext(Dispatchers.IO) { QqChatManager.probeImageFormat(out) }
+                        QqChatManager.savedFileName(item, fmt.ext)
+                    }
+                    imports += PrivacyImportFile(out, name, item.isVideo, displayName = item.name)
+                } else {
+                    runCatching { out.delete() }
+                    prepareFailed++
+                }
+            }
+            if (imports.isEmpty()) {
+                busyText = null
+                Toast.makeText(context, "导出失败，无法保存到隐私相册", Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            busyText = "正在保存到隐私相册…"
+            vm.saveFilesToPrivacyAlbum(imports) { ok, _, msg ->
+                imports.forEach { runCatching { it.file.delete() } }
+                busyText = null
+                if (ok > 0) selectedPaths = emptySet()
+                val extra = if (prepareFailed > 0) "，导出失败 $prepareFailed 项" else ""
+                Toast.makeText(context, msg + extra, Toast.LENGTH_LONG).show()
+            }
         }
     }
 
@@ -442,12 +499,33 @@ fun QqChatImagesScreen(
                         onSelectAll = { selectAll() },
                         onInvert = { invertSelection() },
                     ) {
-                        TextButton(
-                            onClick = { saveSelected(thenClear = true) },
-                            enabled = busyText == null && !selectionHasVideo,
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                        ) {
-                            Text("保存", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
+                        Box {
+                            TextButton(
+                                onClick = { saveMenuExpanded = true },
+                                enabled = busyText == null,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            ) {
+                                Text("保存到", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
+                            }
+                            CompactPopupMenu(
+                                expanded = saveMenuExpanded,
+                                onDismissRequest = { saveMenuExpanded = false },
+                            ) {
+                                CompactMenuItem(
+                                    text = "本地相册",
+                                    onClick = {
+                                        saveMenuExpanded = false
+                                        saveSelected(thenClear = true)
+                                    },
+                                )
+                                CompactMenuItem(
+                                    text = "隐私相册",
+                                    onClick = {
+                                        saveMenuExpanded = false
+                                        saveSelectedToPrivacy()
+                                    },
+                                )
+                            }
                         }
                         TextButton(
                             onClick = { confirmDelete = true },
@@ -639,6 +717,7 @@ fun QqChatImagesScreen(
                 initialPath = item.path,
                 loader = loader,
                 source = source,
+                vm = vm,
                 onCurrentChange = { viewingPath = it.path },
                 onSaved = { savedItem -> savedHashes = savedHashes + QqChatManager.savedHash(savedItem) },
                 onClose = { viewingPath = null },
@@ -1132,6 +1211,7 @@ private fun QqChatImageViewer(
     initialPath: String,
     loader: QqChatImageLoader,
     source: ChatImageSource,
+    vm: AlbumViewModel,
     onCurrentChange: (QqChatImage) -> Unit,
     onSaved: (QqChatImage) -> Unit,
     onClose: () -> Unit,
@@ -1269,6 +1349,7 @@ private fun QqChatImageViewer(
                     isLandscape = isLandscape,
                     loader = loader,
                     source = source,
+                    vm = vm,
                     onSaved = onSaved,
                     onDeleted = onDeleted,
                 )
@@ -1284,6 +1365,7 @@ private fun QqChatDetailPage(
     isLandscape: Boolean,
     loader: QqChatImageLoader,
     source: ChatImageSource,
+    vm: AlbumViewModel,
     onSaved: (QqChatImage) -> Unit,
     onDeleted: (QqChatImage) -> Unit,
 ) {
@@ -1294,6 +1376,7 @@ private fun QqChatDetailPage(
     var actionBusy by remember(item.path) { mutableStateOf<String?>(null) }
     var saved by remember(item.path) { mutableStateOf<Boolean?>(null) }
     var confirmDelete by remember(item.path) { mutableStateOf(false) }
+    var saveMenuExpanded by remember(item.path) { mutableStateOf(false) }
 
     val mode = state?.mode
     LaunchedEffect(item.path) {
@@ -1394,6 +1477,35 @@ private fun QqChatDetailPage(
                 Toast.makeText(context, "已保存到相册", Toast.LENGTH_SHORT).show()
             } else {
                 Toast.makeText(context, "保存失败", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    /** 单张图片保存到隐私相册：导出临时文件后写入隐私相册「其它」分组 */
+    fun saveToPrivacy() {
+        if (actionBusy != null) return
+        scope.launch {
+            actionBusy = "正在保存…"
+            val dir = File(context.cacheDir, "qq_chat_work").apply { mkdirs() }
+            val out = File(dir, "qq_priv_${System.nanoTime()}")
+            val exported = withContext(Dispatchers.IO) { loader.exportOriginal(item, out) }
+            if (!exported) {
+                actionBusy = null
+                runCatching { out.delete() }
+                Toast.makeText(context, "导出失败，无法保存到隐私相册", Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            val name = if (item.isVideo) {
+                val ext = item.name.substringAfterLast('.', "mp4").lowercase().ifBlank { "mp4" }
+                QqChatManager.savedFileName(item, ext)
+            } else {
+                val fmt = withContext(Dispatchers.IO) { QqChatManager.probeImageFormat(out) }
+                QqChatManager.savedFileName(item, fmt.ext)
+            }
+            vm.saveFilesToPrivacyAlbum(listOf(PrivacyImportFile(out, name, item.isVideo, displayName = item.name))) { _, _, msg ->
+                actionBusy = null
+                runCatching { out.delete() }
+                Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
             }
         }
     }
@@ -1515,20 +1627,41 @@ private fun QqChatDetailPage(
                 Spacer(Modifier.weight(1f))
                 val alreadySaved = saved == true
                 // 与隐私相册云盘详情的「已下载」按钮一致：禁用态 TextButton 直接显示状态文字
-                TextButton(
-                    onClick = { saveOriginal() },
-                    enabled = !alreadySaved && actionBusy == null && state != null && !state.loading,
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-                    modifier = Modifier.height(36.dp),
-                ) {
-                    Text(
-                        when {
-                            alreadySaved -> "已保存"
-                            actionBusy == "正在保存…" -> "保存中…"
-                            else -> "保存"
-                        },
-                        style = MaterialTheme.typography.labelLarge,
-                    )
+                Box {
+                    TextButton(
+                        onClick = { saveMenuExpanded = true },
+                        enabled = !alreadySaved && actionBusy == null && state != null && !state.loading,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                        modifier = Modifier.height(36.dp),
+                    ) {
+                        Text(
+                            when {
+                                alreadySaved -> "已保存"
+                                actionBusy == "正在保存…" -> "保存中…"
+                                else -> "保存到"
+                            },
+                            style = MaterialTheme.typography.labelLarge,
+                        )
+                    }
+                    CompactPopupMenu(
+                        expanded = saveMenuExpanded,
+                        onDismissRequest = { saveMenuExpanded = false },
+                    ) {
+                        CompactMenuItem(
+                            text = "本地相册",
+                            onClick = {
+                                saveMenuExpanded = false
+                                saveOriginal()
+                            },
+                        )
+                        CompactMenuItem(
+                            text = "隐私相册",
+                            onClick = {
+                                saveMenuExpanded = false
+                                saveToPrivacy()
+                            },
+                        )
+                    }
                 }
                 TextButton(
                     onClick = { confirmDelete = true },
@@ -1623,6 +1756,15 @@ private fun QqChatDetailPage(
             },
         )
     }
+}
+
+private fun videoMimeType(ext: String): String = when (ext) {
+    "webm" -> "video/webm"
+    "mkv" -> "video/x-matroska"
+    "mov" -> "video/quicktime"
+    "3gp" -> "video/3gpp"
+    "m4v" -> "video/mp4"
+    else -> "video/mp4"
 }
 
 private fun formatQqSize(bytes: Long): String = when {

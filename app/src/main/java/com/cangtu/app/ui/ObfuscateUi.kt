@@ -384,6 +384,46 @@ internal suspend fun saveImageToGallery(
         }
     }
 
+/** 把视频文件写入系统相册 Movies/藏图，失败时回滚插入的记录 */
+internal suspend fun saveVideoToGallery(
+    context: Context,
+    source: File,
+    fileName: String,
+    mimeType: String = "video/mp4",
+): Boolean =
+    withContext(Dispatchers.IO) {
+        if (!source.exists() || source.length() <= 0) return@withContext false
+        val resolver = context.contentResolver
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+            put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
+            put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/藏图")
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val uri = runCatching {
+            resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+        }.getOrNull() ?: return@withContext false
+        try {
+            val copied = source.inputStream().use { input ->
+                resolver.openOutputStream(uri)?.use { output ->
+                    input.copyTo(output)
+                    true
+                } ?: false
+            }
+            if (!copied) error("写入相册失败")
+            resolver.update(
+                uri,
+                ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },
+                null,
+                null,
+            )
+            true
+        } catch (_: Exception) {
+            runCatching { resolver.delete(uri, null, null) }
+            false
+        }
+    }
+
 /** 详情页「分享」按钮：点击弹出 ContextMenu，选择原图分享 / 混淆分享 */
 @Composable
 fun ShareMenuButton(

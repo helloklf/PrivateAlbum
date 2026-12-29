@@ -86,7 +86,12 @@ class CloudBackupManager(
         val name: String,
         val size: Long,
         val thumbnailUrl: String = "",
-    )
+    ) {
+        /** 是否为视频文件（「视频」分类目录，或扩展名是常见视频格式） */
+        val isVideo: Boolean
+            get() = categoryLabel == PhotoCategory.VIDEO.label ||
+                name.substringAfterLast('.', "").lowercase() in VIDEO_EXTS
+    }
 
     /**
      * 读取云端「藏图备份/<分类>/」下的全部文件（目录不存在返回空）。
@@ -754,6 +759,10 @@ class CloudBackupManager(
         onProgress: (done: Int, total: Int) -> Unit = { _, _ -> },
     ): CloudMoveResult = withContext(Dispatchers.IO) {
         if (files.isEmpty()) return@withContext CloudMoveResult(0, 0, "没有选中照片")
+        // 视频是独立分组：既不把图片移进「视频」，也禁止移动视频本身
+        if (target == PhotoCategory.VIDEO || files.any { it.isVideo }) {
+            return@withContext CloudMoveResult(0, files.size, "视频暂不支持移动分组")
+        }
         val pending = files.filter { it.categoryLabel != target.label }
         val skipped = files.size - pending.size
         if (pending.isEmpty()) {
@@ -821,6 +830,7 @@ class CloudBackupManager(
     companion object {
         private const val TAG = "CangTu"
         const val ROOT_FOLDER = "藏图备份"
+        private val VIDEO_EXTS = setOf("mp4", "mkv", "mov", "webm", "3gp", "m4v", "avi")
         // 上传 4 并发、下载 8 并发（之前上传降为 2 并发是误以为是中移云盘限流，实际是 04010327 错误码被误判为授权过期）
         private const val UPLOAD_CONCURRENCY = 4
         private const val DOWNLOAD_CONCURRENCY = 8

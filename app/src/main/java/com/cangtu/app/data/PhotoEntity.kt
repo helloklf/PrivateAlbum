@@ -10,7 +10,9 @@ enum class PhotoCategory(val key: String, val label: String) {
     ANIME("ANIME", "动漫"),
     PERSON("PERSON", "人物"),
     SCREENSHOT("SCREENSHOT", "截图"),
-    OTHER("OTHER", "其它");
+    OTHER("OTHER", "其它"),
+    /** 视频：不参与图片模型分类，单独成组（主界面标签末尾、隐私相册 / 云端「视频」分组） */
+    VIDEO("VIDEO", "视频");
 
     companion object {
         fun fromKey(key: String?): PhotoCategory = entries.firstOrNull { it.key == key } ?: OTHER
@@ -84,6 +86,7 @@ data class PhotoEntity(
                 PhotoCategory.PERSON -> p("实拍人物")
                 PhotoCategory.SCREENSHOT -> maxOf(p("截图UI"), p("图文海报"))
                 PhotoCategory.OTHER -> maxOf(p("图文海报"), p("实拍其它"))
+                PhotoCategory.VIDEO -> 0f
             }
             return target >= 0.995f
         }
@@ -95,7 +98,9 @@ data class PhotoEntity(
     val strictCategory: PhotoCategory
         get() = when {
             userLabel != null -> effectiveCategory
-            effectiveCategory == PhotoCategory.OTHER || perfectMatch -> effectiveCategory
+            effectiveCategory == PhotoCategory.OTHER ||
+                effectiveCategory == PhotoCategory.VIDEO ||
+                perfectMatch -> effectiveCategory
             else -> PhotoCategory.OTHER
         }
 }

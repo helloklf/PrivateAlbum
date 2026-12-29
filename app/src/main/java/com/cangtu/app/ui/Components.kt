@@ -123,6 +123,7 @@ val PhotoCategory.badgeColor: Color
         PhotoCategory.PERSON -> Color(0xFF66BB6A)
         PhotoCategory.SCREENSHOT -> Color(0xFF26A69A)
         PhotoCategory.OTHER -> Color(0xFF9FA8B8)
+        PhotoCategory.VIDEO -> Color(0xFF7E57C2)
     }
 
 /** 网格里的小分类标签：半透明深色胶囊 + 分类色圆点 + 文字；large=true 用于详情页标题旁的大号标签 */

@@ -429,6 +429,21 @@ object QqChatManager {
         out
     }.getOrDefault(emptySet())
 
+    /** 校验同名视频文件是否已经保存到系统相册 Movies/藏图 */
+    fun isVideoSaved(context: Context, fileName: String): Boolean = runCatching {
+        val resolver = context.contentResolver
+        val selection = "${MediaStore.Video.Media.DISPLAY_NAME} = ? AND " +
+            "${MediaStore.Video.Media.RELATIVE_PATH} LIKE ?"
+        val args = arrayOf(fileName, "${Environment.DIRECTORY_MOVIES}/藏图%")
+        resolver.query(
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+            arrayOf(MediaStore.Video.Media._ID),
+            selection,
+            args,
+            null,
+        )?.use { it.moveToFirst() } == true
+    }.getOrDefault(false)
+
     /** 校验这张 QQ 图片是否已经保存到相册（按哈希文件名前缀 + Pictures/藏图 目录查询，不限于扩展名） */
     fun isSaved(context: Context, item: QqChatImage): Boolean = runCatching {
         val resolver = context.contentResolver

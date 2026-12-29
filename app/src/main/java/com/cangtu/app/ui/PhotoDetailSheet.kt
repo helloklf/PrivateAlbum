@@ -673,7 +673,7 @@ private fun PhotoPageInfo(
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        PhotoCategory.entries.forEach { category ->
+        PhotoCategory.entries.filter { it != PhotoCategory.VIDEO }.forEach { category ->
             val selected = shownCategory == category
             CompactCategoryChip(
                 label = category.label,

@@ -66,6 +66,14 @@ internal fun parseInvalidMediaId(message: String?): Long? {
     return m.groupValues[1].toLongOrNull()
 }
 
+/** 待导入隐私相册的外部文件（聊天图片/视频「保存到隐私相册」用） */
+data class PrivacyImportFile(
+    val file: File,
+    val fileName: String,
+    val isVideo: Boolean,
+    val displayName: String = fileName,
+)
+
 /** 隐藏/恢复/云备份等批量操作的进度（驱动界面上的进度对话框；云备份可停止） */
 data class OpProgress(
     val active: Boolean = false,
@@ -325,6 +333,97 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
     // ---------------- 隐私相册（.nomedia 隐藏目录） ----------------
 
     private val privateAlbum = PrivateAlbumManager(app, dao)
+
+    /**
+     * 把聊天页面导出的临时文件保存进隐私相册：
+     * 视频归入「视频」分组，图片归入「其它」分组，自动生成预览图并写入隐藏目录清单。
+     * 调用方负责在完成后清理临时文件。
+     */
+    fun saveFilesToPrivacyAlbum(
+        files: List<PrivacyImportFile>,
+        onResult: (ok: Int, failed: Int, message: String) -> Unit,
+    ) {
+        if (files.isEmpty()) {
+            onResult(0, 0, "没有需要保存的内容")
+            return
+        }
+        viewModelScope.launch {
+            var firstError: String? = null
+            val (ok, failed, skipped) = withContext(Dispatchers.IO) {
+                if (!privateAlbum.canAccessHiddenFiles()) {
+                    firstError = "保存到隐私相册需要 root 或授权 Pictures 目录"
+                    return@withContext Triple(0, files.size, 0)
+                }
+                // 隐私相册文件按 <sha256>.<扩展名> 命名：先算出内容哈希，已存在同哈希文件直接跳过
+                val existingHashes = HashSet<String>()
+                runCatching {
+                    dao.getHidden().forEach { h ->
+                        HashName.shaFromName(h.hiddenPath.substringAfterLast('/'))?.let { existingHashes += it }
+                    }
+                    dao.getHiddenTrash().forEach { h ->
+                        HashName.shaFromName(h.hiddenPath.substringAfterLast('/'))?.let { existingHashes += it }
+                    }
+                }
+                var ok = 0
+                var failed = 0
+                var skipped = 0
+                var existingMin = runCatching { dao.getHidden().minOfOrNull { it.mediaId } ?: 0L }.getOrDefault(0L)
+                for (item in files) {
+                    val sha = try {
+                        HashName.sha256File(item.file)
+                    } catch (e: Exception) {
+                        Log.w(TAG, "保存到隐私相册计算哈希失败：${item.fileName}", e)
+                        failed++
+                        if (firstError == null) firstError = e.message ?: "计算哈希失败"
+                        continue
+                    }
+                    if (sha in existingHashes) {
+                        skipped++
+                        continue
+                    }
+                    val mediaId = if (existingMin < 0) existingMin - 1 else -1L
+                    val category = if (item.isVideo) PhotoCategory.VIDEO else PhotoCategory.OTHER
+                    val ext = HashName.extFromName(item.fileName) ?: if (item.isVideo) "mp4" else "jpg"
+                    val hiddenName = HashName.fileName(sha, ext)
+                    try {
+                        val row = privateAlbum.importHiddenFromTemp(
+                            temp = item.file,
+                            categoryLabel = category.label,
+                            fileName = hiddenName,
+                            categoryKey = category.key,
+                            mediaId = mediaId,
+                            source = HiddenPhotoEntity.SOURCE_LOCAL,
+                            displayName = item.displayName,
+                        )
+                        if (row != null) {
+                            dao.upsertHidden(listOf(row))
+                            existingMin = mediaId
+                            existingHashes += sha
+                            ok++
+                        } else {
+                            failed++
+                            if (firstError == null) firstError = "写入隐私相册失败"
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "保存到隐私相册失败：${item.fileName}", e)
+                        failed++
+                        if (firstError == null) firstError = e.message ?: "未知错误"
+                    }
+                }
+                if (ok > 0) runCatching { privateAlbum.writeHiddenManifest() }
+                Triple(ok, failed, skipped)
+            }
+            val message = when {
+                ok == 0 && skipped > 0 -> "已在隐私相册中，跳过 $skipped 项"
+                ok == 0 -> "保存到隐私相册失败：${firstError ?: "未知错误"}"
+                skipped > 0 && failed > 0 -> "已保存 $ok 项到隐私相册，跳过 $skipped 项已存在，$failed 项失败"
+                skipped > 0 -> "已保存 $ok 项到隐私相册，跳过 $skipped 项已存在"
+                failed > 0 -> "已保存 $ok 项到隐私相册，$failed 项失败"
+                else -> "已保存 $ok 项到隐私相册"
+            }
+            onResult(ok, failed, message)
+        }
+    }
 
     // ---------------- 中移云盘备份 ----------------
 
@@ -954,15 +1053,21 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
             }
             while (true) {
                 try {
-                    val uris = valid.map { ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, it) }
+                    val uris = valid.map { mediaUriForId(it) }
                     val pi = MediaStore.createWriteRequest(app.contentResolver, uris)
                     Log.i(TAG, "requestHide ids=$valid skipped=$skipped")
                     onSystemConfirm(pi.intentSender, valid, skipped)
                     return@launch
                 } catch (e: IllegalArgumentException) {
                     // 系统判定某张照片已不存在/无法访问（Invalid Uri）：只剔掉它，其余继续
-                    val badId = parseInvalidMediaId(e.message)
-                    if (badId == null || badId !in valid) {
+                    val badRaw = parseInvalidMediaId(e.message)
+                    val badId = when {
+                        badRaw == null -> null
+                        badRaw in valid -> badRaw
+                        -badRaw in valid -> -badRaw
+                        else -> null
+                    }
+                    if (badId == null) {
                         Log.w(TAG, "requestHide 失败", e)
                         onError(e.message ?: "无法发起隐藏请求")
                         return@launch
@@ -988,21 +1093,27 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
         val out = HashSet<Long>()
         for (chunk in ids.chunked(400)) {
             val idsInChunk = HashSet<Long>()
-            val placeholders = chunk.joinToString(",") { "?" }
-            try {
-                app.contentResolver.query(
-                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                    arrayOf(MediaStore.MediaColumns._ID),
-                    "${MediaStore.MediaColumns._ID} IN ($placeholders)",
-                    chunk.map { it.toString() }.toTypedArray(),
-                    null,
-                )?.use { c ->
-                    while (c.moveToNext()) idsInChunk += c.getLong(0)
+            // 负数 id 是视频，不走图片表查询，直接检查可读性
+            val videoIds = chunk.filter { it < 0 }
+            val imageIds = chunk.filter { it >= 0 }
+            idsInChunk += videoIds
+            if (imageIds.isNotEmpty()) {
+                val placeholders = imageIds.joinToString(",") { "?" }
+                try {
+                    app.contentResolver.query(
+                        MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                        arrayOf(MediaStore.MediaColumns._ID),
+                        "${MediaStore.MediaColumns._ID} IN ($placeholders)",
+                        imageIds.map { it.toString() }.toTypedArray(),
+                        null,
+                    )?.use { c ->
+                        while (c.moveToNext()) idsInChunk += c.getLong(0)
+                    }
+                } catch (e: Exception) {
+                    // 查询失败时不预先剔除，交给后面的 createWriteRequest / 隐藏流程逐张处理
+                    Log.w(TAG, "查询照片是否仍存在失败: $e")
+                    idsInChunk += imageIds
                 }
-            } catch (e: Exception) {
-                // 查询失败时不预先剔除，交给后面的 createWriteRequest / 隐藏流程逐张处理
-                Log.w(TAG, "查询照片是否仍存在失败: $e")
-                idsInChunk += chunk
             }
             for (id in idsInChunk) {
                 if (isReadableMedia(id)) out += id
@@ -1016,7 +1127,7 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
      * 此时查得到 id 但打开原路径会报 FileNotFoundException，需要当作已不存在跳过。
      */
     private fun isReadableMedia(id: Long): Boolean {
-        val uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id)
+        val uri = mediaUriForId(id)
         return try {
             app.contentResolver.openFileDescriptor(uri, "r")?.use { true } ?: false
         } catch (e: java.io.FileNotFoundException) {
@@ -1125,9 +1236,7 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
                 return@launch
             }
             try {
-                val uris = pending.trashIds.map {
-                    ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, it)
-                }
+                val uris = pending.trashIds.map { mediaUriForId(it) }
                 val pi = MediaStore.createTrashRequest(app.contentResolver, uris, true)
                 pendingCopyHide = pending
                 Log.i(TAG, "prepareHideCopy ids=${pending.trashIds} 等待系统移入回收站确认")
@@ -1340,7 +1449,12 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
                 cloudOriginalCache[cf.fileId]?.takeIf { it.exists() } ?: run {
                     val loaded = withContext(Dispatchers.IO) {
                         val dir = File(app.cacheDir, "cloud139_view").apply { mkdirs() }
-                        val dst = File(dir, "${cf.fileId}.img")
+                        val ext = if (cf.isVideo) {
+                            cf.name.substringAfterLast('.', "mp4").lowercase().ifBlank { "mp4" }
+                        } else {
+                            "img"
+                        }
+                        val dst = File(dir, "${cf.fileId}.$ext")
                         if (dst.exists() && dst.length() > 0 && (cf.size <= 0 || dst.length() == cf.size)) {
                             dst.setLastModified(System.currentTimeMillis())
                             dst
@@ -1380,6 +1494,35 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
                 }
             }
             onResult(file)
+        }
+    }
+
+    /** 云端视频在线播放：只取 CDN 下载直链，不下载整个文件 */
+    fun getCloudVideoUrl(cf: CloudBackupManager.CloudFile, onResult: (String?) -> Unit) {
+        viewModelScope.launch {
+            val auth = _cloudAuth.value
+            if (auth == null) {
+                onResult(null)
+                return@launch
+            }
+            val url = withContext(Dispatchers.IO) {
+                try {
+                    val client = Cloud139Client(auth.token, onTokenRefreshed = { t, exp ->
+                        cloudStore.updateToken(t, exp)
+                        _cloudAuth.value = cloudStore.load()
+                    })
+                    client.prepare()
+                    client.getDownloadUrl(cf.fileId)
+                } catch (e: Cloud139Client.AuthExpiredException) {
+                    _cloudExpired.value = true
+                    Log.w(TAG, "获取云端视频地址：授权已失效", e)
+                    null
+                } catch (e: Exception) {
+                    Log.w(TAG, "获取云端视频地址失败：${cf.name}", e)
+                    null
+                }
+            }
+            onResult(url)
         }
     }
 

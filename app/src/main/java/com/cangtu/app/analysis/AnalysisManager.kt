@@ -88,7 +88,12 @@ class AnalysisManager(
         val staleIds = existing.keys.filter { it !in aliveIds }
         staleIds.chunked(500).forEach { chunk -> dao.deleteByIds(chunk) }
 
-        val todo = media.filter { item -> force || existing[item.id]?.signature != item.signature }
+        val todo = media.filter { item ->
+            val old = existing[item.id]
+            // 视频统一归入「视频」分组；旧版本视频曾记为「其它」，这里顺带补正
+            force || old?.signature != item.signature ||
+                (item.isVideo && old?.category != PhotoCategory.VIDEO.key)
+        }
         if (todo.isEmpty()) {
             Log.i(TAG, "没有新增或变化的照片，相册共 ${media.size} 张")
             _progress.value = AnalysisProgress(
@@ -129,7 +134,7 @@ class AnalysisManager(
                                 val result = if (item.isVideo) {
                                     // 视频不送去视觉模型/OCR 分类，统一归入「其它」（仅展示与播放）
                                     AnalysisResult(
-                                        category = PhotoCategory.OTHER,
+                                        category = PhotoCategory.VIDEO,
                                         confidence = 0f,
                                         reasons = listOf("视频（不参与图片分类）"),
                                         faceCount = 0,

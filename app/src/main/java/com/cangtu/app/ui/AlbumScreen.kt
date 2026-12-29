@@ -178,9 +178,10 @@ private sealed interface AlbumGridEntry {
 /** 相册瘦身弹窗的连续阶段：检索/比对 -> 选择方式 -> 确认 -> 执行 -> 结果提示 */
 private enum class CleanupStage { HIDDEN, SELECT, SCANNING, CONFIRM, EXECUTING, MESSAGE }
 
-// 首页标签页下标：0 = 全部，1.. = PhotoCategory.entries，最后 = 视频（追加在分类末尾）
+// 首页标签页下标：0 = 全部，1.. = 图片分类，最后 = 视频（追加在分类末尾）
+private val IMAGE_CATEGORIES = PhotoCategory.entries.filter { it != PhotoCategory.VIDEO }
 private const val TAB_ALL = 0
-private val TAB_VIDEO = PhotoCategory.entries.size + 1
+private val TAB_VIDEO = IMAGE_CATEGORIES.size + 1
 
 // 首页排序方式上次选择（排序字段 + 方向分开存，与隐私相册互不影响）
 private const val KEY_ALBUM_SORT = "album_sort"
@@ -219,7 +220,7 @@ private fun filterAlbumPhotos(
         TAB_VIDEO -> photos.filter { it.isVideo }
         else -> {
             // 视频不参与图片分类，只在「全部」和「视频」页展示
-            val target = PhotoCategory.entries.getOrNull(tab - 1) ?: return emptyList()
+            val target = IMAGE_CATEGORIES.getOrNull(tab - 1) ?: return emptyList()
             photos.filter { !it.isVideo && categoryOf[it.mediaId] == target }
         }
     }
@@ -235,7 +236,7 @@ private fun scopeGroupsForTab(
 ): List<PhotoGroup> {
     if (tab == TAB_ALL) return photoGroups
     if (tab == TAB_VIDEO) return emptyList()
-    val target = PhotoCategory.entries.getOrNull(tab - 1) ?: return emptyList()
+    val target = IMAGE_CATEGORIES.getOrNull(tab - 1) ?: return emptyList()
     return photoGroups.mapNotNull { group ->
         val scopedIds = group.memberIds.filterTo(HashSet()) { categoryOf[it] == target }
         if (scopedIds.isEmpty()) {
@@ -295,10 +296,10 @@ fun AlbumScreen(vm: AlbumViewModel) {
     // 分类分页：横向滑动切换分组时内容跟手连续滑动
     val pagerState = rememberPagerState(
         initialPage = selectedTab,
-        pageCount = { PhotoCategory.entries.size + 2 },
+        pageCount = { IMAGE_CATEGORIES.size + 2 },
     )
     // 每个分组各自记住网格滚动位置，进图集详情再返回或滑回原分组时保持原来的浏览位置
-    val pageGridStates = List(PhotoCategory.entries.size + 2) { rememberLazyGridState() }
+    val pageGridStates = List(IMAGE_CATEGORIES.size + 2) { rememberLazyGridState() }
     var openedGroupId by rememberSaveable { mutableStateOf<Long?>(null) }
     // 详情关闭后仍保留最近打开的图集 id，等退场动画结束后再真正卸载内容
     var displayedGroupId by rememberSaveable { mutableStateOf<Long?>(null) }
@@ -332,25 +333,25 @@ fun AlbumScreen(vm: AlbumViewModel) {
     // QQ 聊天图片查看页（需要 root）
     var showQqChat by rememberSaveable { mutableStateOf(false) }
     if (showQqChat) {
-        QqChatImagesScreen(source = ChatImageSource.QQ, onBack = { showQqChat = false })
+        QqChatImagesScreen(source = ChatImageSource.QQ, vm = vm, onBack = { showQqChat = false })
         return
     }
     // 微信聊天图片查看页（需要 root）
     var showWechatChat by rememberSaveable { mutableStateOf(false) }
     if (showWechatChat) {
-        QqChatImagesScreen(source = ChatImageSource.WECHAT, onBack = { showWechatChat = false })
+        QqChatImagesScreen(source = ChatImageSource.WECHAT, vm = vm, onBack = { showWechatChat = false })
         return
     }
     // 微信公众号文章图片查看页（需要 root，解析微信 WebView 缓存）
     var showWechatMp by rememberSaveable { mutableStateOf(false) }
     if (showWechatMp) {
-        QqChatImagesScreen(source = ChatImageSource.WECHAT_MP, onBack = { showWechatMp = false })
+        QqChatImagesScreen(source = ChatImageSource.WECHAT_MP, vm = vm, onBack = { showWechatMp = false })
         return
     }
     // Telegram 聊天图片查看页（需要 root，读取 Telegram 缓存目录）
     var showTelegramChat by rememberSaveable { mutableStateOf(false) }
     if (showTelegramChat) {
-        QqChatImagesScreen(source = ChatImageSource.TELEGRAM, onBack = { showTelegramChat = false })
+        QqChatImagesScreen(source = ChatImageSource.TELEGRAM, vm = vm, onBack = { showTelegramChat = false })
         return
     }
 
@@ -575,7 +576,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
 
     // 切换分组（点击标签页）：越界忽略，并清空当前选择避免误删不在视野里的照片
     fun switchCategoryTab(target: Int) {
-        if (target !in 0..(PhotoCategory.entries.size + 1)) return
+        if (target !in 0..(IMAGE_CATEGORIES.size + 1)) return
         selectedIds = emptySet()
         selectedTab = target
         scope.launch {
@@ -602,7 +603,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
     // 一次遍历同时算出每张照片的归属分组和分组计数，避免改标签/切分组时对每张照片重复计算 strictCategory
     val categoryIndex = remember(photos, strictGrouping) {
         val byId = HashMap<Long, PhotoCategory>(photos.size * 2)
-        val counts = PhotoCategory.entries.associateWith { 0 }.toMutableMap()
+        val counts = IMAGE_CATEGORIES.associateWith { 0 }.toMutableMap()
         for (p in photos) {
             // 视频不参与图片分类，也不计入各分组数量
             if (p.isVideo) continue
@@ -1145,6 +1146,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
                                 total = photos.size,
                                 counts = counts,
                                 selected = selectedTab,
+                                categories = IMAGE_CATEGORIES,
                                 onSelect = { switchCategoryTab(it) },
                                 extraTabs = listOf("视频" to videoCount),
                             )
@@ -1999,7 +2001,7 @@ private fun SelectionBar(
                     expanded = categoryMenuExpanded,
                     onDismissRequest = { categoryMenuExpanded = false },
                 ) {
-                    PhotoCategory.entries.forEach { category ->
+                    IMAGE_CATEGORIES.forEach { category ->
                         CompactMenuItem(
                             text = category.label,
                             dotColor = category.badgeColor,
@@ -2015,12 +2017,8 @@ private fun SelectionBar(
         },
     ) {
         val compact = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
-        TextButton(onClick = onHide, enabled = mediaActionsEnabled, contentPadding = compact) {
-            Text(
-                "隐藏",
-                color = if (mediaActionsEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.38f),
-                fontWeight = FontWeight.SemiBold,
-            )
+        TextButton(onClick = onHide, contentPadding = compact) {
+            Text("隐藏", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
         }
         TextButton(onClick = onDelete, contentPadding = compact) {
             Text("删除", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.SemiBold)

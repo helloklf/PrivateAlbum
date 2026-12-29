@@ -3,7 +3,9 @@ package com.cangtu.app.ui
 import android.content.Context
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.widget.MediaController
 import android.widget.Toast
+import android.widget.VideoView
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -119,6 +121,7 @@ import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.DialogWindowProvider
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
@@ -129,6 +132,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.cangtu.app.data.Cloud139Client
 import com.cangtu.app.data.Cloud139Store
 import com.cangtu.app.data.CloudBackupManager
 import com.cangtu.app.data.HiddenPhotoEntity
@@ -1077,6 +1081,9 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                 PrivateSelectionBar(
                     count = selectedPaths.size,
                     totalInView = filtered.size,
+                    moveEnabled = selectedPaths.none { path ->
+                        items.firstOrNull { it.hiddenPath == path }?.photoCategory == PhotoCategory.VIDEO
+                    },
                     onSelectAll = {
                         val all = filtered.map { it.hiddenPath }.toSet()
                         selectedPaths = if (selectedPaths.size >= all.size && all.isNotEmpty()) emptySet() else all
@@ -1098,6 +1105,7 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                     count = selectedCloudKeys.size,
                     totalInView = cloudFiltered.size,
                     moveEnabled = !anyOpActive,
+                    showMoveAction = selectedCloudFiles.none { it.isVideo },
                     downloadEnabled = selectedCloudDownloadable.isNotEmpty() && !anyOpActive,
                     deleteEnabled = !anyOpActive,
                     onSelectAll = {
@@ -1963,13 +1971,25 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                             .padding(start = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        ObfuscateMenuButton(
-                            activeMode = currentMode,
-                            busy = currentBusy,
-                            enabled = currentPageItem != null,
-                            onSelect = { mode -> currentPageItem?.let { selectObfuscate(it, mode) } },
-                            onShowOriginal = { currentKey?.let { preview.showOriginal(it) } },
-                        )
+                        if (currentPageItem?.photoCategory == PhotoCategory.VIDEO) {
+                            Box(Modifier.size(32.dp), contentAlignment = Alignment.Center) {
+                                Text(
+                                    "视频",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    maxLines = 1,
+                                )
+                            }
+                        } else {
+                            ObfuscateMenuButton(
+                                activeMode = currentMode,
+                                busy = currentBusy,
+                                enabled = currentPageItem != null,
+                                onSelect = { mode -> currentPageItem?.let { selectObfuscate(it, mode) } },
+                                onShowOriginal = { currentKey?.let { preview.showOriginal(it) } },
+                            )
+                        }
                         Text(
                             text = currentResolution?.let { (w, h) -> "$w × $h" } ?: "",
                             style = MaterialTheme.typography.bodySmall,
@@ -2006,17 +2026,23 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                 val item = filtered.getOrNull(page) ?: return@HorizontalPager
                 // 详情显示原图（通过 root/SAF 取到缓存文件）；加载完成前先用 800px 预览占位
                 var originalFile by remember(item.hiddenPath) { mutableStateOf<File?>(null) }
-                LaunchedEffect(item.hiddenPath) {
+                var loadDone by remember(item.hiddenPath) { mutableStateOf(false) }
+                var loadTick by remember(item.hiddenPath) { mutableStateOf(0) }
+                LaunchedEffect(item.hiddenPath, loadTick) {
+                    loadDone = false
                     vm.loadHiddenOriginal(item) { res ->
                         originalFile = res.file
                         res.resolution?.let { resolutionMap[item.hiddenPath] = it }
+                        loadDone = true
                     }
                 }
                 val itemKey = item.hiddenPath
+                val isVideoItem = item.photoCategory == PhotoCategory.VIDEO
                 val activeMode = preview.modeOf(itemKey)
                 val transformedFile = preview.transformedFile(itemKey)
                 // 原图加载完成后异步检查：有 COM 标记或像素特征命中混淆图时，自动解混淆显示
                 LaunchedEffect(originalFile) {
+                    if (isVideoItem) return@LaunchedEffect
                     val f = originalFile ?: return@LaunchedEffect
                     if (preview.hasAutoChecked(itemKey)) return@LaunchedEffect
                     val marked = withContext(Dispatchers.IO) { ImageObfuscator.isObfuscatedFile(f) }
@@ -2033,6 +2059,17 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                             .clip(RoundedCornerShape(14.dp))
                             .background(MaterialTheme.colorScheme.surfaceVariant),
                     ) {
+                        if (isVideoItem) {
+                            PrivateVideoPlayer(
+                                file = originalFile,
+                                url = null,
+                                placeholder = hiddenPreviewFile(context, item.mediaId),
+                                loading = !loadDone,
+                                failed = loadDone && originalFile == null,
+                                onRetry = { loadTick++ },
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        } else {
                         val showingOriginal = originalFile != null
                         AsyncImage(
                             model = ImageRequest.Builder(context)
@@ -2058,6 +2095,7 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                                     .align(Alignment.BottomEnd)
                                     .padding(10.dp),
                             )
+                        }
                         }
                     }
                     },
@@ -2109,6 +2147,7 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         val btnPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp)
+                        if (!isVideoItem) {
                         FilledTonalButton(
                             onClick = {
                                 // 左上角已选混淆/解混淆时，用处理后的图片设为壁纸
@@ -2166,6 +2205,7 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                                 }
                             },
                         )
+                        }
                         Spacer(Modifier.weight(1f))
                         TextButton(
                             onClick = {
@@ -2284,13 +2324,25 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                             .padding(start = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        ObfuscateMenuButton(
-                            activeMode = currentCloudMode,
-                            busy = currentCloudBusy,
-                            enabled = currentCloud != null,
-                            onSelect = { mode -> currentCloud?.let { selectCloudObfuscate(it, mode) } },
-                            onShowOriginal = { currentCloudKey?.let { preview.showOriginal(it) } },
-                        )
+                        if (currentCloud?.isVideo == true) {
+                            Box(Modifier.size(32.dp), contentAlignment = Alignment.Center) {
+                                Text(
+                                    "视频",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    maxLines = 1,
+                                )
+                            }
+                        } else {
+                            ObfuscateMenuButton(
+                                activeMode = currentCloudMode,
+                                busy = currentCloudBusy,
+                                enabled = currentCloud != null,
+                                onSelect = { mode -> currentCloud?.let { selectCloudObfuscate(it, mode) } },
+                                onShowOriginal = { currentCloudKey?.let { preview.showOriginal(it) } },
+                            )
+                        }
                         Text(
                             text = currentResolution?.let { (w, h) -> "$w × $h" } ?: "",
                             style = MaterialTheme.typography.bodySmall,
@@ -2325,12 +2377,38 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
             ) { page ->
                 val cf = cloudPagerList.getOrNull(page) ?: return@HorizontalPager
                 val localMatch = localMatchOf(cf)
+                val isVideo = cf.isVideo
                 var originalFile by remember(cf.fileId, localMatch?.mediaId) { mutableStateOf<File?>(null) }
+                var streamUrl by remember(cf.fileId) { mutableStateOf<String?>(null) }
+                var streamFailed by remember(cf.fileId) { mutableStateOf(false) }
                 var loadState by remember(cf.fileId, localMatch?.mediaId) { mutableStateOf(0) } // 0 加载中 1 成功 2 失败
                 var retryTick by remember(cf.fileId) { mutableStateOf(0) }
-                LaunchedEffect(cf.fileId, retryTick, localMatch?.mediaId) {
+                LaunchedEffect(cf.fileId, retryTick, localMatch?.mediaId, streamFailed) {
                     loadState = 0
-                    if (localMatch != null) {
+                    if (!streamFailed) streamUrl = null
+                    if (isVideo && localMatch == null) {
+                        if (streamFailed) {
+                            // 在线播放失败，降级为下载到本地临时文件再播放
+                            vm.loadCloudOriginal(cf) { f ->
+                                originalFile = f
+                                loadState = if (f != null) 1 else 2
+                            }
+                        } else {
+                            // 云端视频优先在线流式播放：只取直链，不下载整个文件
+                            vm.getCloudVideoUrl(cf) { url ->
+                                if (url != null) {
+                                    streamUrl = url
+                                    loadState = 1
+                                } else {
+                                    // 直链获取失败时降级为下载到本地临时文件再播放
+                                    vm.loadCloudOriginal(cf) { f ->
+                                        originalFile = f
+                                        loadState = if (f != null) 1 else 2
+                                    }
+                                }
+                            }
+                        }
+                    } else if (localMatch != null) {
                         // 本地隐私相册里已有这张：直接读本地原图，不再下载云端版本
                         vm.loadHiddenOriginal(localMatch) { res ->
                             originalFile = res.file
@@ -2345,6 +2423,7 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                     }
                 }
                 LaunchedEffect(originalFile) {
+                    if (isVideo) return@LaunchedEffect
                     val f = originalFile ?: return@LaunchedEffect
                     if (cf.fileId in resolutionMap) return@LaunchedEffect
                     val size = withContext(Dispatchers.IO) {
@@ -2356,6 +2435,7 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                 }
                 // 原图加载完成后异步检查：有 COM 标记或像素特征命中混淆图时，自动解混淆显示
                 LaunchedEffect(originalFile) {
+                    if (isVideo) return@LaunchedEffect
                     val f = originalFile ?: return@LaunchedEffect
                     if (preview.hasAutoChecked(cf.fileId)) return@LaunchedEffect
                     val marked = withContext(Dispatchers.IO) { ImageObfuscator.isObfuscatedFile(f) }
@@ -2377,7 +2457,20 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                             .background(MaterialTheme.colorScheme.surfaceVariant),
                         contentAlignment = Alignment.Center,
                     ) {
-                        if (transformedFile != null) {
+                        if (isVideo) {
+                            PrivateVideoPlayer(
+                                file = originalFile,
+                                url = streamUrl,
+                                placeholder = localPreview,
+                                loading = loadState == 0,
+                                failed = loadState == 2,
+                                onRetry = { retryTick++ },
+                                modifier = Modifier.fillMaxSize(),
+                                onPlaybackError = {
+                                    if (streamUrl != null) streamFailed = true else retryTick++
+                                },
+                            )
+                        } else if (transformedFile != null) {
                             AsyncImage(
                                 model = ImageRequest.Builder(context)
                                     .data(transformedFile)
@@ -2504,6 +2597,7 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         val btnPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
+                        if (!isVideo) {
                         FilledTonalButton(
                             onClick = {
                                 // 左上角已选混淆/解混淆时，用处理后的图片设为壁纸
@@ -2561,6 +2655,7 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                                 }
                             },
                         )
+                        }
                         Spacer(Modifier.weight(1f))
                         TextButton(
                             onClick = {
@@ -2604,6 +2699,74 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
 }
 
 /** 详情弹窗横屏：左侧图片、右侧信息与操作栏（可上下滚动），与首页详情保持一致的体验 */
+/** 隐私相册视频播放器：支持本地隐藏文件或云端在线直链（HTTP 流式播放，失败由调用方降级为本地文件） */
+@Composable
+private fun PrivateVideoPlayer(
+    file: File?,
+    url: String?,
+    placeholder: File?,
+    loading: Boolean,
+    failed: Boolean,
+    onRetry: () -> Unit,
+    modifier: Modifier = Modifier,
+    onPlaybackError: () -> Unit = {},
+) {
+    val context = LocalContext.current
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(Color.Black),
+        contentAlignment = Alignment.Center,
+    ) {
+        when {
+            loading || (file == null && url == null && !failed) -> {
+                if (placeholder != null && placeholder.length() > 0) {
+                    AsyncImage(
+                        model = ImageRequest.Builder(context).data(placeholder).build(),
+                        contentDescription = null,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+                CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
+            }
+            failed || (file == null && url == null) -> {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text("视频加载失败", color = Color.White, style = MaterialTheme.typography.bodySmall)
+                    TextButton(onClick = onRetry) { Text("重试", color = Color.White) }
+                }
+            }
+            else -> AndroidView(
+                factory = { ctx ->
+                    VideoView(ctx).apply {
+                        val controller = MediaController(ctx)
+                        setMediaController(controller)
+                        controller.setAnchorView(this)
+                        if (url != null) {
+                            setVideoURI(
+                                Uri.parse(url),
+                                mapOf("User-Agent" to Cloud139Client.DESKTOP_UA),
+                            )
+                        } else if (file != null) {
+                            setVideoPath(file.absolutePath)
+                        }
+                        setOnPreparedListener { mp ->
+                            mp.isLooping = false
+                            start()
+                        }
+                        setOnErrorListener { _, _, _ ->
+                            onPlaybackError()
+                            true
+                        }
+                    }
+                },
+                modifier = Modifier.fillMaxSize(),
+                onRelease = { it.stopPlayback() },
+            )
+        }
+    }
+}
+
 @Composable
 private fun DetailPageLayout(
     isLandscape: Boolean,
@@ -2714,7 +2877,8 @@ private fun MoveGroupMenuButton(
             expanded = groupMenuExpanded,
             onDismissRequest = { groupMenuExpanded = false },
         ) {
-            PhotoCategory.entries.forEach { category ->
+            // 视频是独立分组，不允许把图片移进「视频」，视频本身也不参与移动分组
+            PhotoCategory.entries.filter { it != PhotoCategory.VIDEO }.forEach { category ->
                 CompactMenuItem(
                     text = category.label,
                     dotColor = category.badgeColor,
@@ -2733,16 +2897,23 @@ private fun PrivateSelectionBar(
     count: Int,
     totalInView: Int,
     onSelectAll: () -> Unit,
+    moveEnabled: Boolean,
     onMoveCategory: (PhotoCategory) -> Unit,
     onRestore: () -> Unit,
     onDelete: () -> Unit,
 ) {
+    // 选区包含视频时直接隐藏「移动分组」按钮
+    val moveAction: (@Composable () -> Unit)? = if (moveEnabled) {
+        { MoveGroupMenuButton(onMoveCategory = onMoveCategory) }
+    } else {
+        null
+    }
     SelectionBarShell(
         count = count,
         totalInView = totalInView,
         onSelectAll = onSelectAll,
         onInvert = null,
-        leadingAction = { MoveGroupMenuButton(onMoveCategory = onMoveCategory) },
+        leadingAction = moveAction,
     ) {
         val compact = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
         TextButton(onClick = onRestore, contentPadding = compact) {
@@ -2763,6 +2934,7 @@ private fun CloudSelectionBar(
     count: Int,
     totalInView: Int,
     moveEnabled: Boolean,
+    showMoveAction: Boolean,
     downloadEnabled: Boolean,
     deleteEnabled: Boolean,
     onSelectAll: () -> Unit,
@@ -2770,12 +2942,18 @@ private fun CloudSelectionBar(
     onDownload: () -> Unit,
     onDelete: () -> Unit,
 ) {
+    // 选区包含视频时直接隐藏「移动分组」按钮
+    val moveAction: (@Composable () -> Unit)? = if (showMoveAction) {
+        { MoveGroupMenuButton(enabled = moveEnabled, onMoveCategory = onMoveCategory) }
+    } else {
+        null
+    }
     SelectionBarShell(
         count = count,
         totalInView = totalInView,
         onSelectAll = onSelectAll,
         onInvert = null,
-        leadingAction = { MoveGroupMenuButton(enabled = moveEnabled, onMoveCategory = onMoveCategory) },
+        leadingAction = moveAction,
     ) {
         val compact = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
         TextButton(
@@ -2837,7 +3015,9 @@ private fun PrivateCell(
             contentScale = ContentScale.Crop,
             modifier = Modifier.fillMaxSize(),
         )
-        if (item.obfuscated) {
+        if (item.photoCategory == PhotoCategory.VIDEO) {
+            VideoPlayBadge(modifier = Modifier.align(Alignment.Center))
+        } else if (item.obfuscated) {
             ObfuscatedBadge(
                 modifier = Modifier
                     .align(Alignment.TopStart)
@@ -3029,6 +3209,9 @@ private fun CloudCell(
             )
         }
         CategoryBadge(category, modifier = Modifier.align(Alignment.TopStart).padding(4.dp))
+        if (cf.isVideo) {
+            VideoPlayBadge(modifier = Modifier.align(Alignment.Center))
+        }
         if (downloaded) {
             Box(
                 modifier = Modifier
