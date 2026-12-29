@@ -8,6 +8,7 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.core.animateFloatAsState
@@ -90,6 +91,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -102,6 +104,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -112,6 +115,8 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -210,6 +215,10 @@ fun AlbumScreen(vm: AlbumViewModel) {
     // 网格滚动位置也提前记住，进套图详情再返回时保持原来的浏览位置
     val gridState = rememberLazyGridState()
     var openedGroupId by rememberSaveable { mutableStateOf<Long?>(null) }
+    // 详情关闭后仍保留最近打开的套图 id，等退场动画结束后再真正卸载内容
+    var displayedGroupId by rememberSaveable { mutableStateOf<Long?>(null) }
+    // 被点击文件夹卡片在屏幕上的位置，用来做「从文件夹展开 / 收回文件夹」动画
+    var detailOrigin by remember { mutableStateOf(Rect.Zero) }
     // 隐私相册 / 回收站页面
     var showPrivateAlbum by rememberSaveable { mutableStateOf(false) }
     if (showPrivateAlbum) {
@@ -521,26 +530,11 @@ fun AlbumScreen(vm: AlbumViewModel) {
     }
     // 关闭「套图展示」时全部分类都平铺为单图
     val visibleGroups = if (groupDisplayEnabled) scopedGroups else emptyList()
-
-    // 套图详情页：独立铺满屏幕，返回后保留首页滚动位置。
-    // 从分类页打开时只展示当前分类下的套图成员，从「全部」打开时展示整套全部成员。
-    if (openedGroupId != null) {
-        val group = scopedGroups.firstOrNull { it.id == openedGroupId }
-        if (group == null) {
-            LaunchedEffect(openedGroupId) { openedGroupId = null }
-            return
+    // 正在查看的套图被解散或照片被删空时自动关闭详情
+    LaunchedEffect(openedGroupId, scopedGroups) {
+        if (openedGroupId != null && scopedGroups.none { it.id == openedGroupId }) {
+            openedGroupId = null
         }
-        val memberIds = remember(group.memberIds) { group.memberIds.toHashSet() }
-        val groupPhotos = remember(photos, memberIds) { photos.filter { it.mediaId in memberIds } }
-        PhotoGroupDetailScreen(
-            group = group,
-            photos = groupPhotos,
-            vm = vm,
-            onBack = { openedGroupId = null },
-            onRename = { name -> vm.renamePhotoGroup(group.id, name) },
-            onDissolve = { vm.dissolvePhotoGroup(group.id) },
-        )
-        return
     }
     val gridEntries = remember(filtered, visibleGroups, photoById, groupDisplayEnabled) {
         if (!groupDisplayEnabled) {
@@ -671,6 +665,33 @@ fun AlbumScreen(vm: AlbumViewModel) {
 
     val granted = hasFull || hasPartial
 
+    // 根布局位置：把文件夹卡片坐标换算成详情缩放动画的起点
+    var rootBounds by remember { mutableStateOf(Rect.Zero) }
+    val detailTransition = remember { MutableTransitionState(false) }
+    detailTransition.targetState = openedGroupId != null
+    val detailStartScale = remember(detailOrigin, rootBounds) {
+        if (rootBounds.width > 0f && detailOrigin.width > 0f) {
+            (detailOrigin.width / rootBounds.width).coerceIn(0.15f, 0.6f)
+        } else {
+            0.3f
+        }
+    }
+    val detailTransformOrigin = remember(detailOrigin, rootBounds) {
+        if (rootBounds.width > 0f && rootBounds.height > 0f) {
+            TransformOrigin(
+                ((detailOrigin.center.x - rootBounds.left) / rootBounds.width).coerceIn(0f, 1f),
+                ((detailOrigin.center.y - rootBounds.top) / rootBounds.height).coerceIn(0f, 1f),
+            )
+        } else {
+            TransformOrigin.Center
+        }
+    }
+
+    Box(
+        Modifier
+            .fillMaxSize()
+            .onGloballyPositioned { rootBounds = it.boundsInRoot() },
+    ) {
     Scaffold(
         topBar = {
             TopAppBar(
@@ -1080,12 +1101,14 @@ fun AlbumScreen(vm: AlbumViewModel) {
                         onPhotoLongClick = { photo ->
                             selectedIds = selectedIds + photo.mediaId
                         },
-                        onFolderClick = { folder ->
+                        onFolderClick = { folder, bounds ->
                             if (inSelection) {
                                 val ids = folder.group.memberIds
                                 val allSelected = ids.isNotEmpty() && ids.all { it in selectedIds }
                                 selectedIds = if (allSelected) selectedIds - ids.toSet() else selectedIds + ids
                             } else {
+                                detailOrigin = bounds
+                                displayedGroupId = folder.group.id
                                 openedGroupId = folder.group.id
                             }
                         },
@@ -1439,6 +1462,50 @@ fun AlbumScreen(vm: AlbumViewModel) {
                 startDelete(listOf(photo.mediaId))
             },
         )
+    }
+
+    // 套图详情蒙层：从被点击的文件夹位置放大展开，返回时缩小回原文件夹位置
+    AnimatedVisibility(
+        visibleState = detailTransition,
+        enter = fadeIn(animationSpec = tween(160)) + scaleIn(
+            animationSpec = tween(240),
+            initialScale = detailStartScale,
+            transformOrigin = detailTransformOrigin,
+        ),
+        exit = fadeOut(animationSpec = tween(150)) + scaleOut(
+            animationSpec = tween(200),
+            targetScale = detailStartScale,
+            transformOrigin = detailTransformOrigin,
+        ),
+        modifier = Modifier.fillMaxSize(),
+    ) {
+        val group = scopedGroups.firstOrNull { it.id == displayedGroupId }
+        if (group != null) {
+            val memberIds = remember(group.memberIds) { group.memberIds.toHashSet() }
+            val groupPhotos = remember(photos, memberIds) { photos.filter { it.mediaId in memberIds } }
+            // 蒙层拦截触摸，避免动画期间或详情打开时误触背后的首页网格
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .pointerInput(Unit) {
+                        awaitPointerEventScope {
+                            while (true) { awaitPointerEvent() }
+                        }
+                    },
+            ) {
+                key(group.id) {
+                    PhotoGroupDetailScreen(
+                        group = group,
+                        photos = groupPhotos,
+                        vm = vm,
+                        onBack = { openedGroupId = null },
+                        onRename = { name -> vm.renamePhotoGroup(group.id, name) },
+                        onDissolve = { vm.dissolvePhotoGroup(group.id) },
+                    )
+                }
+            }
+        }
+    }
     }
 }
 
@@ -1936,7 +2003,7 @@ private fun PhotoGrid(
     selectedIdsState: MutableState<Set<Long>>,
     onPhotoClick: (PhotoEntity) -> Unit,
     onPhotoLongClick: (PhotoEntity) -> Unit,
-    onFolderClick: (AlbumGridEntry.Folder) -> Unit,
+    onFolderClick: (AlbumGridEntry.Folder, Rect) -> Unit,
     onFolderLongClick: (AlbumGridEntry.Folder) -> Unit,
 ) {
     // 拖拽过程中列表可能变化，用 rememberUpdatedState 让 pointerInput 闭包始终读到最新列表
@@ -2021,15 +2088,18 @@ private fun PhotoGrid(
                 }
                 is AlbumGridEntry.Folder -> {
                     val cover = entry.cover
-                    PhotoGroupFolderCell(
-                        group = entry.group,
-                        cover = cover,
-                        thumbSizePx = thumbSizePx,
-                        selectionMode = selectionMode,
-                        selected = entry.group.memberIds.isNotEmpty() && entry.group.memberIds.all { it in selectedIds },
-                        onClick = { onFolderClick(entry) },
-                        onLongClick = { onFolderLongClick(entry) },
-                    )
+                    var folderBounds by remember(entry.key) { mutableStateOf(Rect.Zero) }
+                    Box(Modifier.onGloballyPositioned { folderBounds = it.boundsInRoot() }) {
+                        PhotoGroupFolderCell(
+                            group = entry.group,
+                            cover = cover,
+                            thumbSizePx = thumbSizePx,
+                            selectionMode = selectionMode,
+                            selected = entry.group.memberIds.isNotEmpty() && entry.group.memberIds.all { it in selectedIds },
+                            onClick = { onFolderClick(entry, folderBounds) },
+                            onLongClick = { onFolderLongClick(entry) },
+                        )
+                    }
                 }
             }
         }
