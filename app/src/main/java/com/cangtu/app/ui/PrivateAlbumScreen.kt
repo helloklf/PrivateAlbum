@@ -1167,7 +1167,6 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                             SortMenuButton(
                                 label = cloudSort.label,
                                 descending = cloudSortDescending,
-                                active = cloudSort != CloudSort.DEFAULT,
                                 options = CloudSort.entries.map {
                                     SortOption(it.name, it.label, it == cloudSort)
                                 },
@@ -1283,7 +1282,6 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                     SortMenuButton(
                         label = hiddenSort.label,
                         descending = hiddenSortDescending,
-                        active = hiddenSort != HiddenSort.HIDDEN_TIME || hiddenSortDescending != HiddenSort.HIDDEN_TIME.defaultDescending,
                         options = HiddenSort.entries.map {
                             SortOption(it.name, it.label, it == hiddenSort)
                         },

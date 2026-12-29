@@ -1118,7 +1118,6 @@ fun AlbumScreen(vm: AlbumViewModel) {
                         SortMenuButton(
                             label = albumSort.label,
                             descending = albumSortDescending,
-                            active = albumSort != AlbumSort.MODIFIED || albumSortDescending != AlbumSort.MODIFIED.defaultDescending,
                             options = AlbumSort.entries.map {
                                 SortOption(it.name, it.label, it == albumSort)
                             },

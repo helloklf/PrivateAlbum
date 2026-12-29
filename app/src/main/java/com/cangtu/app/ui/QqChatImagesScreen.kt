@@ -484,7 +484,6 @@ fun QqChatImagesScreen(
                         SortMenuButton(
                             label = sort.label,
                             descending = sortDescending,
-                            active = sort != QqSort.MODIFIED || !sortDescending,
                             options = QqSort.entries.map { SortOption(it.name, it.label, it == sort) },
                             onSelectOption = { key ->
                                 val picked = QqSort.entries.firstOrNull { it.name == key }

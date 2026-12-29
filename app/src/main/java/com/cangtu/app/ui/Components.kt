@@ -25,7 +25,6 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.layout.onSizeChanged
@@ -861,7 +860,6 @@ data class SortOption(
 fun SortMenuButton(
     label: String,
     descending: Boolean,
-    active: Boolean,
     options: List<SortOption>,
     onSelectOption: (String) -> Unit,
     onDescendingChange: (Boolean) -> Unit,
@@ -870,9 +868,9 @@ fun SortMenuButton(
     Box {
         val interaction = remember { MutableInteractionSource() }
         val pressed by interaction.collectIsPressedAsState()
-        // 按下或菜单展开时图标高亮为主色，不显示水波纹反馈
+        // 仅作为点击反馈：按下或菜单展开时图标高亮为主色，平时保持中性色；不显示水波纹
         val content by animateColorAsState(
-            targetValue = if (active || pressed || expanded) {
+            targetValue = if (pressed || expanded) {
                 MaterialTheme.colorScheme.primary
             } else {
                 MaterialTheme.colorScheme.onSurfaceVariant
@@ -1308,7 +1306,7 @@ fun CloudMarkIcon(
         drawPath(path = cloud, color = tint)
     }
 }
-/** 分类标签栏：首页与隐私相册共用（标准下划线标签页，可横向滚动，选中项自动滚入可见区域） */
+/** 分类标签栏：首页与隐私相册共用（双行显示标题与数量，选中项加粗并高亮为主色，宽度紧凑，可横向滚动） */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun CategoryTabs(
@@ -1338,45 +1336,29 @@ fun CategoryTabs(
                     modifier = Modifier
                         .bringIntoViewRequester(bringIntoView[index])
                         .clickable { onSelect(index) }
-                        .width(IntrinsicSize.Max),
+                        .padding(horizontal = 13.dp, vertical = 5.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    Row(
-                        modifier = Modifier.height(42.dp).padding(horizontal = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    ) {
-                        Text(
-                            text = label,
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
-                            color = if (isSelected) {
-                                MaterialTheme.colorScheme.onSurface
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                            maxLines = 1,
-                        )
-                        Text(
-                            text = count.toString(),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (isSelected) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f)
-                            },
-                            maxLines = 1,
-                        )
-                    }
-                    // 选中项下方的指示条（上方圆角，与标准主标签页一致）
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(3.dp)
-                            .background(
-                                color = if (isSelected) MaterialTheme.colorScheme.primary else Color.Transparent,
-                                shape = RoundedCornerShape(topStart = 3.dp, topEnd = 3.dp),
-                            ),
+                    Text(
+                        text = label,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                        color = if (isSelected) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        maxLines = 1,
+                    )
+                    Text(
+                        text = count.toString(),
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                        color = if (isSelected) {
+                            MaterialTheme.colorScheme.primary.copy(alpha = 0.85f)
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f)
+                        },
+                        maxLines = 1,
                     )
                 }
             }
