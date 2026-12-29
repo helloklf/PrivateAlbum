@@ -138,13 +138,11 @@ internal fun PhotoGroupFolderCell(
         targetValue = if (selected && selectionMode) 0.90f else 1f,
         label = "groupFolderCellScale",
     )
-    val cellShape = RoundedCornerShape(10.dp)
     // 经典鹅黄色文件夹：柔和不刺眼，在深/浅色主题下都能看清文件夹轮廓
     val folderColor = Color(0xFFFFE9A8)
     Box(
         modifier = Modifier
             .aspectRatio(1f)
-            .clip(cellShape)
             .background(MaterialTheme.colorScheme.surfaceVariant)
             .combinedClickable(
                 interactionSource = interaction,
@@ -166,8 +164,7 @@ internal fun PhotoGroupFolderCell(
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
                     .matchParentSize()
-                    .padding(5.dp)
-                    .clip(RoundedCornerShape(7.dp)),
+                    .padding(5.dp),
                 onError = { err ->
                     android.util.Log.w("CangTu", "图集封面加载失败 uri=${cover.uri} attempt=$thumbAttempt: ${err.result}")
                     if (thumbAttempt < 2) thumbAttempt++
@@ -213,7 +210,7 @@ internal fun PhotoGroupFolderCell(
         if (selectionMode) {
             if (selected) {
                 Box(Modifier.matchParentSize().background(Color.Black.copy(alpha = 0.22f)))
-                Box(Modifier.matchParentSize().border(3.dp, MaterialTheme.colorScheme.primary, cellShape))
+                Box(Modifier.matchParentSize().border(3.dp, MaterialTheme.colorScheme.primary))
             }
             Box(
                 modifier = Modifier

@@ -318,7 +318,12 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
     var selectedTab by rememberSaveable { mutableStateOf(0) }
     var detailPath by rememberSaveable { mutableStateOf<String?>(null) }
     var restoring by remember { mutableStateOf(false) }
-    val gridState = rememberLazyGridState()
+    // 本地分类分页：横向滑动时画面跟手连续滑动，每个分组各自记住网格滚动位置
+    val hiddenTabPagerState = rememberPagerState(
+        initialPage = selectedTab,
+        pageCount = { PhotoCategory.entries.size + 1 },
+    )
+    val hiddenPageGridStates = List(PhotoCategory.entries.size + 1) { rememberLazyGridState() }
     var confirmAction by remember { mutableStateOf<HiddenConfirmAction?>(null) }
     var confirmPaths by remember { mutableStateOf<List<String>>(emptyList()) }
     // 「同时删除云端备份」记住上次选择：删除和恢复各自独立保存
@@ -509,6 +514,7 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
         if (path == null) return
         val idx = filtered.indexOfFirst { it.hiddenPath == path }
         if (idx < 0) return
+        val gridState = hiddenPageGridStates[selectedTab]
         val visible = gridState.layoutInfo.visibleItemsInfo.any { it.key == path }
         if (!visible) {
             scope.launch { gridState.scrollToItem(idx) }
@@ -721,7 +727,57 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
         }
         sortCloudItems(base, cloudSort, cloudSortDescending)
     }
-    val cloudGridState = rememberLazyGridState()
+    // 云端分类分页：与本地一致，横向滑动连续切换并各页保留滚动位置
+    val cloudTabPagerState = rememberPagerState(
+        initialPage = cloudSelectedTab,
+        pageCount = { PhotoCategory.entries.size + 1 },
+    )
+    val cloudPageGridStates = List(PhotoCategory.entries.size + 1) { rememberLazyGridState() }
+
+    // 切换分组（点击标签页）：越界忽略，并清空对应选择避免误操作；相邻分组平滑滑动，跨多个分组直接跳转
+    fun switchHiddenTab(target: Int) {
+        if (target !in 0..PhotoCategory.entries.size) return
+        selectedPaths = emptySet()
+        selectedTab = target
+        scope.launch {
+            if (kotlin.math.abs(target - hiddenTabPagerState.currentPage) <= 1) {
+                hiddenTabPagerState.animateScrollToPage(target)
+            } else {
+                hiddenTabPagerState.scrollToPage(target)
+            }
+        }
+    }
+
+    fun switchCloudTab(target: Int) {
+        if (target !in 0..PhotoCategory.entries.size) return
+        selectedCloudKeys = emptySet()
+        cloudSelectedTab = target
+        scope.launch {
+            if (kotlin.math.abs(target - cloudTabPagerState.currentPage) <= 1) {
+                cloudTabPagerState.animateScrollToPage(target)
+            } else {
+                cloudTabPagerState.scrollToPage(target)
+            }
+        }
+    }
+
+    // 横向滑动分页后同步当前分组，标签指示条跟随滑动页
+    LaunchedEffect(hiddenTabPagerState) {
+        snapshotFlow { hiddenTabPagerState.currentPage }.collect { page ->
+            if (page != selectedTab) {
+                selectedPaths = emptySet()
+                selectedTab = page
+            }
+        }
+    }
+    LaunchedEffect(cloudTabPagerState) {
+        snapshotFlow { cloudTabPagerState.currentPage }.collect { page ->
+            if (page != cloudSelectedTab) {
+                selectedCloudKeys = emptySet()
+                cloudSelectedTab = page
+            }
+        }
+    }
     val cloudFileById = remember(cloudInventory.files) { cloudInventory.files.associateBy { it.fileId } }
     val selectedCloudFiles = remember(selectedCloudKeys, cloudFileById) {
         selectedCloudKeys.mapNotNull { cloudFileById[it] }
@@ -732,21 +788,21 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
             CloudBackupManager.cloudIdentifiersOf(cf).none { it in localIdentifiers }
         }
     }
-    // 切换筛选/排序/分组后，等列表重组完成再滚回对应列表顶部（直接改状态前调用会被 key 锚定拉回原位）
-    val localListKey = "$hiddenFilterName|$selectedTab|$hiddenSortName|$hiddenSortDescending"
-    val cloudListKey = "$hiddenFilterName|$cloudSelectedTab|$cloudSortName|$cloudSortDescending"
+    // 切换筛选/排序后，等列表重组完成再把各分组页滚回顶部（直接改状态前调用会被 key 锚定拉回原位）
+    val localListKey = "$hiddenFilterName|$hiddenSortName|$hiddenSortDescending"
+    val cloudListKey = "$hiddenFilterName|$cloudSortName|$cloudSortDescending"
     var handledLocalListKey by rememberSaveable { mutableStateOf(localListKey) }
     var handledCloudListKey by rememberSaveable { mutableStateOf(cloudListKey) }
     LaunchedEffect(localListKey) {
         if (localListKey != handledLocalListKey) {
             handledLocalListKey = localListKey
-            gridState.scrollToItem(0)
+            hiddenPageGridStates.forEach { it.scrollToItem(0) }
         }
     }
     LaunchedEffect(cloudListKey) {
         if (cloudListKey != handledCloudListKey) {
             handledCloudListKey = cloudListKey
-            cloudGridState.scrollToItem(0)
+            cloudPageGridStates.forEach { it.scrollToItem(0) }
         }
     }
     val pendingUpload = (items.size - backedUpCount).coerceAtLeast(0)
@@ -1101,14 +1157,11 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                                     total = cloudFilterItems.size,
                                     counts = cloudCounts,
                                     selected = cloudSelectedTab,
-                                    onSelect = {
-                                        selectedCloudKeys = emptySet()
-                                        cloudSelectedTab = it
-                                    },
+                                    onSelect = { switchCloudTab(it) },
                                 )
                             }
                             VerticalDivider(
-                                modifier = Modifier.height(18.dp),
+                                modifier = Modifier.height(22.dp),
                                 color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
                             )
                             SortMenuButton(
@@ -1127,49 +1180,64 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                                 onDescendingChange = { updateCloudSort(cloudSortName, it) },
                             )
                         }
-                        if (cloudFiltered.isEmpty()) {
-                            CloudMessage("这个分组里没有云盘照片")
-                        } else {
-                            Box(Modifier.fillMaxSize()) {
-                                LazyVerticalGrid(
-                                    columns = GridCells.Adaptive(minSize = 112.dp),
-                                    state = cloudGridState,
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .gridDragSelect(
-                                            gridState = cloudGridState,
-                                            currentKeys = cloudFiltered.map { it.first.fileId },
-                                            selected = selectedCloudKeys,
-                                            onSelectedChange = { selectedCloudKeys = it },
-                                        ),
-                                    contentPadding = PaddingValues(4.dp),
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                                ) {
-                                    items(cloudFiltered, key = { it.first.fileId }) { (cf, cat) ->
-                                        val localMatch = localMatchOf(cf)
-                                        CloudCell(
-                                            cf = cf,
-                                            category = cat,
-                                            localPreviewFile = localMatch?.let { hiddenPreviewFile(context, it.mediaId) },
-                                            selected = cf.fileId in selectedCloudKeys,
-                                            selectionMode = cloudInSelection,
-                                            onClick = {
-                                                if (cloudInSelection) {
-                                                    selectedCloudKeys = if (cf.fileId in selectedCloudKeys) {
-                                                        selectedCloudKeys - cf.fileId
-                                                    } else {
-                                                        selectedCloudKeys + cf.fileId
-                                                    }
-                                                } else {
-                                                    cloudDetailKey = cf.fileId
-                                                }
-                                            },
-                                            onLongClick = { selectedCloudKeys = selectedCloudKeys + cf.fileId },
-                                        )
-                                    }
+                        HorizontalPager(
+                            state = cloudTabPagerState,
+                            userScrollEnabled = !cloudInSelection,
+                            modifier = Modifier.fillMaxSize(),
+                        ) { page ->
+                            val pageFiltered = remember(cloudFilterItems, page, cloudSort, cloudSortDescending) {
+                                val base = if (page == 0) {
+                                    cloudFilterItems
+                                } else {
+                                    cloudFilterItems.filter { it.second == PhotoCategory.entries.getOrNull(page - 1) }
                                 }
-                                FloatingScrollbar(cloudGridState)
+                                sortCloudItems(base, cloudSort, cloudSortDescending)
+                            }
+                            if (pageFiltered.isEmpty()) {
+                                CloudMessage("这个分组里没有云盘照片")
+                            } else {
+                                val pageGridState = cloudPageGridStates[page]
+                                Box(Modifier.fillMaxSize()) {
+                                    LazyVerticalGrid(
+                                        columns = GridCells.Adaptive(minSize = 112.dp),
+                                        state = pageGridState,
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .gridDragSelect(
+                                                gridState = pageGridState,
+                                                currentKeys = pageFiltered.map { it.first.fileId },
+                                                selected = selectedCloudKeys,
+                                                onSelectedChange = { selectedCloudKeys = it },
+                                            ),
+                                        contentPadding = PaddingValues(4.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                    ) {
+                                        items(pageFiltered, key = { it.first.fileId }) { (cf, cat) ->
+                                            val localMatch = localMatchOf(cf)
+                                            CloudCell(
+                                                cf = cf,
+                                                category = cat,
+                                                localPreviewFile = localMatch?.let { hiddenPreviewFile(context, it.mediaId) },
+                                                selected = cf.fileId in selectedCloudKeys,
+                                                selectionMode = cloudInSelection,
+                                                onClick = {
+                                                    if (cloudInSelection) {
+                                                        selectedCloudKeys = if (cf.fileId in selectedCloudKeys) {
+                                                            selectedCloudKeys - cf.fileId
+                                                        } else {
+                                                            selectedCloudKeys + cf.fileId
+                                                        }
+                                                    } else {
+                                                        cloudDetailKey = cf.fileId
+                                                    }
+                                                },
+                                                onLongClick = { selectedCloudKeys = selectedCloudKeys + cf.fileId },
+                                            )
+                                        }
+                                    }
+                                    FloatingScrollbar(pageGridState)
+                                }
                             }
                         }
                     }
@@ -1205,14 +1273,11 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                             counts = counts,
                             selected = selectedTab,
                             categories = visibleCategories,
-                            onSelect = {
-                                selectedPaths = emptySet()
-                                selectedTab = it
-                            },
+                            onSelect = { switchHiddenTab(it) },
                         )
                     }
                     VerticalDivider(
-                        modifier = Modifier.height(18.dp),
+                        modifier = Modifier.height(22.dp),
                         color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
                     )
                     SortMenuButton(
@@ -1235,48 +1300,65 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         Text("当前筛选下没有照片", color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                } else if (filtered.isEmpty()) {
-                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Text("这个分组里没有隐藏的照片", color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
                 } else {
-                    Box(Modifier.fillMaxSize()) {
-                        LazyVerticalGrid(
-                            columns = GridCells.Adaptive(minSize = 112.dp),
-                            state = gridState,
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .gridDragSelect(
-                                    gridState = gridState,
-                                    currentKeys = filtered.map { it.hiddenPath },
-                                    selected = selectedPaths,
-                                    onSelectedChange = { selectedPaths = it },
-                                ),
-                            contentPadding = PaddingValues(4.dp),
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                        ) {
-                            items(filtered, key = { it.hiddenPath }) { item ->
-                                PrivateCell(
-                                    item = item,
-                                    previewFile = hiddenPreviewFile(context, item.mediaId),
-                                    previewTick = previewTick,
-                                    cloudBackedUp = cloudInventory.loaded &&
-                                        CloudBackupManager.localKeysOf(item, backupById[item.mediaId]).any { it in cloudIdentifiers },
-                                    selected = item.hiddenPath in selectedPaths,
-                                    selectionMode = inSelection,
-                                    onClick = {
-                                        if (inSelection) {
-                                            selectedPaths = if (item.hiddenPath in selectedPaths) selectedPaths - item.hiddenPath else selectedPaths + item.hiddenPath
-                                        } else {
-                                            detailPath = item.hiddenPath
-                                        }
-                                    },
-                                    onLongClick = { selectedPaths = selectedPaths + item.hiddenPath },
-                                )
+                    HorizontalPager(
+                        state = hiddenTabPagerState,
+                        userScrollEnabled = !inSelection,
+                        modifier = Modifier.fillMaxSize(),
+                    ) { page ->
+                        val pageFiltered = remember(statusItems, page, hiddenSort, hiddenSortDescending) {
+                            val base = if (page == 0) {
+                                statusItems
+                            } else {
+                                statusItems.filter { it.photoCategory == PhotoCategory.entries[page - 1] }
+                            }
+                            sortHiddenItems(base, hiddenSort, hiddenSortDescending)
+                        }
+                        if (pageFiltered.isEmpty()) {
+                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                Text("这个分组里没有隐藏的照片", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        } else {
+                            val pageGridState = hiddenPageGridStates[page]
+                            Box(Modifier.fillMaxSize()) {
+                                LazyVerticalGrid(
+                                    columns = GridCells.Adaptive(minSize = 112.dp),
+                                    state = pageGridState,
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .gridDragSelect(
+                                            gridState = pageGridState,
+                                            currentKeys = pageFiltered.map { it.hiddenPath },
+                                            selected = selectedPaths,
+                                            onSelectedChange = { selectedPaths = it },
+                                        ),
+                                    contentPadding = PaddingValues(4.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    items(pageFiltered, key = { it.hiddenPath }) { item ->
+                                        PrivateCell(
+                                            item = item,
+                                            previewFile = hiddenPreviewFile(context, item.mediaId),
+                                            previewTick = previewTick,
+                                            cloudBackedUp = cloudInventory.loaded &&
+                                                CloudBackupManager.localKeysOf(item, backupById[item.mediaId]).any { it in cloudIdentifiers },
+                                            selected = item.hiddenPath in selectedPaths,
+                                            selectionMode = inSelection,
+                                            onClick = {
+                                                if (inSelection) {
+                                                    selectedPaths = if (item.hiddenPath in selectedPaths) selectedPaths - item.hiddenPath else selectedPaths + item.hiddenPath
+                                                } else {
+                                                    detailPath = item.hiddenPath
+                                                }
+                                            },
+                                            onLongClick = { selectedPaths = selectedPaths + item.hiddenPath },
+                                        )
+                                    }
+                                }
+                                FloatingScrollbar(pageGridState)
                             }
                         }
-                        FloatingScrollbar(gridState)
                     }
                 }
             }
@@ -2743,7 +2825,6 @@ private fun PrivateCell(
     Box(
         modifier = Modifier
             .aspectRatio(1f)
-            .clip(RoundedCornerShape(10.dp))
             .background(MaterialTheme.colorScheme.surfaceVariant)
             .combinedClickable(
                 interactionSource = interaction,
@@ -2781,7 +2862,7 @@ private fun PrivateCell(
         if (selectionMode) {
             if (selected) {
                 Box(Modifier.matchParentSize().background(Color.Black.copy(alpha = 0.22f)))
-                Box(Modifier.matchParentSize().border(3.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(10.dp)))
+                Box(Modifier.matchParentSize().border(3.dp, MaterialTheme.colorScheme.primary))
             }
             Box(
                 modifier = Modifier
@@ -2914,7 +2995,6 @@ private fun CloudCell(
     Box(
         modifier = Modifier
             .aspectRatio(1f)
-            .clip(RoundedCornerShape(10.dp))
             .background(MaterialTheme.colorScheme.surfaceVariant)
             .combinedClickable(
                 interactionSource = interaction,
@@ -2967,7 +3047,7 @@ private fun CloudCell(
         if (selectionMode) {
             if (selected) {
                 Box(Modifier.matchParentSize().background(Color.Black.copy(alpha = 0.22f)))
-                Box(Modifier.matchParentSize().border(3.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(10.dp)))
+                Box(Modifier.matchParentSize().border(3.dp, MaterialTheme.colorScheme.primary))
             }
             Box(
                 modifier = Modifier

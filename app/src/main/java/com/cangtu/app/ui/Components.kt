@@ -1,6 +1,9 @@
 package com.cangtu.app.ui
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.fadeIn
@@ -13,12 +16,16 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
-import androidx.compose.animation.animateColorAsState
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.layout.onSizeChanged
@@ -848,7 +855,7 @@ data class SortOption(
     val selected: Boolean,
 )
 
-/** 分类栏右侧常驻的排序按钮：显示当前排序方式和方向，点开紧凑菜单切换字段/倒序开关（首页与隐私相册共用） */
+/** 分类栏右侧的排序按钮：只显示一个大号排序图标（不展示当前排序方式），点开紧凑菜单切换字段/倒序开关（首页与隐私相册共用） */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SortMenuButton(
@@ -861,26 +868,30 @@ fun SortMenuButton(
 ) {
     var expanded by remember { mutableStateOf(false) }
     Box {
-        val content = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-        Row(
+        val interaction = remember { MutableInteractionSource() }
+        val pressed by interaction.collectIsPressedAsState()
+        // 按下或菜单展开时图标高亮为主色，不显示水波纹反馈
+        val content by animateColorAsState(
+            targetValue = if (active || pressed || expanded) {
+                MaterialTheme.colorScheme.primary
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            },
+            label = "sortIconColor",
+        )
+        Box(
             modifier = Modifier
-                .height(34.dp)
-                .clickable { expanded = true }
-                .padding(horizontal = 10.dp)
+                .size(44.dp)
+                .clip(CircleShape)
+                .clickable(
+                    interactionSource = interaction,
+                    indication = null,
+                ) { expanded = true }
                 .semantics { contentDescription = "排序：$label" },
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            contentAlignment = Alignment.Center,
         ) {
-            Text(
-                label,
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.Medium,
-                color = content,
-                maxLines = 1,
-            )
-            Text(
-                if (descending) "↓" else "↑",
-                style = MaterialTheme.typography.labelMedium,
+            SortGlyph(
+                modifier = Modifier.size(26.dp),
                 color = content,
             )
         }
@@ -941,6 +952,30 @@ fun SortMenuButton(
                 )
             }
         }
+    }
+}
+
+/** 排序图标：三条由长到短、左对齐的横线（与 Material 排序图标一致） */
+@Composable
+private fun SortGlyph(
+    modifier: Modifier = Modifier,
+    color: Color = LocalContentColor.current,
+) {
+    Canvas(modifier) {
+        val s = size.width / 24f
+        val stroke = 2.2f * s
+        fun line(y: Float, endX: Float) {
+            drawLine(
+                color = color,
+                start = Offset(3f * s, y * s),
+                end = Offset(endX * s, y * s),
+                strokeWidth = stroke,
+                cap = StrokeCap.Round,
+            )
+        }
+        line(6f, 21f)
+        line(12f, 15f)
+        line(18f, 9f)
     }
 }
 
@@ -1273,7 +1308,8 @@ fun CloudMarkIcon(
         drawPath(path = cloud, color = tint)
     }
 }
-/** 分类标签栏：首页与隐私相册共用（选中为带分类色圆点的浅色胶囊，未选中只有文字） */
+/** 分类标签栏：首页与隐私相册共用（标准下划线标签页，可横向滚动，选中项自动滚入可见区域） */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun CategoryTabs(
     total: Int,
@@ -1282,60 +1318,70 @@ fun CategoryTabs(
     onSelect: (Int) -> Unit,
     categories: List<PhotoCategory> = PhotoCategory.entries,
 ) {
-    Row(
-        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 8.dp, vertical = 2.dp),
-        horizontalArrangement = Arrangement.spacedBy(2.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        CategoryPill(
-            label = "全部",
-            count = total,
-            selected = selected == 0,
-            accent = MaterialTheme.colorScheme.primary,
-            onClick = { onSelect(0) },
-        )
-        categories.forEach { category ->
-            CategoryPill(
-                label = category.label,
-                count = counts[category] ?: 0,
-                selected = selected == category.ordinal + 1,
-                accent = category.badgeColor,
-                onClick = { onSelect(category.ordinal + 1) },
-            )
-        }
+    val labels = buildList {
+        add("全部" to total)
+        categories.forEach { add(it.label to (counts[it] ?: 0)) }
     }
-}
-
-/** 分组标签：选中时为带分类色圆点的浅色胶囊，未选中时只有文字 */
-@Composable
-private fun CategoryPill(label: String, count: Int, selected: Boolean, accent: Color, onClick: () -> Unit) {
-    val background by animateColorAsState(
-        targetValue = if (selected) accent.copy(alpha = 0.16f) else Color.Transparent,
-        label = "categoryPillBg",
-    )
-    Row(
-        modifier = Modifier
-            .clip(RoundedCornerShape(50))
-            .background(background)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 11.dp, vertical = 7.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(5.dp),
-    ) {
-        if (selected) {
-            Box(Modifier.size(6.dp).clip(CircleShape).background(accent))
+    val scrollState = rememberScrollState()
+    val bringIntoView = remember(categories.size) { List(categories.size + 1) { BringIntoViewRequester() } }
+    LaunchedEffect(selected, bringIntoView.size) {
+        bringIntoView.getOrNull(selected)?.bringIntoView()
+    }
+    Column(Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth().horizontalScroll(scrollState),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            labels.forEachIndexed { index, (label, count) ->
+                val isSelected = index == selected
+                Column(
+                    modifier = Modifier
+                        .bringIntoViewRequester(bringIntoView[index])
+                        .clickable { onSelect(index) }
+                        .width(IntrinsicSize.Max),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Row(
+                        modifier = Modifier.height(42.dp).padding(horizontal = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        Text(
+                            text = label,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (isSelected) {
+                                MaterialTheme.colorScheme.onSurface
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            maxLines = 1,
+                        )
+                        Text(
+                            text = count.toString(),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (isSelected) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f)
+                            },
+                            maxLines = 1,
+                        )
+                    }
+                    // 选中项下方的指示条（上方圆角，与标准主标签页一致）
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(3.dp)
+                            .background(
+                                color = if (isSelected) MaterialTheme.colorScheme.primary else Color.Transparent,
+                                shape = RoundedCornerShape(topStart = 3.dp, topEnd = 3.dp),
+                            ),
+                    )
+                }
+            }
         }
-        Text(
-            text = label,
-            style = MaterialTheme.typography.bodyMedium,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-            color = if (selected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        Text(
-            text = count.toString(),
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (selected) 1f else 0.65f),
-        )
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
     }
 }
 

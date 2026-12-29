@@ -48,6 +48,8 @@ import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
@@ -97,6 +99,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -199,6 +202,77 @@ private fun formatCleanupSize(bytes: Long): String = when {
     else -> "$bytes B"
 }
 
+/** 按分组下标（0=全部，其余对应 PhotoCategory.entries）筛选并排序首页照片 */
+private fun filterAlbumPhotos(
+    photos: List<PhotoEntity>,
+    tab: Int,
+    categoryOf: Map<Long, PhotoCategory>,
+    sort: AlbumSort,
+    descending: Boolean,
+): List<PhotoEntity> {
+    val base = if (tab == 0) {
+        photos
+    } else {
+        val target = PhotoCategory.entries[tab - 1]
+        photos.filter { categoryOf[it.mediaId] == target }
+    }
+    return sortAlbumPhotos(base, sort, descending)
+}
+
+/** 按分组下标裁剪图集：非「全部」页只保留属于该分组的成员，并重算数量与封面 */
+private fun scopeGroupsForTab(
+    photoGroups: List<PhotoGroup>,
+    tab: Int,
+    categoryOf: Map<Long, PhotoCategory>,
+    filtered: List<PhotoEntity>,
+): List<PhotoGroup> {
+    if (tab == 0) return photoGroups
+    val target = PhotoCategory.entries[tab - 1]
+    return photoGroups.mapNotNull { group ->
+        val scopedIds = group.memberIds.filterTo(HashSet()) { categoryOf[it] == target }
+        if (scopedIds.isEmpty()) {
+            null
+        } else {
+            val scopedMembers = group.memberIds.filter { it in scopedIds }
+            val cover = if (group.coverMediaId in scopedIds) {
+                group.coverMediaId
+            } else {
+                filtered.firstOrNull { it.mediaId in scopedIds }?.mediaId ?: scopedMembers.first()
+            }
+            PhotoGroup(group.id, group.name, scopedMembers, cover, group.createdAt)
+        }
+    }
+}
+
+/** 把当前分组的照片与图集整理成首页网格条目：图集文件夹排前，散图按当前排序排后 */
+private fun buildAlbumGridEntries(
+    filtered: List<PhotoEntity>,
+    visibleGroups: List<PhotoGroup>,
+    photoById: Map<Long, PhotoEntity>,
+    groupDisplayEnabled: Boolean,
+): List<AlbumGridEntry> {
+    if (!groupDisplayEnabled) return filtered.map { AlbumGridEntry.Single(it) }
+    val groupOfPhoto = HashMap<Long, PhotoGroup>()
+    for (group in visibleGroups) for (id in group.memberIds) groupOfPhoto[id] = group
+    val emitted = HashSet<Long>()
+    val folders = ArrayList<AlbumGridEntry.Folder>(visibleGroups.size)
+    val singles = ArrayList<AlbumGridEntry.Single>(filtered.size)
+    // 第一遍按当前排序收集：图集文件夹统一排在最前面（相对顺序也跟随当前排序），其余散图保持原顺序在后面
+    for (photo in filtered) {
+        val group = groupOfPhoto[photo.mediaId]
+        if (group == null) {
+            singles.add(AlbumGridEntry.Single(photo))
+        } else if (emitted.add(group.id)) {
+            val cover = photoById[group.coverMediaId] ?: photo
+            folders.add(AlbumGridEntry.Folder(group, cover))
+        }
+    }
+    return buildList<AlbumGridEntry>(folders.size + singles.size) {
+        addAll(folders)
+        addAll(singles)
+    }
+}
+
 /** Set<Long> 的 rememberSaveable 保存器 */
 private val SelectedIdsSaver = listSaver<Set<Long>, Long>(
     save = { it.toList() },
@@ -210,8 +284,13 @@ private val SelectedIdsSaver = listSaver<Set<Long>, Long>(
 fun AlbumScreen(vm: AlbumViewModel) {
     // 首页当前分组：提前放在子页面分支之前，进入隐私相册/回收站/聊天图片再返回后仍保留原分组
     var selectedTab by rememberSaveable { mutableStateOf(0) }
-    // 网格滚动位置也提前记住，进图集详情再返回时保持原来的浏览位置
-    val gridState = rememberLazyGridState()
+    // 分类分页：横向滑动切换分组时内容跟手连续滑动
+    val pagerState = rememberPagerState(
+        initialPage = selectedTab,
+        pageCount = { PhotoCategory.entries.size + 1 },
+    )
+    // 每个分组各自记住网格滚动位置，进图集详情再返回或滑回原分组时保持原来的浏览位置
+    val pageGridStates = List(PhotoCategory.entries.size + 1) { rememberLazyGridState() }
     var openedGroupId by rememberSaveable { mutableStateOf<Long?>(null) }
     // 详情关闭后仍保留最近打开的图集 id，等退场动画结束后再真正卸载内容
     var displayedGroupId by rememberSaveable { mutableStateOf<Long?>(null) }
@@ -350,13 +429,13 @@ fun AlbumScreen(vm: AlbumViewModel) {
                 prefs.getBoolean("strict_grouping", prefs.getBoolean("perfect_match_only", false)),
         )
     }
-    // 切换分组/排序/筛选/分组展示开关后，等列表按新条件重组完成再滚动到顶部（避免 LazyGrid key 锚定把位置拉回去）
-    val listKey = "$selectedTab|$albumSortName|$albumSortDescending|$strictGrouping|$groupDisplayEnabled"
+    // 排序/筛选/分组展示开关变化后，等列表按新条件重组完成再滚动到顶部（避免 LazyGrid key 锚定把位置拉回去）
+    val listKey = "$albumSortName|$albumSortDescending|$strictGrouping|$groupDisplayEnabled"
     var handledListKey by rememberSaveable { mutableStateOf(listKey) }
     LaunchedEffect(listKey) {
         if (listKey != handledListKey) {
             handledListKey = listKey
-            gridState.scrollToItem(0)
+            pageGridStates.forEach { it.scrollToItem(0) }
         }
     }
 
@@ -480,6 +559,31 @@ fun AlbumScreen(vm: AlbumViewModel) {
     // 选择状态下按返回键 = 取消选择
     BackHandler(enabled = inSelection) { selectedIds = emptySet() }
 
+    // 切换分组（点击标签页）：越界忽略，并清空当前选择避免误删不在视野里的照片
+    fun switchCategoryTab(target: Int) {
+        if (target !in 0..PhotoCategory.entries.size) return
+        selectedIds = emptySet()
+        selectedTab = target
+        scope.launch {
+            // 相邻分组平滑滑动过去，跨多个分组时直接跳转避免中间页反复重组
+            if (kotlin.math.abs(target - pagerState.currentPage) <= 1) {
+                pagerState.animateScrollToPage(target)
+            } else {
+                pagerState.scrollToPage(target)
+            }
+        }
+    }
+
+    // 横向滑动分页后同步当前分组（滑动过程中 currentPage 变化即更新，标签指示条跟随）
+    LaunchedEffect(pagerState) {
+        snapshotFlow { pagerState.currentPage }.collect { page ->
+            if (page != selectedTab) {
+                selectedIds = emptySet()
+                selectedTab = page
+            }
+        }
+    }
+
     // 开启"精准匹配"时按严格分组展示现有分析结果：全部仍是全部，不匹配的归入"其它"，不触发重新扫描
     // 一次遍历同时算出每张照片的归属分组和分组计数，避免改标签/切分组时对每张照片重复计算 strictCategory
     val categoryIndex = remember(photos, strictGrouping) {
@@ -494,37 +598,14 @@ fun AlbumScreen(vm: AlbumViewModel) {
     }
     val counts = categoryIndex.second
     val filtered = remember(photos, selectedTab, albumSort, albumSortDescending, categoryIndex) {
-        val base = if (selectedTab == 0) photos
-        else {
-            val target = PhotoCategory.entries[selectedTab - 1]
-            photos.filter { categoryIndex.first[it.mediaId] == target }
-        }
-        sortAlbumPhotos(base, albumSort, albumSortDescending)
+        filterAlbumPhotos(photos, selectedTab, categoryIndex.first, albumSort, albumSortDescending)
     }
     val photoById = remember(photos) { photos.associateBy { it.mediaId } }
     // 图集与分类互不强关联：照片可以跨分类成套。
     // 「全部」页的文件夹展示整套全部成员；分类页里的图集按当前分类裁剪，只包含属于该分类的成员，
     // 数量与封面也只基于这些成员（封面不在该分类时按当前排序取该分类下的第一张）。
     val scopedGroups = remember(photoGroups, selectedTab, categoryIndex, filtered) {
-        if (selectedTab == 0) {
-            photoGroups
-        } else {
-            val target = PhotoCategory.entries[selectedTab - 1]
-            photoGroups.mapNotNull { group ->
-                val scopedIds = group.memberIds.filterTo(HashSet()) { categoryIndex.first[it] == target }
-                if (scopedIds.isEmpty()) {
-                    null
-                } else {
-                    val scopedMembers = group.memberIds.filter { it in scopedIds }
-                    val cover = if (group.coverMediaId in scopedIds) {
-                        group.coverMediaId
-                    } else {
-                        filtered.firstOrNull { it.mediaId in scopedIds }?.mediaId ?: scopedMembers.first()
-                    }
-                    PhotoGroup(group.id, group.name, scopedMembers, cover, group.createdAt)
-                }
-            }
-        }
+        scopeGroupsForTab(photoGroups, selectedTab, categoryIndex.first, filtered)
     }
     // 关闭「图集展示」时全部分类都平铺为单图
     val visibleGroups = if (groupDisplayEnabled) scopedGroups else emptyList()
@@ -535,34 +616,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
         }
     }
     val gridEntries = remember(filtered, visibleGroups, photoById, groupDisplayEnabled) {
-        if (!groupDisplayEnabled) {
-            filtered.map { AlbumGridEntry.Single(it) }
-        } else {
-            val groupOfPhoto = HashMap<Long, PhotoGroup>()
-            for (group in visibleGroups) for (id in group.memberIds) groupOfPhoto[id] = group
-            val emitted = HashSet<Long>()
-            val folders = ArrayList<AlbumGridEntry.Folder>(visibleGroups.size)
-            val singles = ArrayList<AlbumGridEntry.Single>(filtered.size)
-            // 第一遍按当前排序收集：图集文件夹统一排在最前面（相对顺序也跟随当前排序），其余散图保持原顺序在后面
-            for (photo in filtered) {
-                val group = groupOfPhoto[photo.mediaId]
-                if (group == null) {
-                    singles.add(AlbumGridEntry.Single(photo))
-                } else if (emitted.add(group.id)) {
-                    val cover = photoById[group.coverMediaId] ?: photo
-                    folders.add(AlbumGridEntry.Folder(group, cover))
-                }
-            }
-            buildList<AlbumGridEntry>(folders.size + singles.size) {
-                addAll(folders)
-                addAll(singles)
-            }
-        }
-    }
-    // 开启图集展示时，点开文件夹外的散图只在这批散图之间横滑切换（跳过文件夹里的照片）；
-    // 关闭图集展示或没有图集时仍按文件实际顺序（filtered）切换。图集详情页内部始终只在同一套内切换。
-    val detailSingleIds = remember(gridEntries) {
-        gridEntries.filterIsInstance<AlbumGridEntry.Single>().map { it.photo.mediaId }
+        buildAlbumGridEntries(filtered, visibleGroups, photoById, groupDisplayEnabled)
     }
     val selectedPhoto = selectedId?.let { photoById[it] }
     val detailPhotos = remember(detailIds, photoById) { detailIds.mapNotNull { photoById[it] } }
@@ -571,6 +625,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
         val closingId = selectedId
         selectedId = null
         if (closingId != null) {
+            val gridState = pageGridStates[selectedTab]
             val idx = gridEntries.indexOfFirst { closingId in it.mediaIds }
             if (idx >= 0) {
                 val visible = gridState.layoutInfo.visibleItemsInfo.any { it.index == idx }
@@ -1053,15 +1108,11 @@ fun AlbumScreen(vm: AlbumViewModel) {
                                 total = photos.size,
                                 counts = counts,
                                 selected = selectedTab,
-                                onSelect = {
-                                    // 切换分组时清空选择，避免误删不在当前视野里的照片
-                                    selectedIds = emptySet()
-                                    selectedTab = it
-                                },
+                                onSelect = { switchCategoryTab(it) },
                             )
                         }
                         VerticalDivider(
-                            modifier = Modifier.height(18.dp),
+                            modifier = Modifier.height(22.dp),
                             color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
                         )
                         SortMenuButton(
@@ -1081,48 +1132,72 @@ fun AlbumScreen(vm: AlbumViewModel) {
                         )
                     }
                 }
-                when {
-                    photos.isEmpty() -> EmptyView(progress, showPartialHint = hasPartial)
-                    filtered.isEmpty() -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Text(
-                            if (strictGrouping && selectedTab != 0) "这个分组里没有精准匹配的照片" else "这个分组里还没有照片",
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                if (photos.isEmpty()) {
+                    EmptyView(progress, showPartialHint = hasPartial)
+                } else {
+                    HorizontalPager(
+                        state = pagerState,
+                        userScrollEnabled = !inSelection,
+                        modifier = Modifier.fillMaxSize(),
+                    ) { page ->
+                        // 每页按自己的分组下标计算照片与裁剪后的图集，横向滑动时相邻页同时可见，画面连续跟手
+                        val pageFiltered = remember(photos, page, albumSort, albumSortDescending, categoryIndex) {
+                            filterAlbumPhotos(photos, page, categoryIndex.first, albumSort, albumSortDescending)
+                        }
+                        val pageScopedGroups = remember(photoGroups, page, categoryIndex, pageFiltered) {
+                            scopeGroupsForTab(photoGroups, page, categoryIndex.first, pageFiltered)
+                        }
+                        val pageVisibleGroups = if (groupDisplayEnabled) pageScopedGroups else emptyList()
+                        val pageGridEntries = remember(pageFiltered, pageVisibleGroups, photoById, groupDisplayEnabled) {
+                            buildAlbumGridEntries(pageFiltered, pageVisibleGroups, photoById, groupDisplayEnabled)
+                        }
+                        val pageDetailSingleIds = remember(pageGridEntries) {
+                            pageGridEntries.filterIsInstance<AlbumGridEntry.Single>().map { it.photo.mediaId }
+                        }
+                        if (pageFiltered.isEmpty()) {
+                            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                Text(
+                                    if (strictGrouping && page != 0) "这个分组里没有精准匹配的照片" else "这个分组里还没有照片",
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        } else {
+                            PhotoGrid(
+                                entries = pageGridEntries,
+                                gridState = pageGridStates[page],
+                                strictGrouping = strictGrouping,
+                                showBadges = page == 0,
+                                selectionMode = inSelection,
+                                selectedIds = selectedIds,
+                                selectedIdsState = selectedIdsState,
+                                onPhotoClick = { photo ->
+                                    if (inSelection) {
+                                        selectedIds = if (photo.mediaId in selectedIds) selectedIds - photo.mediaId else selectedIds + photo.mediaId
+                                    } else {
+                                        detailIds = if (groupDisplayEnabled) pageDetailSingleIds else pageFiltered.map { it.mediaId }
+                                        selectedId = photo.mediaId
+                                    }
+                                },
+                                onPhotoLongClick = { photo ->
+                                    selectedIds = selectedIds + photo.mediaId
+                                },
+                                onFolderClick = { folder, bounds ->
+                                    if (inSelection) {
+                                        val ids = folder.group.memberIds
+                                        val allSelected = ids.isNotEmpty() && ids.all { it in selectedIds }
+                                        selectedIds = if (allSelected) selectedIds - ids.toSet() else selectedIds + ids
+                                    } else {
+                                        detailOrigin = bounds
+                                        displayedGroupId = folder.group.id
+                                        openedGroupId = folder.group.id
+                                    }
+                                },
+                                onFolderLongClick = { folder ->
+                                    selectedIds = selectedIds + folder.group.memberIds
+                                },
+                            )
+                        }
                     }
-                    else -> PhotoGrid(
-                        entries = gridEntries,
-                        gridState = gridState,
-                        strictGrouping = strictGrouping,
-                        showBadges = selectedTab == 0,
-                        selectionMode = inSelection,
-                        selectedIds = selectedIds,
-                        selectedIdsState = selectedIdsState,
-                        onPhotoClick = { photo ->
-                            if (inSelection) {
-                                selectedIds = if (photo.mediaId in selectedIds) selectedIds - photo.mediaId else selectedIds + photo.mediaId
-                            } else {
-                                detailIds = if (groupDisplayEnabled) detailSingleIds else filtered.map { it.mediaId }
-                                selectedId = photo.mediaId
-                            }
-                        },
-                        onPhotoLongClick = { photo ->
-                            selectedIds = selectedIds + photo.mediaId
-                        },
-                        onFolderClick = { folder, bounds ->
-                            if (inSelection) {
-                                val ids = folder.group.memberIds
-                                val allSelected = ids.isNotEmpty() && ids.all { it in selectedIds }
-                                selectedIds = if (allSelected) selectedIds - ids.toSet() else selectedIds + ids
-                            } else {
-                                detailOrigin = bounds
-                                displayedGroupId = folder.group.id
-                                openedGroupId = folder.group.id
-                            }
-                        },
-                        onFolderLongClick = { folder ->
-                            selectedIds = selectedIds + folder.group.memberIds
-                        },
-                    )
                 }
             }
         }
@@ -2180,7 +2255,6 @@ internal fun PhotoCell(
     Box(
         modifier = Modifier
             .aspectRatio(1f)
-            .clip(RoundedCornerShape(10.dp))
             .background(MaterialTheme.colorScheme.surfaceVariant)
             // 不出水波纹：起手滚动时不会有涟漪闪烁，也少了按压态切换的开销
             .combinedClickable(
@@ -2223,7 +2297,7 @@ internal fun PhotoCell(
                 Box(
                     Modifier
                         .matchParentSize()
-                        .border(3.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(10.dp)),
+                        .border(3.dp, MaterialTheme.colorScheme.primary),
                 )
             }
             Box(

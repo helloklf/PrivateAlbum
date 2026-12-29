@@ -735,7 +735,6 @@ private fun QqChatCell(
     Box(
         modifier = Modifier
             .aspectRatio(1f)
-            .clip(RoundedCornerShape(10.dp))
             .background(MaterialTheme.colorScheme.surfaceVariant)
             .combinedClickable(onClick = onClick, onLongClick = onLongClick),
         contentAlignment = Alignment.Center,
@@ -790,7 +789,7 @@ private fun QqChatCell(
                 Box(
                     Modifier
                         .matchParentSize()
-                        .border(3.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(10.dp)),
+                        .border(3.dp, MaterialTheme.colorScheme.primary),
                 )
             }
             Box(
