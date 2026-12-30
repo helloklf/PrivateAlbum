@@ -29,6 +29,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.coroutines.resume
 import java.util.Collections
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.io.File
 import java.io.InputStream
@@ -53,6 +54,12 @@ import kotlin.math.roundToInt
  */
 internal enum class HideMoveMode { ROOT, SHIZUKU, MEDIASTORE, SAF }
 
+/** root 批量恢复的并发 worker 数（每个 worker 持有独立 root shell） */
+private const val RESTORE_ROOT_CONCURRENCY = 4
+
+/** root 批量隐藏复制的并发 worker 数（每个 worker 持有独立 root shell） */
+private const val HIDE_ROOT_CONCURRENCY = 4
+
 /** 隐藏一张照片的计划；sha256 / hashName 在并发计算内容哈希后填上 */
 private data class HidePlan(
     val id: Long,
@@ -69,6 +76,17 @@ private data class HidePlan(
     var sha256: String? = null
     var hashName: String? = null
 }
+
+/** 批量查询得到的隐藏所需元数据 */
+private data class HideMeta(
+    val relPath: String,
+    val name: String,
+    val size: Long,
+    val dateModified: Long,
+    val mime: String,
+    val width: Int,
+    val height: Int,
+)
 
 class PrivateAlbumManager(
     private val context: Context,
@@ -179,52 +197,60 @@ class PrivateAlbumManager(
         mediaId: Long,
         obfuscated: Boolean = false,
         video: Boolean = false,
-    ): Boolean =
-        withContext(Dispatchers.IO) {
-            if (video) {
-                val retriever = MediaMetadataRetriever()
-                return@withContext try {
-                    retriever.setDataSource(context, mediaUriOf(mediaId))
-                    saveVideoPreview(retriever, previewFile(mediaId))
-                } catch (_: Throwable) {
-                    false
-                } finally {
-                    runCatching { retriever.release() }
-                }
-            }
-            try {
-                val uri = mediaUriOf(mediaId)
-                if (obfuscated) {
-                    // 混淆图：先完整解码做逆置换，再生成 400px 正方形预览
-                    return@withContext saveDeobfuscatedPreview(
-                        { context.contentResolver.openInputStream(uri) },
-                        previewFile(mediaId),
-                    )
-                }
-                val source = ImageDecoder.createSource(context.contentResolver, uri)
-                var targetSide = PREVIEW_SIZE
-                val bmp = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
-                    decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-                    val w = info.size.width
-                    val h = info.size.height
-                    if (w > 0 && h > 0) {
-                        val shortSide = minOf(w, h)
-                        targetSide = minOf(PREVIEW_SIZE, shortSide)
-                        val scale = targetSide.toFloat() / shortSide
-                        decoder.setTargetSize(
-                            max(1, (w * scale).roundToInt()),
-                            max(1, (h * scale).roundToInt()),
-                        )
-                    }
-                } ?: return@withContext false
-                val square = cropCenterSquare(bmp, targetSide)
-                previewFile(mediaId).outputStream().use { square.compress(Bitmap.CompressFormat.JPEG, 82, it) }
-                square.recycle()
-                true
-            } catch (e: Exception) {
+    ): Boolean = withContext(Dispatchers.IO) {
+        generatePreviewFromUriBlocking(mediaId, obfuscated, video)
+    }
+
+    /** 同 [generatePreviewFromUri]，同步阻塞版本（供非 suspend 的回调里逐张生成预览） */
+    private fun generatePreviewFromUriBlocking(
+        mediaId: Long,
+        obfuscated: Boolean = false,
+        video: Boolean = false,
+    ): Boolean {
+        if (video) {
+            val retriever = MediaMetadataRetriever()
+            return try {
+                retriever.setDataSource(context, mediaUriOf(mediaId))
+                saveVideoPreview(retriever, previewFile(mediaId))
+            } catch (_: Throwable) {
                 false
+            } finally {
+                runCatching { retriever.release() }
             }
         }
+        return try {
+            val uri = mediaUriOf(mediaId)
+            if (obfuscated) {
+                // 混淆图：先完整解码做逆置换，再生成 400px 正方形预览
+                return saveDeobfuscatedPreview(
+                    { context.contentResolver.openInputStream(uri) },
+                    previewFile(mediaId),
+                )
+            }
+            val source = ImageDecoder.createSource(context.contentResolver, uri)
+            var targetSide = PREVIEW_SIZE
+            val bmp = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                val w = info.size.width
+                val h = info.size.height
+                if (w > 0 && h > 0) {
+                    val shortSide = minOf(w, h)
+                    targetSide = minOf(PREVIEW_SIZE, shortSide)
+                    val scale = targetSide.toFloat() / shortSide
+                    decoder.setTargetSize(
+                        max(1, (w * scale).roundToInt()),
+                        max(1, (h * scale).roundToInt()),
+                    )
+                }
+            } ?: return false
+            val square = cropCenterSquare(bmp, targetSide)
+            previewFile(mediaId).outputStream().use { square.compress(Bitmap.CompressFormat.JPEG, 82, it) }
+            square.recycle()
+            true
+        } catch (e: Exception) {
+            false
+        }
+    }
 
     /** 解码混淆原图并解混淆后保存正方形预览 */
     private fun saveDeobfuscatedPreview(open: () -> InputStream?, dst: File): Boolean {
@@ -295,34 +321,49 @@ class PrivateAlbumManager(
         val missing = items.filter { !previewFile(it.mediaId).exists() }
         if (missing.isEmpty()) return 0
         return withContext(Dispatchers.IO) {
-            var ok = 0
-            for (item in missing) {
-                val docUri = hiddenDocUri(item) ?: continue
-                try {
-                    val saved = when {
-                        item.photoCategory == PhotoCategory.VIDEO -> {
-                            context.contentResolver.openInputStream(docUri)?.use { input ->
-                                saveVideoPreviewFromStream(input, previewFile(item.mediaId))
-                            } ?: false
-                        }
-                        item.obfuscated -> {
-                            saveDeobfuscatedPreview(
-                                { context.contentResolver.openInputStream(docUri) },
-                                previewFile(item.mediaId),
-                            )
-                        }
-                        else -> {
-                            context.contentResolver.openInputStream(docUri)?.use { input ->
-                                savePreviewFromStream(input, previewFile(item.mediaId))
-                            } ?: false
+            val ok = AtomicInteger(0)
+            val next = AtomicInteger(0)
+            // 6 路并发补生成：隐藏阶段不再生成预览，首次进入隐私相册时并行补齐，按列表顺序（最新隐藏优先）开始
+            val workers = minOf(6, missing.size).coerceAtLeast(1)
+            coroutineScope {
+                repeat(workers) {
+                    launch {
+                        while (true) {
+                            val idx = next.getAndIncrement()
+                            if (idx >= missing.size) break
+                            val item = missing[idx]
+                            val docUri = hiddenDocUri(item) ?: continue
+                            val saved = try {
+                                when {
+                                    item.photoCategory == PhotoCategory.VIDEO -> {
+                                        context.contentResolver.openInputStream(docUri)?.use { input ->
+                                            saveVideoPreviewFromStream(input, previewFile(item.mediaId))
+                                        } ?: false
+                                    }
+                                    item.obfuscated -> {
+                                        saveDeobfuscatedPreview(
+                                            { context.contentResolver.openInputStream(docUri) },
+                                            previewFile(item.mediaId),
+                                        )
+                                    }
+                                    else -> {
+                                        context.contentResolver.openInputStream(docUri)?.use { input ->
+                                            savePreviewFromStream(input, previewFile(item.mediaId))
+                                        } ?: false
+                                    }
+                                }
+                            } catch (_: Exception) {
+                                false
+                            }
+                            if (saved) {
+                                val n = ok.incrementAndGet()
+                                if (n % PREVIEW_PROGRESS_STEP == 0) onProgress?.invoke(n)
+                            }
                         }
                     }
-                    if (saved) ok++
-                } catch (_: Exception) {
                 }
-                if (ok > 0 && ok % PREVIEW_PROGRESS_STEP == 0) onProgress?.invoke(ok)
             }
-            ok
+            ok.get()
         }
     }
 
@@ -463,6 +504,7 @@ class PrivateAlbumManager(
     suspend fun hide(
         ids: List<Long>,
         skippedInvalid: Int = 0,
+        knownHashes: Map<Long, CloudBackupManager.LocalFileHash> = emptyMap(),
         onProgress: (done: Int, total: Int) -> Unit = { _, _ -> },
     ): OpResult {
         if (ids.isEmpty()) return OpResult(0, 0, "没有选中照片")
@@ -544,7 +586,15 @@ class PrivateAlbumManager(
                 }
                 val targetRelNoSlash = "$HIDDEN_ROOT_REL/${category.label}"
                 val obfuscated = id >= 0 && photoMap[id]?.obfuscated == true
-                plans += HidePlan(id, uri, relPath, name, size, dateModified, category, targetRelNoSlash, mime, obfuscated)
+                val plan = HidePlan(id, uri, relPath, name, size, dateModified, category, targetRelNoSlash, mime, obfuscated)
+                // 相册瘦身扫描时已算过哈希的照片直接复用，大小一致才信任
+                knownHashes[id]?.takeIf {
+                    it.size == size && it.sha256.length == 64 && it.sha256.all { c -> c in '0'..'9' || c in 'a'..'f' }
+                }?.let {
+                    plan.sha256 = it.sha256
+                    plan.hashName = HashName.fileName(it.sha256, HashName.extFromName(name) ?: HashName.extFromMime(mime))
+                }
+                plans += plan
             }
 
             val total = plans.size
@@ -556,20 +606,21 @@ class PrivateAlbumManager(
 
             fun srcPathOf(plan: HidePlan): String = "$ROOT_PREFIX${plan.originalRelPath}${plan.originalName}"
 
-            // 第二步之一：并发生成预览图 + 计算内容哈希与扩展名（隐藏文件按 <sha256>.<扩展名> 命名）
+            // 第二步之一：并发补算内容哈希与扩展名（隐藏文件按 <sha256>.<扩展名> 命名）；
+            // 预览图不在隐藏阶段生成，等进入隐私相册时由 ensurePreviews 后台并发补齐，隐藏操作更快返回
             if (total > 0) {
                 coroutineScope {
                     for (plan in plans) {
                         launch {
                             semaphore.withPermit {
-                                // 隐藏后无法按原路径读取，必须先存好预览
-                                runCatching { generatePreviewFromUri(plan.id, plan.obfuscated, video = plan.id < 0) }
-                                val h = runCatching {
-                                    HashName.hashMedia(context, plan.uri, srcPathOf(plan), plan.originalName, plan.mime)
-                                }.getOrNull()
-                                if (h != null) {
-                                    plan.sha256 = h.sha256
-                                    plan.hashName = HashName.fileName(h.sha256, h.ext)
+                                if (plan.sha256 == null) {
+                                    val h = runCatching {
+                                        HashName.hashMedia(context, plan.uri, srcPathOf(plan), plan.originalName, plan.mime)
+                                    }.getOrNull()
+                                    if (h != null) {
+                                        plan.sha256 = h.sha256
+                                        plan.hashName = HashName.fileName(h.sha256, h.ext)
+                                    }
                                 }
                             }
                         }
@@ -941,6 +992,54 @@ class PrivateAlbumManager(
 
     // ---------------- 隐藏（先复制到隐私相册，再由系统移入回收站） ----------------
 
+    /** 分块用 `_ID IN (...)` 批量查询图片/视频元数据，写入 [out]（key 为照片表 mediaId：图片正数、视频负数） */
+    private fun queryHideMetaBatch(
+        collectionUri: Uri,
+        absIds: List<Long>,
+        negative: Boolean,
+        out: MutableMap<Long, HideMeta>,
+    ) {
+        if (absIds.isEmpty()) return
+        val placeholders = absIds.joinToString(",") { "?" }
+        val projection = arrayOf(
+            MediaStore.MediaColumns._ID,
+            MediaStore.MediaColumns.RELATIVE_PATH,
+            MediaStore.MediaColumns.DISPLAY_NAME,
+            MediaStore.MediaColumns.SIZE,
+            MediaStore.MediaColumns.DATE_MODIFIED,
+            MediaStore.MediaColumns.MIME_TYPE,
+            "width",
+            "height",
+        )
+        try {
+            context.contentResolver.query(
+                collectionUri,
+                projection,
+                "${MediaStore.MediaColumns._ID} IN ($placeholders)",
+                absIds.map { it.toString() }.toTypedArray(),
+                null,
+            )?.use { c ->
+                while (c.moveToNext()) {
+                    val rawId = c.getLong(0)
+                    val id = if (negative) -rawId else rawId
+                    val name = c.getString(2) ?: ""
+                    if (name.isEmpty()) continue
+                    out[id] = HideMeta(
+                        relPath = c.getString(1) ?: "",
+                        name = name,
+                        size = c.getLong(3),
+                        dateModified = c.getLong(4) * 1000L,
+                        mime = c.getString(5) ?: "",
+                        width = c.getInt(6),
+                        height = c.getInt(7),
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            android.util.Log.w("CangTu", "prepareHideCopy 批量查询原信息失败 size=${absIds.size}: $e")
+        }
+    }
+
     /** 是否具备「先复制再走系统回收站」的隐藏能力：有 root / Shizuku / 已授权 Pictures 目录 */
     fun canCopyThenTrash(): Boolean =
         RootHelper.peek() == true || ShizukuHelper.canUse() || hasSafTree()
@@ -953,6 +1052,7 @@ class PrivateAlbumManager(
     suspend fun prepareHideCopy(
         ids: List<Long>,
         skippedInvalid: Int = 0,
+        knownHashes: Map<Long, CloudBackupManager.LocalFileHash> = emptyMap(),
         onProgress: (done: Int, total: Int) -> Unit = { _, _ -> },
     ): HidePrepareResult {
         if (ids.isEmpty()) return HidePrepareResult(null, "没有选中照片")
@@ -966,82 +1066,103 @@ class PrivateAlbumManager(
         }
         android.util.Log.i("CangTu", "prepareHideCopy 开始：${ids.size} 张，方式=$mode")
         return withContext(Dispatchers.IO) {
+            val tStart = android.os.SystemClock.elapsedRealtime()
             val photoMap = dao.getAll().associateBy { it.mediaId }
-            // 隐私相册里已占用的文件名（数据库记录 + 目录里实际残留的文件）：哈希命名后按文件名全局去重
+            val tDb = android.os.SystemClock.elapsedRealtime()
+            // 隐私相册里已占用的文件名：以隐藏目录里**实际存在**的文件为准（root/SAF 扫描）。
+            // 不能直接用数据库记录兜底：恢复中断等情况会留下“记录在、隐藏文件不在”的幽灵记录，
+            // 那样会把本来没副本的照片误判为“已存在”而直接合并，导致原图交给回收站后没有隐藏副本。
             val takenNames = HashMap<String, MutableSet<String>>()
-            dao.getHidden().forEach { h ->
-                val rel = h.hiddenPath.removePrefix(ROOT_PREFIX)
-                val dir = rel.substringBeforeLast('/', "")
-                val name = rel.substringAfterLast('/')
-                if (dir.isNotEmpty() && name.isNotEmpty()) takenNames.getOrPut(dir) { HashSet() }.add(name)
-            }
+            val tHiddenRows = android.os.SystemClock.elapsedRealtime()
             collectExistingHiddenNames(takenNames)
+            val tScanHidden = android.os.SystemClock.elapsedRealtime()
+            android.util.Log.i(
+                "CangTu",
+                "hideT prepareHideCopy 数据库=${tDb - tStart}ms（${photoMap.size} 张），读隐藏记录=${tHiddenRows - tDb}ms，扫描隐藏目录=${tScanHidden - tHiddenRows}ms",
+            )
             val existingNames: MutableSet<String> = Collections.synchronizedSet(HashSet())
             takenNames.values.forEach { existingNames.addAll(it) }
 
             val now = System.currentTimeMillis()
             var failed = skippedInvalid
             val plans = ArrayList<HidePlan>(ids.size)
-            // 第一步：查原信息（顺序、轻量）
-            for (id in ids) {
-                val uri = mediaUriOf(id)
-                var relPath = ""
-                var name = ""
-                var size = 0L
-                var dateModified = 0L
-                var mime = ""
-                try {
-                    context.contentResolver.query(
-                        uri,
-                        arrayOf(
-                            MediaStore.MediaColumns.RELATIVE_PATH,
-                            MediaStore.MediaColumns.DISPLAY_NAME,
-                            MediaStore.MediaColumns.SIZE,
-                            MediaStore.MediaColumns.DATE_MODIFIED,
-                            MediaStore.MediaColumns.MIME_TYPE,
-                        ),
-                        null, null, null,
-                    )?.use { c ->
-                        if (c.moveToFirst()) {
-                            relPath = c.getString(0) ?: ""
-                            name = c.getString(1) ?: ""
-                            size = c.getLong(2)
-                            dateModified = c.getLong(3) * 1000L
-                            mime = c.getString(4) ?: ""
-                        }
-                    }
-                } catch (e: Exception) {
-                    android.util.Log.w("CangTu", "prepareHideCopy 查询原信息失败 id=$id: $e")
+            // 第一步：分块批量查原信息（MediaStore IN 查询，一次几百张，避免逐张跨进程查询）
+            val metaById = HashMap<Long, HideMeta>(ids.size)
+            for (chunk in ids.chunked(400)) {
+                val imageIds = chunk.filter { it >= 0 }
+                val videoIds = chunk.filter { it < 0 }.map { -it }
+                if (imageIds.isNotEmpty()) {
+                    queryHideMetaBatch(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, imageIds, negative = false, out = metaById)
                 }
-                if (name.isEmpty()) {
-                    android.util.Log.w("CangTu", "prepareHideCopy 原信息为空 id=$id rel=$relPath name=$name")
+                if (videoIds.isNotEmpty()) {
+                    queryHideMetaBatch(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, videoIds, negative = true, out = metaById)
+                }
+            }
+            for (id in ids) {
+                val meta = metaById[id]
+                if (meta == null || meta.name.isEmpty()) {
+                    android.util.Log.w("CangTu", "prepareHideCopy 原信息为空 id=$id")
                     failed++
                     continue
                 }
+                val uri = mediaUriOf(id)
+                val photo = photoMap[id]
                 val category = if (id < 0) {
                     PhotoCategory.VIDEO
                 } else {
-                    photoMap[id]?.effectiveCategory ?: PhotoCategory.OTHER
+                    photo?.effectiveCategory ?: PhotoCategory.OTHER
                 }
                 val targetRelNoSlash = "$HIDDEN_ROOT_REL/${category.label}"
-                val obfuscated = id >= 0 && photoMap[id]?.obfuscated == true
-                plans += HidePlan(id, uri, relPath, name, size, dateModified, category, targetRelNoSlash, mime, obfuscated)
+                val obfuscated = id >= 0 && photo?.obfuscated == true
+                val plan = HidePlan(
+                    id, uri, meta.relPath, meta.name, meta.size, meta.dateModified,
+                    category, targetRelNoSlash, meta.mime, obfuscated,
+                )
+                // 已扫描入库且文件签名一致时，直接复用库里缓存的内容 SHA-256；
+                // 未入库（还没被藏图扫描分析）的照片用「相册瘦身」扫描时刚算出的哈希（大小一致才信任）
+                val dbSha = if (id >= 0 && photo != null) {
+                    photo.sha256?.takeIf {
+                        photo.signature == "${meta.dateModified}:${meta.size}:${meta.width}x${meta.height}" &&
+                            it.length == 64 && it.all { c -> c in '0'..'9' || c in 'a'..'f' }
+                    }
+                } else {
+                    null
+                }
+                val knownSha = if (id >= 0) {
+                    knownHashes[id]?.takeIf {
+                        it.size == meta.size && it.sha256.length == 64 && it.sha256.all { c -> c in '0'..'9' || c in 'a'..'f' }
+                    }?.sha256
+                } else {
+                    null
+                }
+                val cachedSha = dbSha ?: knownSha
+                if (cachedSha != null) {
+                    plan.sha256 = cachedSha
+                    plan.hashName = HashName.fileName(cachedSha, HashName.extFromName(meta.name) ?: HashName.extFromMime(meta.mime))
+                }
+                plans += plan
             }
 
             val total = plans.size
             val failedCount = AtomicInteger(failed)
             val finished = AtomicInteger(0)
             val semaphore = Semaphore(6)
+            val tMeta = android.os.SystemClock.elapsedRealtime()
+            android.util.Log.i("CangTu", "hideT prepareHideCopy 元数据查询：${plans.size} 张（失败 $failed）用时 ${tMeta - tStart}ms（本阶段 ${tMeta - tScanHidden}ms）")
 
             fun srcPathOf(plan: HidePlan): String = "$ROOT_PREFIX${plan.originalRelPath}${plan.originalName}"
 
-            // 并发生成预览图 + 计算内容哈希与扩展名（隐藏副本按 <sha256>.<扩展名> 命名）
+            // 先给还没有缓存哈希的照片并发计算内容 SHA-256（隐藏副本按 <sha256>.<扩展名> 命名）；
+            // 已扫描入库且签名一致的照片直接复用 photos.sha256，相册瘦身命中但未入库的照片复用扫描时算出的哈希。
+            // 预览图生成延后到下面「复制到隐私相册」阶段，每成功复制一张再生成一张，进度也逐张推进。
+            val reusedHashCount = plans.count { it.sha256 != null }
+            android.util.Log.i("CangTu", "prepareHideCopy 元数据就绪：${plans.size} 张，复用已有哈希 $reusedHashCount 张，需当场计算 ${plans.size - reusedHashCount} 张")
             if (total > 0) {
                 coroutineScope {
                     for (plan in plans) {
+                        if (plan.sha256 != null) continue
                         launch {
                             semaphore.withPermit {
-                                runCatching { generatePreviewFromUri(plan.id, plan.obfuscated, video = plan.id < 0) }
                                 val h = runCatching {
                                     HashName.hashMedia(context, plan.uri, srcPathOf(plan), plan.originalName, plan.mime)
                                 }.getOrNull()
@@ -1054,7 +1175,12 @@ class PrivateAlbumManager(
                     }
                 }
             }
-            val previewIds = plans.map { it.id }
+            val tHash = android.os.SystemClock.elapsedRealtime()
+            android.util.Log.i(
+                "CangTu",
+                "hideT prepareHideCopy 哈希补算：需算 ${plans.size - reusedHashCount} 张，用时 ${tHash - tMeta}ms（累计 ${tHash - tStart}ms）",
+            )
+            val previewIds = Collections.synchronizedList(ArrayList<Long>())
 
             // 按哈希文件名分组：同一内容只保留一份隐藏文件（已存在的或本批第一张复制成功的），其余原图按重复合并
             val groups = LinkedHashMap<String, MutableList<HidePlan>>()
@@ -1069,6 +1195,7 @@ class PrivateAlbumManager(
                 }
             }
             // 预览图/哈希准备完成、即将开始复制，这时才切到确定进度，避免准备阶段长时间卡在 0%
+            android.util.Log.i("CangTu", "hideT prepareHideCopy 进入复制阶段（${groups.size} 组 / $total 张），准备阶段累计 ${android.os.SystemClock.elapsedRealtime() - tStart}ms")
             onProgress(finished.get(), total)
 
             val rows = Collections.synchronizedList(ArrayList<HiddenPhotoEntity>())
@@ -1099,60 +1226,82 @@ class PrivateAlbumManager(
                             "touch ${shQuote("$dotRoot/.nomedia")}",
                         )
                     }
+                    val groupList = groups.entries.toList()
+                    val nextGroup = AtomicInteger(0)
+                    val rootWorkers = minOf(HIDE_ROOT_CONCURRENCY, groupList.size).coerceAtLeast(1)
+                    val fallbackCount = AtomicInteger(0)
+                    android.util.Log.i("CangTu", "hideT prepareHideCopy root 并行复制：${groupList.size} 组，worker=$rootWorkers")
                     coroutineScope {
-                        for ((hashName, group) in groups) {
-                            launch {
-                                semaphore.withPermit {
-                                    var ownerDone = existingNames.contains(hashName)
-                                    var existing = ownerDone
-                                    for (plan in group) {
-                                        try {
-                                            if (ownerDone || existing) {
-                                                // 同内容隐藏文件已存在：不复制，原图直接交给回收站（合并）
-                                                mergedCount.incrementAndGet()
-                                                trashIds.add(plan.id)
-                                            } else {
-                                                val srcPath = srcPathOf(plan)
-                                                val dstDir = "$ROOT_PREFIX${plan.targetRelNoSlash}"
-                                                val dstPath = "$dstDir/$hashName"
-                                                val res = try {
-                                                    RootHelper.run(
-                                                        "if [ -e ${shQuote(dstPath)} ]; then echo __EXISTS__; " +
-                                                            "elif mkdir -p ${shQuote(dstDir)} && cp ${shQuote(srcPath)} ${shQuote(dstPath)} && chmod 644 ${shQuote(dstPath)}; then echo __COPIED__; fi",
-                                                    )
-                                                } catch (e: Exception) {
-                                                    android.util.Log.w("CangTu", "prepareHideCopy root cp 失败 id=${plan.id}: $e", e)
-                                                    null
+                        repeat(rootWorkers) {
+                            launch(Dispatchers.IO) {
+                                // 每个 worker 用独立 root shell 才真正并行；拿不到独立 shell 时退回主 shell
+                                val shell = RootHelper.newRootShell()
+                                try {
+                                    while (true) {
+                                        val groupIdx = nextGroup.getAndIncrement()
+                                        if (groupIdx >= groupList.size) break
+                                        val (hashName, group) = groupList[groupIdx]
+                                        var ownerDone = existingNames.contains(hashName)
+                                        var existing = ownerDone
+                                        for (plan in group) {
+                                            try {
+                                                if (ownerDone || existing) {
+                                                    // 同内容隐藏文件已存在：不复制，原图直接交给回收站（合并）
+                                                    mergedCount.incrementAndGet()
+                                                    trashIds.add(plan.id)
+                                                } else {
+                                                    val srcPath = srcPathOf(plan)
+                                                    val dstDir = "$ROOT_PREFIX${plan.targetRelNoSlash}"
+                                                    val dstPath = "$dstDir/$hashName"
+                                                    val res = try {
+                                                        val cmd = "if [ -e ${shQuote(dstPath)} ]; then echo __EXISTS__; " +
+                                                            "elif mkdir -p ${shQuote(dstDir)} && cp ${shQuote(srcPath)} ${shQuote(dstPath)} && chmod 644 ${shQuote(dstPath)}; then echo __COPIED__; fi"
+                                                        if (shell != null) {
+                                                            RootHelper.runOn(shell, cmd)
+                                                        } else {
+                                                            fallbackCount.incrementAndGet()
+                                                            RootHelper.run(cmd)
+                                                        }
+                                                    } catch (e: Exception) {
+                                                        android.util.Log.w("CangTu", "prepareHideCopy root cp 失败 id=${plan.id}: $e", e)
+                                                        null
+                                                    }
+                                                    val out = res?.second.orEmpty()
+                                                    when {
+                                                        out.contains("__COPIED__") -> {
+                                                            // 仅复制文件；预览图等进入隐私相册时后台补生成
+                                                            rows += hiddenRowOf(plan, plan.targetRelNoSlash, hashName)
+                                                            copiedPaths += dstPath
+                                                            trashIds += plan.id
+                                                            ownerDone = true
+                                                            existingNames.add(hashName)
+                                                        }
+                                                        out.contains("__EXISTS__") -> {
+                                                            // 目标已有同哈希文件（内容相同）：原图按重复合并
+                                                            existing = true
+                                                            existingNames.add(hashName)
+                                                            mergedCount.incrementAndGet()
+                                                            trashIds += plan.id
+                                                        }
+                                                        else -> {
+                                                            android.util.Log.w("CangTu", "prepareHideCopy root cp 未成功 id=${plan.id} src=$srcPath dst=$dstPath out=$out")
+                                                            failedCount.incrementAndGet()
+                                                        }
+                                                    }
                                                 }
-                                                val out = res?.second.orEmpty()
-                                                when {
-                                                    out.contains("__COPIED__") -> {
-                                                        rows += hiddenRowOf(plan, plan.targetRelNoSlash, hashName)
-                                                        copiedPaths += dstPath
-                                                        trashIds += plan.id
-                                                        ownerDone = true
-                                                        existingNames.add(hashName)
-                                                    }
-                                                    out.contains("__EXISTS__") -> {
-                                                        // 目标已有同哈希文件（内容相同）：原图按重复合并
-                                                        existing = true
-                                                        existingNames.add(hashName)
-                                                        mergedCount.incrementAndGet()
-                                                        trashIds += plan.id
-                                                    }
-                                                    else -> {
-                                                        android.util.Log.w("CangTu", "prepareHideCopy root cp 未成功 id=${plan.id} src=$srcPath dst=$dstPath out=$out")
-                                                        failedCount.incrementAndGet()
-                                                    }
-                                                }
+                                            } finally {
+                                                onProgress(finished.incrementAndGet(), total)
                                             }
-                                        } finally {
-                                            onProgress(finished.incrementAndGet(), total)
                                         }
                                     }
+                                } finally {
+                                    shell?.let { runCatching { it.close() } }
                                 }
                             }
                         }
+                    }
+                    if (fallbackCount.get() > 0) {
+                        android.util.Log.w("CangTu", "hideT 独立 root shell 不可用，退回主 shell 的次数：${fallbackCount.get()}")
                     }
                 }
 
@@ -1164,13 +1313,14 @@ class PrivateAlbumManager(
                             var ownerDone = existingNames.contains(hashName)
                             var existing = ownerDone
                             for (plan in group) {
+                                val dstDir = "$ROOT_PREFIX${plan.targetRelNoSlash}"
+                                val dstPath = "$dstDir/$hashName"
                                 try {
-                                    if (ownerDone || existing) {
+                                    // Shizuku 模式无法预先扫描隐藏目录，用 mover.exists 确认目标文件真实存在后才合并
+                                    if ((ownerDone || existing) && mover.exists(dstPath)) {
                                         mergedCount.incrementAndGet()
                                         trashIds += plan.id
                                     } else {
-                                        val dstDir = "$ROOT_PREFIX${plan.targetRelNoSlash}"
-                                        val dstPath = "$dstDir/$hashName"
                                         val copied = try {
                                             mover.copy(srcPathOf(plan), dstPath)
                                         } catch (_: Exception) {
@@ -1181,6 +1331,7 @@ class PrivateAlbumManager(
                                             copiedPaths += dstPath
                                             trashIds += plan.id
                                             ownerDone = true
+                                            existing = false
                                             existingNames.add(hashName)
                                         } else {
                                             failedCount.incrementAndGet()
@@ -1238,11 +1389,21 @@ class PrivateAlbumManager(
                 else -> {}
             }
 
+            val tCopy = android.os.SystemClock.elapsedRealtime()
+            android.util.Log.i(
+                "CangTu",
+                "hideT prepareHideCopy 复制阶段完成：方式=$mode，用时 ${tCopy - tHash}ms（累计 ${tCopy - tStart}ms），" +
+                    "rows=${rows.size} merged=${mergedCount.get()} failed=${failedCount.get()}",
+            )
             // 补 .nomedia（root/Shizuku/SAF 任一可用即可），失败不阻塞隐藏
             if (rows.isNotEmpty()) {
                 val roots = rows.map { it.hiddenPath.substringBeforeLast('/').substringBeforeLast('/') }.toSet()
                 runCatching { ensureNomediaInAny(roots) }
             }
+            android.util.Log.i(
+                "CangTu",
+                "hideT prepareHideCopy 全部完成：总用时 ${android.os.SystemClock.elapsedRealtime() - tStart}ms（补 .nomedia ${android.os.SystemClock.elapsedRealtime() - tCopy}ms）",
+            )
 
             val failedTotal = failedCount.get()
             val pending = PendingHideCopy(
@@ -2277,6 +2438,53 @@ class PrivateAlbumManager(
     }
 
     /**
+     * 清理幽灵隐藏记录：隐藏目录里实际文件已经不存在的记录，直接从 hidden_photos 删除并删掉预览图，
+     * 避免隐私相册继续展示只剩缩略图/灰格子的假记录。
+     * root 模式一次列举各分类隐藏目录并与数据库比对（不逐张探测）；SAF 模式逐条确认文档确实不存在才删；
+     * 拿不到 root/SAF 或扫描命令失败时不做任何删除，避免误删。
+     */
+    suspend fun reconcileGhostHiddenRecords(): Int = withContext(Dispatchers.IO) {
+        val items = dao.getHidden()
+        if (items.isEmpty()) return@withContext 0
+        val ghosts: List<HiddenPhotoEntity>
+        if (RootHelper.peek() == true) {
+            val existing = HashMap<String, Set<String>>()
+            for (cat in PhotoCategory.entries) {
+                val key = "$HIDDEN_ROOT_REL/${cat.label}"
+                val dirs = listOf("$ROOT_PREFIX$key", "$ROOT_PREFIX/Pictures/_.PrivateAlbum/${cat.label}")
+                val cmds = dirs.map { d -> "if [ -d ${shQuote(d)} ]; then ls -1A ${shQuote(d)} 2>/dev/null; fi" }
+                val r = RootHelper.run(*cmds.toTypedArray()) ?: return@withContext 0
+                existing[key] = r.second.lineSequence()
+                    .map { it.trim() }
+                    .filter { it.isNotEmpty() && it != ".nomedia" && it != ".cangtu_manifest.json" }
+                    .toSet()
+            }
+            ghosts = items.filter { item ->
+                val rel = item.hiddenPath.removePrefix(ROOT_PREFIX)
+                val dir = rel.substringBeforeLast('/').replace("Pictures/_.PrivateAlbum/", "Pictures/.PrivateAlbum/")
+                val name = rel.substringAfterLast('/')
+                val actual = existing[dir]
+                actual == null || name !in actual
+            }
+        } else if (savedTreeUri() != null) {
+            ghosts = items.filter { item ->
+                hiddenPathCandidates(item).none { p ->
+                    val doc = hiddenDocUriForPath(p) ?: return@none false
+                    safDocumentExists(doc) != false
+                }
+            }
+        } else {
+            return@withContext 0
+        }
+        if (ghosts.isEmpty()) return@withContext 0
+        ghosts.map { it.hiddenPath }.chunked(500).forEach { dao.deleteHidden(it) }
+        ghosts.forEach { previewFile(it.mediaId).delete() }
+        runCatching { writeHiddenManifest() }
+        android.util.Log.i("CangTu", "清理幽灵隐藏记录（原文件不存在）：${ghosts.size} 张")
+        ghosts.size
+    }
+
+    /**
      * 移动分组：把隐私相册里的照片移动到另一个分类目录（Pictures/.PrivateAlbum/<新分类>/），
      * 同步更新数据库记录与隐藏目录清单；已在目标分组的照片直接跳过，不重复移动。
      * 优先级：root（mv）→ Shizuku（copy + delete）→ 已授权 Pictures 目录（SAF）。
@@ -2679,7 +2887,6 @@ class PrivateAlbumManager(
                     restoredPaths += dst
                     removedKeys += item.hiddenPath
                     succeeded += item
-                    previewFile(item.mediaId).delete()
                     if (dst != item.originalPath) relocated++
                 } else {
                     // 隐藏文件已经不在，但相册里已有同大小文件：说明之前已恢复过，清理残留记录
@@ -2688,7 +2895,6 @@ class PrivateAlbumManager(
                         restoredPaths += restoredCopy
                         removedKeys += item.hiddenPath
                         succeeded += item
-                        previewFile(item.mediaId).delete()
                         recovered++
                     }
                 }
@@ -2701,7 +2907,9 @@ class PrivateAlbumManager(
         val moved = restoredPaths.size
         val failed = items.size - moved
         if (removedKeys.isNotEmpty()) {
+            // 先删隐藏记录，再删预览图：中途被杀最多留下"有记录有预览"的已恢复项，不会出现缺预览的灰格子
             deleteHiddenChunked(removedKeys)
+            succeeded.forEach { previewFile(it.mediaId).delete() }
             scanFilesAndWait(restoredPaths)
         }
         val message = when {
@@ -2714,78 +2922,118 @@ class PrivateAlbumManager(
         OpResult(moved, failed, message, succeededItems = succeeded)
     }
 
-    /** 有 root：直接 mv 回原路径，再通知媒体库重新索引 */
+    /**
+     * 生成单张恢复的 root shell 命令：一次 exec 内完成「找隐藏文件 → 目标重名时加 (i) 序号 → mkdir -p → mv」，
+     * 成功输出 `__MOVED__|<实际目标路径>`，源文件不存在输出 `__NOFILE__`，失败输出 `__FAIL__`。
+     */
+    private fun buildRootRestoreCommand(item: HiddenPhotoEntity): String {
+        val candidates = hiddenPathCandidates(item)
+        val pick = when {
+            candidates.isEmpty() -> "src=''"
+            candidates.size == 1 -> "if [ -e ${shQuote(candidates[0])} ]; then src=${shQuote(candidates[0])}; else src=''; fi"
+            else -> buildString {
+                append("if [ -e ").append(shQuote(candidates[0])).append(" ]; then src=").append(shQuote(candidates[0]))
+                for (i in 1 until candidates.size) {
+                    append("; elif [ -e ").append(shQuote(candidates[i])).append(" ]; then src=").append(shQuote(candidates[i]))
+                }
+                append("; else src=''; fi")
+            }
+        }
+        val origQ = shQuote(item.originalPath)
+        return buildString {
+            append(pick)
+            append("; if [ -z \"\$src\" ]; then echo __NOFILE__; else ")
+            append("orig=").append(origQ).append("; dst=\"\$orig\"; ")
+            // 目标重名时按 "name (1).ext" 顺延，与原有逻辑一致
+            append("if [ -e \"\$dst\" ]; then dir=\$(dirname \"\$orig\"); file=\$(basename \"\$orig\"); ")
+            append("name=\${file%.*}; ext=\".\${file##*.}\"; [ \"\$name\" = \"\$file\" ] && ext=''; ")
+            append("i=1; while [ -e \"\$dir/\$name (\$i)\$ext\" ]; do i=\$((i+1)); done; ")
+            append("dst=\"\$dir/\$name (\$i)\$ext\"; fi; ")
+            append("mkdir -p \"\$(dirname \"\$orig\")\" && mv \"\$src\" \"\$dst\" && echo \"__MOVED__|\$dst\" || echo __FAIL__; fi")
+        }
+    }
+
+    /** 有 root：多线程（每线程独立 root shell）直接 mv 回原路径，再通知媒体库重新索引 */
     private suspend fun restoreWithRoot(
         items: List<HiddenPhotoEntity>,
         onProgress: (done: Int, total: Int) -> Unit,
     ): OpResult = withContext(Dispatchers.IO) {
-        var moved = 0
-        var failed = 0
-        var relocated = 0
-        var recovered = 0
-        var done = 0
-        val removedKeys = ArrayList<String>()
-        val succeeded = ArrayList<HiddenPhotoEntity>()
-        val restoredPaths = ArrayList<String>()
+        val startedAt = android.os.SystemClock.elapsedRealtime()
+        val movedCount = AtomicInteger(0)
+        val failedCount = AtomicInteger(0)
+        val relocatedCount = AtomicInteger(0)
+        val recoveredCount = AtomicInteger(0)
+        val done = AtomicInteger(0)
+        val removedKeys = Collections.synchronizedList(ArrayList<String>())
+        val succeeded = Collections.synchronizedList(ArrayList<HiddenPhotoEntity>())
+        val restoredPaths = Collections.synchronizedList(ArrayList<String>())
+        val next = AtomicInteger(0)
+        val workers = minOf(RESTORE_ROOT_CONCURRENCY, items.size).coerceAtLeast(1)
+        android.util.Log.i("CangTu", "restoreWithRoot 开始：${items.size} 张，并发 worker=$workers")
         onProgress(0, items.size)
-        for (item in items) {
-            val src = hiddenPathCandidates(item)
-                .firstOrNull { rootExists(it) }
-            if (src == null) {
-                // 隐藏文件已经不在，但相册里已有同大小文件：说明之前已恢复过，清理残留记录
-                val restoredCopy = findAlreadyRestoredPath(item)
-                if (restoredCopy != null) {
-                    restoredPaths += restoredCopy
-                    removedKeys += item.hiddenPath
-                    succeeded += item
-                    previewFile(item.mediaId).delete()
-                    moved++
-                    recovered++
-                } else {
-                    failed++
-                }
-                done++
-                onProgress(done, items.size)
-                continue
-            }
-            val orig = item.originalPath
-            val dir = orig.substringBeforeLast('/')
-            val origName = orig.substringAfterLast('/')
-            var dst = orig
-            if (rootExists(dst)) {
-                val (base, ext) = splitNameExt(origName)
-                var i = 1
-                while (true) {
-                    val candidate = "$dir/$base ($i)$ext"
-                    if (!rootExists(candidate)) {
-                        dst = candidate
-                        break
+        coroutineScope {
+            repeat(workers) {
+                launch(Dispatchers.IO) {
+                    // 每个 worker 用独立 root shell，避免所有命令都挤在 libsu 主 shell 队列里串行
+                    val shell = RootHelper.newRootShell()
+                    try {
+                        while (true) {
+                            val idx = next.getAndIncrement()
+                            if (idx >= items.size) break
+                            val item = items[idx]
+                            val cmd = buildRootRestoreCommand(item)
+                            val res = if (shell != null) RootHelper.runOn(shell, cmd) else RootHelper.run(cmd)
+                            val out = res?.second.orEmpty()
+                            val movedLine = out.lineSequence().firstOrNull { it.startsWith("__MOVED__|") }
+                            if (movedLine != null) {
+                                val dst = movedLine.removePrefix("__MOVED__|").trim()
+                                if (dst.isNotEmpty()) {
+                                    restoredPaths += dst
+                                    removedKeys += item.hiddenPath
+                                    succeeded += item
+                                    movedCount.incrementAndGet()
+                                    if (dst != item.originalPath) relocatedCount.incrementAndGet()
+                                } else {
+                                    failedCount.incrementAndGet()
+                                }
+                            } else if (out.contains("__NOFILE__")) {
+                                // 隐藏文件已经不在，但相册里已有同大小文件：说明之前已恢复过，清理残留记录
+                                val restoredCopy = findAlreadyRestoredPath(item)
+                                if (restoredCopy != null) {
+                                    restoredPaths += restoredCopy
+                                    removedKeys += item.hiddenPath
+                                    succeeded += item
+                                    movedCount.incrementAndGet()
+                                    recoveredCount.incrementAndGet()
+                                } else {
+                                    failedCount.incrementAndGet()
+                                }
+                            } else {
+                                failedCount.incrementAndGet()
+                            }
+                            onProgress(done.incrementAndGet(), items.size)
+                        }
+                    } finally {
+                        shell?.let { runCatching { it.close() } }
                     }
-                    i++
                 }
             }
-            val res = RootHelper.run(
-                "mkdir -p ${shQuote(dir)}",
-                "mv ${shQuote(src)} ${shQuote(dst)} && echo __MOVED__",
-            )
-            if (res != null && res.first && res.second.contains("__MOVED__")) {
-                restoredPaths += dst
-                removedKeys += item.hiddenPath
-                succeeded += item
-                previewFile(item.mediaId).delete()
-                moved++
-                if (dst != orig) relocated++
-            } else {
-                failed++
-            }
-            done++
-            onProgress(done, items.size)
         }
+        val moved = movedCount.get()
+        val failed = failedCount.get()
+        val relocated = relocatedCount.get()
+        val recovered = recoveredCount.get()
         if (removedKeys.isNotEmpty()) {
+            // 先删隐藏记录，再删预览图：恢复中途进程被杀也不会留下"记录还在、预览已删"的灰格子
             deleteHiddenChunked(removedKeys)
+            succeeded.forEach { previewFile(it.mediaId).delete() }
             // 等媒体库扫描完成后再返回，这样调用方紧接着的增量分析能立刻看到恢复的照片
             scanFilesAndWait(restoredPaths)
         }
+        android.util.Log.i(
+            "CangTu",
+            "restoreWithRoot 完成：成功 $moved 失败 $failed，用时 ${android.os.SystemClock.elapsedRealtime() - startedAt}ms",
+        )
         val message = when {
             moved == 0 -> "恢复失败：隐藏文件不存在（$failed 张）"
             failed > 0 -> "已恢复 $moved 张，$failed 张失败"
@@ -2796,17 +3044,43 @@ class PrivateAlbumManager(
         OpResult(moved, failed, message, succeededItems = succeeded)
     }
 
-    /** 触发媒体库扫描并等待完成（默认最多 5 秒） */
-    private suspend fun scanFilesAndWait(paths: List<String>, timeoutMs: Long = 5_000) {
+    /**
+     * 触发媒体库扫描并等待完成：直接调用 MediaProvider 的 scan_file（等价 MediaScannerConnection 底层调用，
+     * 但同步返回、能拿到失败原因），8 路并发处理大批量恢复；默认最多等 60 秒，超时后剩余文件后台继续。
+     */
+    private suspend fun scanFilesAndWait(paths: List<String>, timeoutMs: Long = 60_000) {
         if (paths.isEmpty()) return
+        val distinct = paths.distinct()
+        val failed = AtomicInteger(0)
+        val timedOut = AtomicBoolean(false)
+        val elapsedStart = android.os.SystemClock.elapsedRealtime()
         withTimeoutOrNull(timeoutMs) {
-            suspendCancellableCoroutine<Unit> { cont ->
-                val remaining = AtomicInteger(paths.size)
-                MediaScannerConnection.scanFile(context, paths.toTypedArray(), null) { _, _ ->
-                    if (remaining.decrementAndGet() == 0 && cont.isActive) cont.resume(Unit)
+            coroutineScope {
+                val semaphore = Semaphore(8)
+                for (path in distinct) {
+                    launch(Dispatchers.IO) {
+                        semaphore.withPermit {
+                            try {
+                                context.contentResolver.call(MediaStore.AUTHORITY, "scan_file", path, null)
+                            } catch (e: Exception) {
+                                failed.incrementAndGet()
+                                android.util.Log.w("CangTu", "媒体库扫描失败 $path: ${e.message}")
+                            }
+                        }
+                    }
                 }
             }
-        }
+        } ?: run { timedOut.set(true) }
+        android.util.Log.i(
+            "CangTu",
+            "媒体库扫描完成：${distinct.size} 张，用时 ${android.os.SystemClock.elapsedRealtime() - elapsedStart}ms" +
+                "，失败 ${failed.get()}${if (timedOut.get()) "，超时仍有文件在扫" else ""}",
+        )
+    }
+
+    /** 供外部（如回收站恢复后）主动触发媒体库扫描，让新恢复的文件出现在相册/首页 */
+    suspend fun rescanMediaFiles(paths: List<String>) {
+        scanFilesAndWait(paths)
     }
 
     private fun rootExists(path: String): Boolean {
@@ -2844,7 +3118,6 @@ class PrivateAlbumManager(
                     // 隐藏文件已经不在，但相册里已有同大小文件：说明之前已恢复过，清理残留记录
                     val restoredCopy = findAlreadyRestoredPath(item)
                     if (restoredCopy != null) {
-                        previewFile(item.mediaId).delete()
                         removedKeys += item.hiddenPath
                         succeeded += item
                         recoveredPaths += restoredCopy
@@ -2896,9 +3169,8 @@ class PrivateAlbumManager(
                     val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
                     context.contentResolver.update(inserted, done, null, null)
 
-                    // 删除隐藏文件和预览图
+                    // 删除隐藏文件（预览图等隐藏记录落库删除后再删，避免中途被杀留下灰格子）
                     runCatching { DocumentsContract.deleteDocument(context.contentResolver, docUri) }
-                    previewFile(item.mediaId).delete()
 
                     removedKeys += item.hiddenPath
                     succeeded += item
@@ -2912,7 +3184,10 @@ class PrivateAlbumManager(
                 done++
                 onProgress(done, items.size)
             }
-            if (removedKeys.isNotEmpty()) deleteHiddenChunked(removedKeys)
+            if (removedKeys.isNotEmpty()) {
+                deleteHiddenChunked(removedKeys)
+                succeeded.forEach { previewFile(it.mediaId).delete() }
+            }
             if (recoveredPaths.isNotEmpty()) scanFilesAndWait(recoveredPaths)
         }
         val message = when {

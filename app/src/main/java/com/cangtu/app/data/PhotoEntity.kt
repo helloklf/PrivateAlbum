@@ -64,6 +64,11 @@ data class PhotoEntity(
     /** 拍摄地点（WGS84 经纬度，来自媒体库/EXIF GPS）；没有或无权限读取时为 null */
     val latitude: Double? = null,
     val longitude: Double? = null,
+    /**
+     * 照片文件内容的 SHA-256（小写 64 位），用于「相册瘦身」比对云端副本、免重复读文件计算；
+     * 视频与尚未计算的旧记录为 null。
+     */
+    val sha256: String? = null,
 ) {
     /** 是否有有效的拍摄地点坐标（排除 0,0 占位和越界值） */
     val hasLocation: Boolean
@@ -123,3 +128,9 @@ data class PhotoEntity(
 
 /** Room 投影：只取判断文件是否变化所需的字段 */
 data class PhotoSignature(val mediaId: Long, val signature: String)
+
+/** Room 投影：相册瘦身比对云端副本时复用已入库的内容哈希 */
+data class PhotoHashInfo(val mediaId: Long, val signature: String, val sha256: String?)
+
+/** Room 投影：批量回写已计算出的内容哈希参数 */
+data class PhotoHashUpdate(val mediaId: Long, val signature: String, val sha256: String)

@@ -36,4 +36,31 @@ object RootHelper {
     } catch (e: Throwable) {
         null
     }
+
+    /**
+     * 新建一个独立的 root shell（批量恢复等多线程场景：每个线程一个 shell 才能真正并行执行）；
+     * 用完必须 close。拿不到 root 时返回 null。
+     */
+    fun newRootShell(): Shell? = try {
+        val shell = Shell.Builder.create()
+            .setFlags(Shell.FLAG_MOUNT_MASTER)
+            .build()
+        if (shell.isRoot) shell else {
+            runCatching { shell.close() }
+            null
+        }
+    } catch (_: Throwable) {
+        null
+    }
+
+    /** 在指定的 shell 上执行命令，返回 (是否成功, 标准输出) */
+    fun runOn(shell: Shell, vararg commands: String): Pair<Boolean, String>? = try {
+        // libsu 新建 shell 的 Job 必须显式用 to(out, err) 指定输出收集器，否则 exec() 不保存 stdout（返回空结果）
+        val out = ArrayList<String>()
+        val err = ArrayList<String>()
+        val result = shell.newJob().add(*commands).to(out, err).exec()
+        result.isSuccess to out.joinToString("\n")
+    } catch (_: Throwable) {
+        null
+    }
 }

@@ -58,12 +58,17 @@ class CloudBackupManager(
         val authExpired: Boolean = false,
     )
 
+    /** 相册瘦身阶段已算出的本地照片哈希（id → 哈希+大小），供后续隐藏/删除流程直接复用 */
+    data class LocalFileHash(val sha256: String, val size: Long)
+
     /** 首页「相册瘦身」扫描结果：ids 为云端存在同哈希副本的本地照片，totalBytes 为这些照片总大小 */
     data class LocalCloudCopyResult(
         val ids: List<Long>,
         val totalBytes: Long,
         val error: String? = null,
         val authExpired: Boolean = false,
+        /** 命中照片的内容哈希（瘦身扫描时已算出，进入隐私相册时直接复用，不再重读整张文件） */
+        val hashes: Map<Long, LocalFileHash> = emptyMap(),
     )
 
     /** 从云端「藏图备份」整理出的哈希索引，供「相册瘦身」先拉列表、选完操作方式后再比对本地照片 */
@@ -78,6 +83,11 @@ class CloudBackupManager(
         val error: String? = null,
         val authExpired: Boolean = false,
     )
+
+    /** 本地媒体库照片的哈希索引（相册瘦身用：先并发于云端列表拉取，拿到云端索引后直接匹配） */
+    data class LocalMediaHashEntry(val mediaId: Long, val size: Long, val sha256: String)
+
+    data class LocalMediaHashIndex(val entries: List<LocalMediaHashEntry>)
 
     /** 云端「藏图备份/<分类>」下的一个文件 */
     data class CloudFile(
@@ -159,51 +169,75 @@ class CloudBackupManager(
     }
 
     /**
-     * 找出首页相册里「云盘已有副本」的照片：云端文件按 <sha256>.<扩展名> 命名，取文件名里的 SHA-256；
-     * 本地照片先按文件大小预筛（内容相同必然同大小），再并发计算内容 SHA-256 与云端哈希比对。
-     * 只读取和比对，不修改本地或云端任何数据。
-     * [preloadedIndex] 为弹窗打开时预先加载好的云端哈希索引；为空时按老逻辑自行拉取。
+     * 「相册瘦身」的本地半边：扫描整个媒体库图片（不只是已分析入库的照片）并算出每张的 SHA-256。
+     * - 已扫描入库且文件签名一致的照片：直接取库里的 photos.sha256；
+     * - 库里没有哈希（历史记录）的已入库照片：当场读取文件计算，结束后批量回写缓存；
+     * - 还没被藏图分析过的照片：当场读取文件计算。
+     * 供界面与云端列表拉取并行执行；只读取文件，不修改任何媒体。
      */
-    suspend fun findLocalPhotosWithCloudCopy(
-        photos: List<PhotoEntity>,
-        preloadedIndex: CloudCopyIndex? = null,
+    suspend fun buildLocalMediaHashIndex(
         onProgress: (done: Int, total: Int) -> Unit = { _, _ -> },
-    ): LocalCloudCopyResult = withContext(Dispatchers.IO) {
-        if (photos.isEmpty()) return@withContext LocalCloudCopyResult(emptyList(), 0)
-        val index = preloadedIndex ?: run {
-            val r = loadCloudCopyIndex()
-            r.index ?: return@withContext LocalCloudCopyResult(emptyList(), 0, r.error, r.authExpired)
-        }
-        val cloudHashes = index.cloudHashes
-        val cloudSizes = index.cloudSizes
-        val candidates = photos.filter { it.size > 0 && (index.hasUnknownSize || it.size in cloudSizes) }
-        if (candidates.isEmpty()) return@withContext LocalCloudCopyResult(emptyList(), 0)
+    ): LocalMediaHashIndex = withContext(Dispatchers.IO) {
+        val media = MediaStoreScanner.queryImages(context)
+        if (media.isEmpty()) return@withContext LocalMediaHashIndex(emptyList())
+        val cachedByMediaId = runCatching { dao.getPhotoHashInfos().associateBy { it.mediaId } }
+            .getOrDefault(emptyMap())
 
-        val matchedIds = Collections.synchronizedList(ArrayList<Long>())
-        val matchedBytes = AtomicLong(0)
+        val entries = Collections.synchronizedList(ArrayList<LocalMediaHashEntry>(media.size))
+        val pendingUpdates = Collections.synchronizedList(ArrayList<PhotoHashUpdate>())
         val done = AtomicInteger(0)
         val semaphore = Semaphore(HASH_CONCURRENCY)
-        onProgress(0, candidates.size)
+        onProgress(0, media.size)
         coroutineScope {
-            for (photo in candidates) {
+            for (item in media) {
                 launch(Dispatchers.IO) {
                     semaphore.withPermit {
                         try {
-                            val h = runCatching {
-                                HashName.hashMedia(context, Uri.parse(photo.uri), null, photo.displayName, null)
-                            }.getOrNull()
-                            if (h != null && h.sha256 in cloudHashes) {
-                                matchedIds.add(photo.mediaId)
-                                matchedBytes.addAndGet(photo.size)
+                            val cached = cachedByMediaId[item.id]
+                            val sameSignature = cached != null && cached.signature == item.signature
+                            val cachedSha = cached?.sha256?.takeIf {
+                                sameSignature && it.length == 64 && it.all { c -> c in '0'..'9' || c in 'a'..'f' }
                             }
+                            val sha = if (cachedSha != null) {
+                                cachedSha
+                            } else {
+                                val computed = runCatching {
+                                    HashName.hashMedia(context, item.uri, item.dataPath, item.displayName, null)
+                                }.getOrNull()
+                                if (computed != null && sameSignature) {
+                                    // 已入库但之前没算过哈希：回写缓存，下次瘦身直接从库里取
+                                    pendingUpdates.add(PhotoHashUpdate(item.id, item.signature, computed.sha256))
+                                }
+                                computed?.sha256
+                            }
+                            if (sha != null) entries.add(LocalMediaHashEntry(item.id, item.size, sha))
                         } finally {
-                            onProgress(done.incrementAndGet(), candidates.size)
+                            onProgress(done.incrementAndGet(), media.size)
                         }
                     }
                 }
             }
         }
-        LocalCloudCopyResult(matchedIds.toList(), matchedBytes.get())
+        if (pendingUpdates.isNotEmpty()) {
+            try {
+                dao.setSha256Batch(pendingUpdates.toList())
+            } catch (e: Exception) {
+                Log.w(TAG, "回写照片内容哈希失败", e)
+            }
+        }
+        LocalMediaHashIndex(entries.toList())
+    }
+
+    /** 把本地哈希索引与云端「藏图备份」索引做匹配（纯内存计算，瞬间完成） */
+    fun matchCloudCopy(index: CloudCopyIndex, local: LocalMediaHashIndex): LocalCloudCopyResult {
+        val matched = local.entries.filter {
+            it.size > 0 && (index.hasUnknownSize || it.size in index.cloudSizes) && it.sha256 in index.cloudHashes
+        }
+        return LocalCloudCopyResult(
+            ids = matched.map { it.mediaId },
+            totalBytes = matched.sumOf { it.size },
+            hashes = matched.associate { it.mediaId to LocalFileHash(it.sha256, it.size) },
+        )
     }
 
     // ---------------- 上传到云端（本地 → 云端） ----------------

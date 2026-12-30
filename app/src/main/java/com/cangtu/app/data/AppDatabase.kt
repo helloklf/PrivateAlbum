@@ -7,7 +7,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
     entities = [PhotoEntity::class, HiddenPhotoEntity::class, CloudBackupEntity::class, PhotoGroupEntity::class, PhotoGroupItemEntity::class],
-    version = 19,
+    version = 20,
     exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -95,6 +95,13 @@ abstract class AppDatabase : RoomDatabase() {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE `photos` ADD COLUMN `latitude` REAL")
                 db.execSQL("ALTER TABLE `photos` ADD COLUMN `longitude` REAL")
+            }
+        }
+
+        /** v19 -> v20：照片表增加内容 SHA-256（相册瘦身比对云端副本复用；历史记录在比对时补算并回写） */
+        val MIGRATION_19_20 = object : Migration(19, 20) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `photos` ADD COLUMN `sha256` TEXT")
             }
         }
     }

@@ -7,6 +7,7 @@ import android.os.SystemClock
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.cangtu.app.AppFeatures
+import com.cangtu.app.data.HashName
 import com.cangtu.app.data.MediaItem
 import com.cangtu.app.data.MediaStoreScanner
 import com.cangtu.app.data.PhotoCategory
@@ -69,8 +70,35 @@ class AnalysisManager(
     val embeddingProgress: StateFlow<EmbeddingIndexProgress> = _embeddingProgress.asStateFlow()
     private var embedJob: Job? = null
 
+    /** 是否暂停了扫描分析（相册瘦身等批量操作进行中）：暂停期间 start 一律忽略，避免抢 CPU 和扫完又被移走 */
+    @Volatile
+    private var paused = false
+
+    /** 暂停扫描/识别与相似索引补建（会取消正在跑的任务，已完成的结果已逐批落库） */
+    @Synchronized
+    fun pause() {
+        if (paused) return
+        paused = true
+        Log.i(TAG, "扫描分析已暂停（相册瘦身等批量操作进行中）")
+        job?.cancel()
+        embedJob?.cancel()
+    }
+
+    /** 恢复扫描分析：立即做一次增量扫描，继续之前没分析完的照片 */
+    @Synchronized
+    fun resume() {
+        if (!paused) return
+        paused = false
+        Log.i(TAG, "扫描分析已恢复")
+        start()
+    }
+
     /** 开始（或继续）分析。force = true 时忽略已有结果重新分析全部照片（人工校正会保留）。 */
     fun start(force: Boolean = false) {
+        if (paused) {
+            Log.i(TAG, "扫描分析处于暂停中，跳过本次启动")
+            return
+        }
         if (job?.isActive == true) return
         // 强制重新分析会重算全部特征向量，正在跑的补建任务没必要继续
         if (force) embedJob?.cancel()
@@ -85,7 +113,7 @@ class AnalysisManager(
                 _progress.value = AnalysisProgress(AnalysisProgress.Phase.ERROR, message = "分析出错：${e.message ?: e.javaClass.simpleName}")
             }
             // 扫描/分析结束后，后台给缺特征向量的历史照片补建相似索引（lite 版没有模型不执行）
-            if (AppFeatures.HAS_RECOGNITION_ENGINE) startEmbeddingIndex()
+            if (!paused && AppFeatures.HAS_RECOGNITION_ENGINE) startEmbeddingIndex()
         }
     }
 
@@ -94,6 +122,7 @@ class AnalysisManager(
      * 每张算完立刻落库，中途退出下次启动会从剩余的照片继续；解码失败的写空数组占位，不再重复尝试。
      */
     private fun startEmbeddingIndex() {
+        if (paused) return
         if (embedJob?.isActive == true) return
         embedJob = scope.launch {
             try {
@@ -278,12 +307,17 @@ class AnalysisManager(
                                 // 文件没变化时保留之前的人工校正
                                 val old = existing[item.id]?.takeIf { it.signature == item.signature }
                                 val entity = item.toEntity(result, old?.userLabel, old?.userLabelAt)
+                                // 图片顺手算内容 SHA-256 入库，之后「相册瘦身」直接复用，不必再读文件计算
+                                val sha256 = if (item.isVideo) null else withContext(Dispatchers.IO) {
+                                    runCatching {
+                                        HashName.hashMedia(context, item.uri, item.dataPath, item.displayName, null)?.sha256
+                                    }.getOrNull()
+                                } ?: old?.sha256
                                 val loc = resolvedLocations[item.id]
-                                pending += if (loc != null) {
-                                    entity.copy(latitude = loc.first, longitude = loc.second)
-                                } else {
-                                    entity
-                                }
+                                var updated = entity
+                                if (loc != null) updated = updated.copy(latitude = loc.first, longitude = loc.second)
+                                if (sha256 != null) updated = updated.copy(sha256 = sha256)
+                                pending += updated
                                 if (pending.size >= batchSize) flush()
 
                                 val d = done.incrementAndGet()

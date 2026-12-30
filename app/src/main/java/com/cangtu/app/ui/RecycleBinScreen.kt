@@ -75,12 +75,21 @@ import com.cangtu.app.data.TrashedPhoto
 import java.io.File
 
 private val TrashSelectedSaver = listSaver<Set<String>, String>(
-    save = { it.toList() },
+    // 选中上万项时不能塞进 saved instance state（会触发 TransactionTooLargeException 崩溃），超量时不恢复选中
+    save = { if (it.size <= 200) it.toList() else emptyList() },
     restore = { it.toSet() },
 )
 
-/** 等待系统确认弹窗返回的操作 */
-private data class TrashAction(val ids: List<Long>, val restore: Boolean)
+/** 系统一次确认弹窗最多处理的 URI 数（Android 限制，超过会请求失败） */
+private const val SYSTEM_TRASH_BATCH = 2000
+
+/** 等待系统确认弹窗返回的操作；remaining 为后续批次，doneBefore 为之前批次已处理数量 */
+private data class TrashAction(
+    val ids: List<Long>,
+    val restore: Boolean,
+    val remaining: List<Long> = emptyList(),
+    val doneBefore: Int = 0,
+)
 
 /** 回收站条目：系统回收站里的相册照片，或隐私相册回收站里下载来源的照片 */
 private sealed interface TrashEntry {
@@ -124,23 +133,85 @@ fun RecycleBinScreen(vm: AlbumViewModel, onBack: () -> Unit) {
         }
     }
     var pendingAction by remember { mutableStateOf<TrashAction?>(null) }
+    var nextSystemAction by remember { mutableStateOf<TrashAction?>(null) }
     var showPurgeConfirm by remember { mutableStateOf(false) }
 
     val confirmLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
         val action = pendingAction
         pendingAction = null
         if (result.resultCode == Activity.RESULT_OK && action != null) {
-            selectedKeys = emptySet()
-            vm.refreshTrash()
-            val msg = if (action.restore) {
-                "已恢复 ${action.ids.size} 张，可在相册中查看"
-            } else {
-                "已彻底删除 ${action.ids.size} 张"
+            if (action.restore) {
+                // 部分机型从系统回收站恢复后不会自动刷新媒体库：主动扫描恢复后的原路径
+                val pathById = sysItems.associate { it.mediaId to it.originalPath }
+                val restoredPaths = action.ids.mapNotNull { pathById[it] }
+                if (restoredPaths.isNotEmpty()) vm.scanRestoredMediaPaths(restoredPaths)
             }
-            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+            val doneNow = action.doneBefore + action.ids.size
+            if (action.remaining.isNotEmpty()) {
+                // 一次确认弹窗最多 2000 张，继续处理下一批（已处理的先移出选中）
+                selectedKeys = selectedKeys - action.ids.map { "s:$it" }.toSet()
+                val nextBatch = action.remaining.take(SYSTEM_TRASH_BATCH)
+                val rest = action.remaining.drop(SYSTEM_TRASH_BATCH)
+                nextSystemAction = TrashAction(nextBatch, action.restore, rest, doneNow)
+            } else {
+                selectedKeys = emptySet()
+                vm.refreshTrash()
+                val msg = if (action.restore) {
+                    "已恢复 $doneNow 张，可在相册中查看"
+                } else {
+                    "已彻底删除 $doneNow 张"
+                }
+                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+            }
         } else {
-            Toast.makeText(context, "已取消", Toast.LENGTH_SHORT).show()
+            if (action != null && action.doneBefore > 0) {
+                vm.refreshTrash()
+                Toast.makeText(
+                    context,
+                    (if (action.restore) "已恢复 ${action.doneBefore} 张" else "已删除 ${action.doneBefore} 张") + "，其余已取消",
+                    Toast.LENGTH_SHORT,
+                ).show()
+            } else {
+                Toast.makeText(context, "已取消", Toast.LENGTH_SHORT).show()
+            }
         }
+    }
+
+    fun requestSystemAction(action: TrashAction) {
+        val onConfirm: (android.content.IntentSender) -> Unit = { sender ->
+            pendingAction = action
+            try {
+                confirmLauncher.launch(IntentSenderRequest.Builder(sender).build())
+            } catch (e: Exception) {
+                pendingAction = null
+                Toast.makeText(context, "无法打开系统确认弹窗", Toast.LENGTH_SHORT).show()
+            }
+        }
+        val onError: (String) -> Unit = { msg ->
+            val lead = if (action.restore) "恢复失败" else "删除失败"
+            val prefix = if (action.doneBefore > 0) {
+                (if (action.restore) "已恢复 ${action.doneBefore} 张；" else "已删除 ${action.doneBefore} 张；")
+            } else ""
+            Toast.makeText(context, "$prefix$lead：$msg", Toast.LENGTH_SHORT).show()
+        }
+        if (action.restore) {
+            vm.requestRestore(action.ids, onSystemConfirm = onConfirm, onError = onError)
+        } else {
+            vm.requestPurge(action.ids, onSystemConfirm = onConfirm, onError = onError)
+        }
+    }
+
+    LaunchedEffect(nextSystemAction) {
+        val action = nextSystemAction ?: return@LaunchedEffect
+        nextSystemAction = null
+        requestSystemAction(action)
+    }
+
+    fun startSystemAction(sysIds: List<Long>, restore: Boolean) {
+        if (sysIds.isEmpty()) return
+        val firstBatch = sysIds.take(SYSTEM_TRASH_BATCH)
+        val rest = sysIds.drop(SYSTEM_TRASH_BATCH)
+        requestSystemAction(TrashAction(firstBatch, restore, rest, doneBefore = 0))
     }
 
     fun startRestore() {
@@ -154,20 +225,7 @@ fun RecycleBinScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                 if (n > 0) Toast.makeText(context, "已恢复 $n 张到隐私相册", Toast.LENGTH_SHORT).show()
             }
         }
-        if (sysIds.isEmpty()) return
-        vm.requestRestore(
-            ids = sysIds,
-            onSystemConfirm = { sender ->
-                pendingAction = TrashAction(sysIds, restore = true)
-                try {
-                    confirmLauncher.launch(IntentSenderRequest.Builder(sender).build())
-                } catch (e: Exception) {
-                    pendingAction = null
-                    Toast.makeText(context, "无法打开系统确认弹窗", Toast.LENGTH_SHORT).show()
-                }
-            },
-            onError = { msg -> Toast.makeText(context, "恢复失败：$msg", Toast.LENGTH_SHORT).show() },
-        )
+        startSystemAction(sysIds, restore = true)
     }
 
     fun startPurge() {
@@ -181,20 +239,7 @@ fun RecycleBinScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                 if (msg.isNotBlank()) Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
             }
         }
-        if (sysIds.isEmpty()) return
-        vm.requestPurge(
-            ids = sysIds,
-            onSystemConfirm = { sender ->
-                pendingAction = TrashAction(sysIds, restore = false)
-                try {
-                    confirmLauncher.launch(IntentSenderRequest.Builder(sender).build())
-                } catch (e: Exception) {
-                    pendingAction = null
-                    Toast.makeText(context, "无法打开系统确认弹窗", Toast.LENGTH_SHORT).show()
-                }
-            },
-            onError = { msg -> Toast.makeText(context, "删除失败：$msg", Toast.LENGTH_SHORT).show() },
-        )
+        startSystemAction(sysIds, restore = false)
     }
 
     // 选择状态下按返回 = 取消选择；否则退出回收站

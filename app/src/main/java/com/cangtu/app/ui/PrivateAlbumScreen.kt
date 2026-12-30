@@ -147,7 +147,8 @@ import java.util.Date
 import java.util.Locale
 
 private val HiddenPathsSaver = listSaver<Set<String>, String>(
-    save = { it.toList() },
+    // 选中上千条路径时资源很大，切后台保存状态会触发 TransactionTooLargeException；超量时不恢复选中
+    save = { if (it.size <= 200) it.toList() else emptyList() },
     restore = { it.toSet() },
 )
 
@@ -405,9 +406,13 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME && pendingOpenCloudSheet) {
-                pendingOpenCloudSheet = false
-                if (BackgroundWhitelist.isIgnoringBattery(context)) showCloudSheet = true
+            if (event == Lifecycle.Event.ON_RESUME) {
+                // 回到隐私相册时再校对一次：隐藏原文件被外部删掉/恢复中断的记录及时清掉，不展示幽灵缩略图
+                vm.reconcileGhostHiddenRecords()
+                if (pendingOpenCloudSheet) {
+                    pendingOpenCloudSheet = false
+                    if (BackgroundWhitelist.isIgnoringBattery(context)) showCloudSheet = true
+                }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -662,6 +667,8 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
 
     // 进入隐私相册时实时刷新云端列表，顶部副标题与云备份面板都用真实云端数据计数
     LaunchedEffect(Unit) {
+        // 进入时校对隐藏目录：原文件已经不存在的幽灵记录及时删除记录和预览图
+        vm.reconcileGhostHiddenRecords()
         if (cloudAuth != null) vm.refreshCloudInventory()
         // 从首页自动上传后进入隐私相册：直接显示正在进行的那个上传任务的进度
         if (cloudProgress.active) vm.showBackupProgress()

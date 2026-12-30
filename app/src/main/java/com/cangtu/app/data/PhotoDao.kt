@@ -80,6 +80,20 @@ interface PhotoDao {
     @Query("UPDATE photos SET latitude = :latitude, longitude = :longitude WHERE mediaId = :mediaId")
     suspend fun setLocation(mediaId: Long, latitude: Double?, longitude: Double?)
 
+    // ---- 内容哈希（相册瘦身比对云端副本复用） ----
+
+    @Query("SELECT mediaId, signature, sha256 FROM photos")
+    suspend fun getPhotoHashInfos(): List<PhotoHashInfo>
+
+    /** 回写内容哈希；只在照片签名未变化时更新，避免覆盖并发重新分析写出的新结果 */
+    @Query("UPDATE photos SET sha256 = :sha256 WHERE mediaId = :mediaId AND signature = :signature")
+    suspend fun setSha256IfUnchanged(mediaId: Long, signature: String, sha256: String?)
+
+    @Transaction
+    suspend fun setSha256Batch(items: List<PhotoHashUpdate>) {
+        for (item in items) setSha256IfUnchanged(item.mediaId, item.signature, item.sha256)
+    }
+
     // ---- 隐私相册（已隐藏的照片） ----
 
     @Query("SELECT * FROM hidden_photos WHERE trashedAt = 0 ORDER BY hiddenAt DESC")

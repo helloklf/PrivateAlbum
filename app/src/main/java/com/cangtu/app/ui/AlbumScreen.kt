@@ -188,6 +188,8 @@ private const val KEY_ALBUM_SORT = "album_sort"
 private const val KEY_ALBUM_SORT_DESC = "album_sort_desc"
 /** 是否已经单独弹过一次「读取拍摄地点」权限申请（老用户升级后补申请，不重复打扰） */
 private const val KEY_ASKED_MEDIA_LOCATION = "asked_media_location"
+/** 上次停留页面是否为隐私相册（进程被杀后重新打开仍回到隐私相册，不暴露首页） */
+private const val KEY_PRIVATE_ALBUM_OPEN = "private_album_open"
 
 private fun sortAlbumPhotos(items: List<PhotoEntity>, sort: AlbumSort, descending: Boolean): List<PhotoEntity> {
     if (sort == AlbumSort.MODIFIED && descending) return items // 与数据库默认查询顺序一致，无需重排
@@ -286,7 +288,8 @@ private fun buildAlbumGridEntries(
 
 /** Set<Long> 的 rememberSaveable 保存器 */
 private val SelectedIdsSaver = listSaver<Set<Long>, Long>(
-    save = { it.toList() },
+    // 大选区别塞进 saved instance state，避免切后台保存状态时 TransactionTooLargeException
+    save = { if (it.size <= 500) it.toList() else emptyList() },
     restore = { it.toSet() },
 )
 
@@ -310,12 +313,17 @@ fun AlbumScreen(vm: AlbumViewModel) {
     // 被点击文件夹卡片在屏幕上的位置，用来做「从文件夹展开 / 收回文件夹」动画
     var detailOrigin by remember { mutableStateOf(Rect.Zero) }
     // 隐私相册 / 回收站页面
-    var showPrivateAlbum by rememberSaveable { mutableStateOf(false) }
+    val context = LocalContext.current
+    val launchPrefs = remember { context.getSharedPreferences("settings", android.content.Context.MODE_PRIVATE) }
+    var showPrivateAlbum by rememberSaveable {
+        mutableStateOf(launchPrefs.getBoolean(KEY_PRIVATE_ALBUM_OPEN, false))
+    }
     if (showPrivateAlbum) {
         PrivateAlbumScreen(
             vm = vm,
             onBack = {
                 showPrivateAlbum = false
+                launchPrefs.edit().putBoolean(KEY_PRIVATE_ALBUM_OPEN, false).apply()
                 // 回到主界面时增量扫描：恢复出来的照片重新入库
                 vm.startAnalysis()
             },
@@ -359,7 +367,6 @@ fun AlbumScreen(vm: AlbumViewModel) {
         return
     }
 
-    val context = LocalContext.current
     val uriHandler = LocalUriHandler.current
     val photos by vm.photos.collectAsStateWithLifecycle()
     val progress by vm.progress.collectAsStateWithLifecycle()
@@ -450,6 +457,8 @@ fun AlbumScreen(vm: AlbumViewModel) {
     // 执行阶段的自定义状态文案（准备移入回收站 / 准备隐私相册 / 等待系统确认）
     var cleanupExecTitle by remember { mutableStateOf("") }
     var cleanupWaitingSystem by remember { mutableStateOf(false) }
+    // 系统确认后落库/收尾阶段也保持暂停扫描，避免扫描与落库并发、或扫描刚扫完照片就被移走
+    var cleanupFinishing by remember { mutableStateOf(false) }
     var showMenu by remember { mutableStateOf(false) }
     // 菜单面板显示动画：从右上角设置按钮位置轻微缩放/下滑展开，关闭时淡出
     val menuTransition = remember { MutableTransitionState(false) }
@@ -490,6 +499,8 @@ fun AlbumScreen(vm: AlbumViewModel) {
     // 首次隐藏前需要用 adb（或 root/Shizuku）创建隐藏目录并写入 .nomedia
     var showHideSetupDialog by remember { mutableStateOf(false) }
     var setupPendingIds by remember { mutableStateOf<List<Long>>(emptyList()) }
+    // 该弹窗是否来自相册瘦身流程（确认后要继续保持瘦身弹窗与暂停扫描）
+    var hideSetupFromCleanup by remember { mutableStateOf(false) }
 
     val hideLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
         val ids = pendingHideIds
@@ -500,11 +511,14 @@ fun AlbumScreen(vm: AlbumViewModel) {
         cleanupWaitingSystem = false
         android.util.Log.i("CangTu", "hideLauncher result=${result.resultCode} ids=$ids skipped=$skipped")
         if (result.resultCode == Activity.RESULT_OK && ids.isNotEmpty()) {
+            cleanupFinishing = true
             vm.completeHide(ids, skipped) { moved, msg ->
+                cleanupFinishing = false
                 Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                 if (moved > 0) selectedIds = emptySet()
             }
         } else {
+            cleanupFinishing = false
             Toast.makeText(context, "已取消隐藏", Toast.LENGTH_SHORT).show()
         }
     }
@@ -515,11 +529,14 @@ fun AlbumScreen(vm: AlbumViewModel) {
         cleanupWaitingSystem = false
         android.util.Log.i("CangTu", "trashLauncher result=${result.resultCode}")
         if (result.resultCode == Activity.RESULT_OK) {
+            cleanupFinishing = true
             vm.completeHideCopy { moved, msg ->
+                cleanupFinishing = false
                 Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
                 if (moved > 0) selectedIds = emptySet()
             }
         } else {
+            cleanupFinishing = false
             vm.cancelHideCopy()
             Toast.makeText(context, "已取消隐藏", Toast.LENGTH_SHORT).show()
         }
@@ -582,11 +599,31 @@ fun AlbumScreen(vm: AlbumViewModel) {
             recheck = recheck,
             onReady = { launchHide(ids) },
             onNeedSetup = {
-                if (cleanupStage != CleanupStage.HIDDEN) cleanupStage = CleanupStage.HIDDEN
+                hideSetupFromCleanup = cleanupStage != CleanupStage.HIDDEN
+                if (hideSetupFromCleanup) cleanupStage = CleanupStage.HIDDEN
                 setupPendingIds = ids
                 showHideSetupDialog = true
             },
         )
+    }
+
+    // 相册瘦身全流程（扫描/选择/确认/复制/等待系统确认/落库收尾）期间暂停图片扫描识别，避免抢 CPU 和扫完又被移走
+    val cleanupPauseAnalysis = cleanupStage != CleanupStage.HIDDEN ||
+        cleanupWaitingSystem ||
+        cleanupFinishing ||
+        pendingDeleteIds.isNotEmpty() ||
+        pendingHideIds.isNotEmpty()
+    var cleanupAnalysisPaused by remember { mutableStateOf(false) }
+    LaunchedEffect(cleanupPauseAnalysis) {
+        if (cleanupPauseAnalysis) {
+            if (!cleanupAnalysisPaused) {
+                cleanupAnalysisPaused = true
+                vm.pauseAnalysis()
+            }
+        } else if (cleanupAnalysisPaused) {
+            cleanupAnalysisPaused = false
+            vm.resumeAnalysis()
+        }
     }
 
     // 选择状态下按返回键 = 取消选择
@@ -729,7 +766,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
         cleanupBytes = 0L
         cleanupMode = CleanupMode.TRASH
         cleanupStage = CleanupStage.SCANNING
-        vm.scanCloudBackedUpPhotos(photos.filter { !it.isVideo }) { r ->
+        vm.scanCloudBackedUpPhotos { r ->
             if (cleanupStage != CleanupStage.SCANNING) return@scanCloudBackedUpPhotos
             val error = r.error
             when {
@@ -805,6 +842,8 @@ fun AlbumScreen(vm: AlbumViewModel) {
                             val subtitle = when {
                                 !granted -> if (hasEngine) "需要相册权限才能分析照片" else "需要相册权限才能扫描照片"
                                 progress.isBusy && photos.isEmpty() -> if (hasEngine) "正在离线分析…" else "正在扫描相册…"
+                                // 扫描相册阶段还没确定待分析总数（total=0），单独显示扫描提示，避免“正在离线分析 0/0”
+                                progress.phase == AnalysisProgress.Phase.SCANNING -> "正在扫描相册…"
                                 progress.isBusy -> (if (hasEngine) "正在离线分析 " else "正在扫描 ") + "${progress.done}/${progress.total}"
                                 photos.isNotEmpty() -> buildString {
                                     append(if (hasEngine) "离线分析" else "本地相册")
@@ -895,6 +934,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
                                                         modifier = Modifier.weight(1f),
                                                         onClick = {
                                                             showMenu = false
+                                                            launchPrefs.edit().putBoolean(KEY_PRIVATE_ALBUM_OPEN, true).apply()
                                                             showPrivateAlbum = true
                                                         },
                                                     )
@@ -1291,11 +1331,21 @@ fun AlbumScreen(vm: AlbumViewModel) {
                 showHideSetupDialog = false
                 val ids = setupPendingIds
                 setupPendingIds = emptyList()
-                if (ids.isNotEmpty()) beginHide(ids, recheck = true)
+                val fromCleanup = hideSetupFromCleanup
+                hideSetupFromCleanup = false
+                if (ids.isNotEmpty()) {
+                    if (fromCleanup) {
+                        cleanupStage = CleanupStage.EXECUTING
+                        cleanupWaitingSystem = false
+                        cleanupExecTitle = "正在准备隐私相册…"
+                    }
+                    beginHide(ids, recheck = true)
+                }
             },
             onDismiss = {
                 showHideSetupDialog = false
                 setupPendingIds = emptyList()
+                hideSetupFromCleanup = false
             },
         )
     }
@@ -2135,18 +2185,12 @@ private fun ProgressSection(progress: AnalysisProgress) {
         // 增量扫描通常一瞬间就完成（从系统弹窗/分享页返回都会触发一次），
         // 不显示"正在扫描"横幅，避免每次回来界面都闪一下；真有新照片会立刻进入 ANALYZING 显示进度
         AnalysisProgress.Phase.SCANNING -> Unit
-        AnalysisProgress.Phase.ANALYZING -> Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp)) {
+        AnalysisProgress.Phase.ANALYZING -> Column(
+            // 只保留一条进度条，紧贴顶部副标题，不占额外高度也不显示具体文件名
+            Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 0.dp, bottom = 6.dp),
+        ) {
             val fraction = if (progress.total > 0) progress.done / progress.total.toFloat() else 0f
             LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth())
-            Spacer(Modifier.height(4.dp))
-            Text(
-                (if (AppFeatures.HAS_RECOGNITION_ENGINE) "正在分析" else "正在扫描") +
-                    " ${progress.done} / ${progress.total} · ${progress.currentName}",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
         }
         AnalysisProgress.Phase.DONE -> if (progress.failed > 0) {
             Text(

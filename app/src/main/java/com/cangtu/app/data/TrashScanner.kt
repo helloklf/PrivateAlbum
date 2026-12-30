@@ -17,6 +17,8 @@ data class TrashedPhoto(
     val size: Long,
     val width: Int,
     val height: Int,
+    /** 恢复后预计回到的原路径（由回收站里的 .trashed-* 路径去掉前缀还原），用于恢复后主动触发媒体库扫描 */
+    val originalPath: String? = null,
 )
 
 object TrashScanner {
@@ -34,6 +36,7 @@ object TrashScanner {
             MediaStore.Images.Media.SIZE,
             MediaStore.Images.Media.WIDTH,
             MediaStore.Images.Media.HEIGHT,
+            @Suppress("DEPRECATION") MediaStore.Images.Media.DATA,
         )
         val args = Bundle().apply {
             putInt(MediaStore.QUERY_ARG_MATCH_TRASHED, MediaStore.MATCH_ONLY)
@@ -53,8 +56,10 @@ object TrashScanner {
             val sizeCol = c.getColumnIndexOrThrow(MediaStore.Images.Media.SIZE)
             val widthCol = c.getColumnIndex(MediaStore.Images.Media.WIDTH)
             val heightCol = c.getColumnIndex(MediaStore.Images.Media.HEIGHT)
+            val dataCol = c.getColumnIndex(MediaStore.Images.Media.DATA)
             while (c.moveToNext()) {
                 val id = c.getLong(idCol)
+                val data = if (dataCol >= 0) c.getString(dataCol) else null
                 result += TrashedPhoto(
                     mediaId = id,
                     uri = ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, id),
@@ -63,9 +68,24 @@ object TrashScanner {
                     size = c.getLong(sizeCol),
                     width = if (widthCol >= 0) c.getInt(widthCol) else 0,
                     height = if (heightCol >= 0) c.getInt(heightCol) else 0,
+                    originalPath = data?.let { stripTrashedPrefix(it) },
                 )
             }
         }
         return result
+    }
+
+    /** 系统回收站文件 `.trashed-<过期时间>-<原文件名>` → 恢复后的原路径 */
+    private fun stripTrashedPrefix(path: String): String? {
+        val slash = path.lastIndexOf('/')
+        if (slash <= 0) return null
+        val dir = path.substring(0, slash + 1)
+        val name = path.substring(slash + 1)
+        if (!name.startsWith(".trashed-")) return null
+        val rest = name.removePrefix(".trashed-")
+        val dash = rest.indexOf('-')
+        val origName = if (dash >= 0) rest.substring(dash + 1) else rest
+        if (origName.isEmpty()) return null
+        return dir + origName
     }
 }

@@ -36,6 +36,8 @@ import com.cangtu.app.data.TrashedPhoto
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -46,7 +48,9 @@ import kotlinx.coroutines.flow.retryWhen
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -108,6 +112,10 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
     val embeddingProgress: StateFlow<EmbeddingIndexProgress> = manager.embeddingProgress
 
     fun startAnalysis(force: Boolean = false) = manager.start(force)
+    /** 暂停图片扫描识别与相似索引进度（相册瘦身期间调用） */
+    fun pauseAnalysis() = manager.pause()
+    /** 恢复图片扫描识别（相册瘦身结束/取消后调用） */
+    fun resumeAnalysis() = manager.resume()
 
     // ---------------- 相似图片 ----------------
 
@@ -1108,15 +1116,17 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
     }
 
     /** 查询这些 mediaId 中哪些仍存在于媒体库且原文件可读（已删除/已进系统回收站/失效的不会出现在结果里） */
-    private fun queryExistingMediaIds(ids: List<Long>): Set<Long> {
-        val out = HashSet<Long>()
+    private suspend fun queryExistingMediaIds(ids: List<Long>): Set<Long> {
+        val t0 = SystemClock.elapsedRealtime()
+        var queryMs = 0L
+        val candidateIds = HashSet<Long>()
         for (chunk in ids.chunked(400)) {
-            val idsInChunk = HashSet<Long>()
             // 负数 id 是视频，不走图片表查询，直接检查可读性
             val videoIds = chunk.filter { it < 0 }
             val imageIds = chunk.filter { it >= 0 }
-            idsInChunk += videoIds
+            candidateIds += videoIds
             if (imageIds.isNotEmpty()) {
+                val tq = SystemClock.elapsedRealtime()
                 val placeholders = imageIds.joinToString(",") { "?" }
                 try {
                     app.contentResolver.query(
@@ -1126,19 +1136,36 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
                         imageIds.map { it.toString() }.toTypedArray(),
                         null,
                     )?.use { c ->
-                        while (c.moveToNext()) idsInChunk += c.getLong(0)
+                        while (c.moveToNext()) candidateIds += c.getLong(0)
                     }
                 } catch (e: Exception) {
                     // 查询失败时不预先剔除，交给后面的 createWriteRequest / 隐藏流程逐张处理
                     Log.w(TAG, "查询照片是否仍存在失败: $e")
-                    idsInChunk += imageIds
+                    candidateIds += imageIds
                 }
-            }
-            for (id in idsInChunk) {
-                if (isReadableMedia(id)) out += id
+                queryMs += SystemClock.elapsedRealtime() - tq
             }
         }
-        return out
+        // openFd 是跨进程调用，逐张顺序做很慢（实测 2500 张要 16s+），这里并发检查可读性
+        val tCheck = SystemClock.elapsedRealtime()
+        val out = java.util.Collections.synchronizedSet(HashSet<Long>())
+        val semaphore = Semaphore(16)
+        coroutineScope {
+            for (id in candidateIds) {
+                launch(Dispatchers.IO) {
+                    semaphore.withPermit {
+                        if (isReadableMedia(id)) out += id
+                    }
+                }
+            }
+        }
+        val readableMs = SystemClock.elapsedRealtime() - tCheck
+        Log.i(
+            TAG,
+            "hideT queryExistingMediaIds: 请求 ${ids.size} 张，存在 ${out.size} 张，" +
+                "MediaStore查询 ${queryMs}ms，并发openFd(16路) ${readableMs}ms，总 ${SystemClock.elapsedRealtime() - t0}ms",
+        )
+        return out.toSet()
     }
 
     /**
@@ -1182,7 +1209,7 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
         viewModelScope.launch {
             _opProgress.value = OpProgress(active = true, title = "正在隐藏照片", done = 0, total = ids.size)
             val r = try {
-                privateAlbum.hide(ids, skippedInvalid) { done, total ->
+                privateAlbum.hide(ids, skippedInvalid, knownHashes = cleanupMatchedHashes) { done, total ->
                     _opProgress.value = _opProgress.value.copy(done = done, total = total)
                 }
             } catch (e: Exception) {
@@ -1217,19 +1244,24 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
     ) {
         if (ids.isEmpty()) return
         viewModelScope.launch {
+            val tStart = SystemClock.elapsedRealtime()
+            Log.i(TAG, "hideT VM.prepareHideCopy 开始：${ids.size} 张")
             val existing = withContext(Dispatchers.IO) { queryExistingMediaIds(ids) }
+            val tExist = SystemClock.elapsedRealtime()
             val valid = ids.filter { it in existing }
             val skipped = ids.size - valid.size
             if (skipped > 0) {
                 withContext(Dispatchers.IO) { removeStalePhotos(ids.filter { it !in existing }) }
             }
+            Log.i(TAG, "hideT 预检查完成：有效 ${valid.size} 张、跳过 $skipped 张，累计 ${SystemClock.elapsedRealtime() - tStart}ms（查询后 ${tExist - tStart}ms）")
             if (valid.isEmpty()) {
                 onError("$skipped 张照片已不存在或无法访问")
                 return@launch
             }
             _opProgress.value = OpProgress(active = true, title = "正在准备隐私相册", indeterminate = true)
+            val prepStart = SystemClock.elapsedRealtime()
             val prep = try {
-                privateAlbum.prepareHideCopy(valid, skipped) { done, total ->
+                privateAlbum.prepareHideCopy(valid, skipped, knownHashes = cleanupMatchedHashes) { done, total ->
                     val cur = _opProgress.value
                     _opProgress.value = if (cur.indeterminate) {
                         // 预览/哈希准备阶段完成，开始真正复制才切到确定进度
@@ -1244,6 +1276,12 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
             } finally {
                 _opProgress.value = OpProgress()
             }
+            Log.i(
+                TAG,
+                "hideT privateAlbum.prepareHideCopy 返回：用时 ${SystemClock.elapsedRealtime() - prepStart}ms，" +
+                    "从开始累计 ${SystemClock.elapsedRealtime() - tStart}ms，"
+                    + "rows=${prep.pending?.rows?.size ?: -1} merged=${prep.pending?.merged ?: -1} trashIds=${prep.pending?.trashIds?.size ?: -1}",
+            )
             val pending = prep.pending
             if (pending == null) {
                 onError(prep.error ?: "隐藏失败")
@@ -1305,20 +1343,50 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
      * 期间通过 opProgress 上报进度，支持取消。
      */
     private var cleanupScanJob: Job? = null
+    /** 最近一次「相册瘦身」扫描时算出的命中照片哈希（含未入库的媒体库照片），隐藏时直接复用不再重算 */
+    private var cleanupMatchedHashes: Map<Long, CloudBackupManager.LocalFileHash> = emptyMap()
 
-    fun scanCloudBackedUpPhotos(photos: List<PhotoEntity>, onResult: (CloudBackupManager.LocalCloudCopyResult) -> Unit) {
+    fun scanCloudBackedUpPhotos(onResult: (CloudBackupManager.LocalCloudCopyResult) -> Unit) {
         cleanupScanJob?.cancel()
         cleanupScanJob = viewModelScope.launch {
             _opProgress.value = OpProgress(active = true, title = "正在获取云端文件列表", indeterminate = true)
             val r = try {
-                val indexResult = cloudBackupManager.loadCloudCopyIndex()
-                val index = indexResult.index
-                if (index == null) {
-                    CloudBackupManager.LocalCloudCopyResult(emptyList(), 0, indexResult.error, indexResult.authExpired)
-                } else {
-                    _opProgress.value = OpProgress(active = true, title = "正在比对云端副本", indeterminate = true)
-                    cloudBackupManager.findLocalPhotosWithCloudCopy(photos, index) { done, total ->
-                        _opProgress.value = OpProgress(active = true, title = "正在比对云端副本", done = done, total = total)
+                coroutineScope {
+                    var cloudFinished = false
+                    var localFinished = false
+                    // 两个任务并行：一边拉云端「藏图备份」列表，一边扫描本地媒体库并获取每张照片的哈希
+                    val cloudDeferred = async { cloudBackupManager.loadCloudCopyIndex() }
+                    val localDeferred = async {
+                        cloudBackupManager.buildLocalMediaHashIndex { done, total ->
+                            if (done >= total) localFinished = true
+                            _opProgress.value = if (localFinished && !cloudFinished) {
+                                // 本地哈希先算完，只剩云端列表在拉取：改用不定态 loading 动画等待云端
+                                OpProgress(active = true, title = "正在获取云端文件列表…", indeterminate = true)
+                            } else {
+                                OpProgress(
+                                    active = true,
+                                    title = if (cloudFinished) "正在获取本地照片哈希" else "正在获取云端列表并计算本地哈希",
+                                    done = done,
+                                    total = total,
+                                )
+                            }
+                        }
+                    }
+                    val indexResult = cloudDeferred.await()
+                    cloudFinished = true
+                    val index = indexResult.index
+                    if (index == null) {
+                        // 云端列表失败时本地哈希也没用了，取消掉剩余任务
+                        localDeferred.cancel()
+                        CloudBackupManager.LocalCloudCopyResult(emptyList(), 0, indexResult.error, indexResult.authExpired)
+                    } else {
+                        _opProgress.value = OpProgress(
+                            active = true,
+                            title = if (localFinished) "正在比对云端副本" else "正在获取本地照片哈希…",
+                            indeterminate = true,
+                        )
+                        val local = localDeferred.await()
+                        cloudBackupManager.matchCloudCopy(index, local)
                     }
                 }
             } catch (e: CancellationException) {
@@ -1330,6 +1398,7 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
                 _opProgress.value = OpProgress()
                 cleanupScanJob = null
             }
+            cleanupMatchedHashes = r.hashes
             onResult(r)
         }
     }
@@ -1349,16 +1418,23 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
      */
     fun prepareHideDirs(recheck: Boolean = false, onReady: () -> Unit, onNeedSetup: () -> Unit) {
         viewModelScope.launch {
+            val t0 = SystemClock.elapsedRealtime()
             val canCopy = withContext(Dispatchers.IO) {
                 if (recheck) RootHelper.probeFresh()
                 privateAlbum.canCopyThenTrash()
             }
+            Log.i(TAG, "hideT prepareHideDirs 权限探测 用时 ${SystemClock.elapsedRealtime() - t0}ms canCopy=$canCopy")
             if (!canCopy && !privateAlbum.isMediaStoreHiddenCompatible()) {
                 // 本机 MediaStore 会把隐藏目录改写/继续索引，必须用 root / Shizuku / SAF，预检不通过就不移动任何文件
                 onNeedSetup()
                 return@launch
             }
-            if (canCopy) withContext(Dispatchers.IO) { privateAlbum.ensureHiddenDirsReady() }
+            if (canCopy) {
+                val t1 = SystemClock.elapsedRealtime()
+                withContext(Dispatchers.IO) { privateAlbum.ensureHiddenDirsReady() }
+                Log.i(TAG, "hideT prepareHideDirs ensureHiddenDirsReady 用时 ${SystemClock.elapsedRealtime() - t1}ms")
+            }
+            Log.i(TAG, "hideT prepareHideDirs 完成 总用时 ${SystemClock.elapsedRealtime() - t0}ms")
             onReady()
         }
     }
@@ -1972,8 +2048,44 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
             } finally {
                 _opProgress.value = OpProgress()
             }
+            // 恢复结束（尤其有失败）后立即清理幽灵记录：隐藏原文件已不存在的记录当场删掉，不留在列表里等到下次进入
+            val ghosts = withContext(Dispatchers.IO) {
+                runCatching { privateAlbum.reconcileGhostHiddenRecords() }.getOrDefault(0)
+            }
+            if (ghosts > 0) {
+                Log.i(TAG, "恢复后清理幽灵隐藏记录：$ghosts 张")
+                val note = "已清理 $ghosts 条原文件已不存在的失效记录"
+                msg = if (msg.isBlank()) note else "$msg；$note"
+            }
             if (r.moved > 0) startAnalysis()   // 恢复的照片重新扫描入库
             onResult(r.moved, msg)
+        }
+    }
+
+    private var reconcileGhostJob: Job? = null
+
+    /** 回收站恢复后主动触发媒体库扫描，让恢复的照片立即出现在相册/首页（部分机型系统恢复不自动刷新媒体库） */
+    fun scanRestoredMediaPaths(paths: List<String>) {
+        if (paths.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                privateAlbum.rescanMediaFiles(paths)
+                startAnalysis()
+            } catch (e: Exception) {
+                Log.w(TAG, "扫描恢复文件失败", e)
+            }
+        }
+    }
+
+    /** 清理幽灵隐藏记录：隐藏文件实际已不存在时，删除数据库记录与预览图，避免隐私相册继续展示假缩略图 */
+    fun reconcileGhostHiddenRecords() {
+        if (reconcileGhostJob?.isActive == true) return
+        reconcileGhostJob = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                privateAlbum.reconcileGhostHiddenRecords()
+            } catch (e: Exception) {
+                Log.w(TAG, "清理幽灵隐藏记录失败", e)
+            }
         }
     }
 
@@ -2120,9 +2232,11 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
         }
         viewModelScope.launch {
             try {
-                val uris = ids.map { ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, it) }
-                val pi = MediaStore.createTrashRequest(app.contentResolver, uris, false)
-                Log.i(TAG, "requestRestore ids=$ids")
+                val pi = withContext(Dispatchers.IO) {
+                    val uris = ids.map { ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, it) }
+                    MediaStore.createTrashRequest(app.contentResolver, uris, false)
+                }
+                Log.i(TAG, "requestRestore ids=${ids.size} 张")
                 onSystemConfirm(pi.intentSender)
             } catch (e: Exception) {
                 Log.w(TAG, "requestRestore 失败", e)
@@ -2144,9 +2258,11 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
         }
         viewModelScope.launch {
             try {
-                val uris = ids.map { ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, it) }
-                val pi = MediaStore.createDeleteRequest(app.contentResolver, uris)
-                Log.i(TAG, "requestPurge ids=$ids")
+                val pi = withContext(Dispatchers.IO) {
+                    val uris = ids.map { ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, it) }
+                    MediaStore.createDeleteRequest(app.contentResolver, uris)
+                }
+                Log.i(TAG, "requestPurge ids=${ids.size} 张")
                 onSystemConfirm(pi.intentSender)
             } catch (e: Exception) {
                 Log.w(TAG, "requestPurge 失败", e)
