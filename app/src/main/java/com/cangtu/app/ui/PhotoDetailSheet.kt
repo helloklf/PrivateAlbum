@@ -423,8 +423,11 @@ private fun PhotoImageBox(
                     .padding(10.dp),
             )
         }
-        // lite 版没有识别引擎，不提供「查找相似」
-        if (onFindSimilar != null && AppFeatures.HAS_RECOGNITION_ENGINE) {
+        // full 版始终提供「查找相似」（含画面内容）；lite 版仅对带拍摄时间或地点的照片提供（只按时间/地点匹配）
+        if (onFindSimilar != null && (
+                AppFeatures.HAS_RECOGNITION_ENGINE || photo.dateTaken > 0L || photo.hasLocation
+                )
+        ) {
             FindSimilarButton(
                 onClick = onFindSimilar,
                 modifier = Modifier

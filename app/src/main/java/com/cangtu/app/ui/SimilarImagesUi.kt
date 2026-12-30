@@ -71,6 +71,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.cangtu.app.AppFeatures
 import com.cangtu.app.analysis.SimilarResults
 import com.cangtu.app.data.PhotoCategory
 import com.cangtu.app.data.PhotoEntity
@@ -170,11 +171,25 @@ internal fun SimilarImagesScreen(
             .apply()
     }
 
-    // 默认标签：相机照片看「拍摄时间」，没有拍摄时间的普通图片看「画面内容」
-    val defaultTrack = if (source.dateTaken > 0L) SimilarTab.TIME.ordinal else SimilarTab.CONTENT.ordinal
-    val pagerState = rememberPagerState(initialPage = defaultTrack, pageCount = { SimilarTab.entries.size })
+    // lite 版没有视觉模型，只提供「拍摄时间 / 拍摄地点」两个依赖元数据的标签页
+    val availableTabs = remember {
+        if (AppFeatures.HAS_RECOGNITION_ENGINE) {
+            SimilarTab.entries.toList()
+        } else {
+            listOf(SimilarTab.TIME, SimilarTab.PLACE)
+        }
+    }
+    // 默认标签：相机照片看「拍摄时间」；full 版普通图片看「画面内容」，lite 版有地点时看「拍摄地点」
+    val defaultTab = when {
+        source.dateTaken > 0L -> SimilarTab.TIME
+        AppFeatures.HAS_RECOGNITION_ENGINE -> SimilarTab.CONTENT
+        source.hasLocation -> SimilarTab.PLACE
+        else -> SimilarTab.TIME
+    }
+    val defaultTrack = availableTabs.indexOf(defaultTab).coerceAtLeast(0)
+    val pagerState = rememberPagerState(initialPage = defaultTrack, pageCount = { availableTabs.size })
     val scope = rememberCoroutineScope()
-    val pageGridStates = List(SimilarTab.entries.size) { rememberLazyGridState() }
+    val pageGridStates = List(availableTabs.size) { rememberLazyGridState() }
 
     var loading by remember { mutableStateOf(true) }
     var groups by remember { mutableStateOf(SimilarResults()) }
@@ -194,7 +209,7 @@ internal fun SimilarImagesScreen(
     }
 
     // 三个标签页各自的展示数据（源图始终置顶；结果按 id 从实时照片表取，删除/隐藏后自动消失）
-    val pageData = SimilarTab.entries.map { tab ->
+    val pageData = availableTabs.map { tab ->
         val tabIds = when (tab) {
             SimilarTab.TIME -> groups.time
             SimilarTab.PLACE -> groups.place
@@ -253,7 +268,7 @@ internal fun SimilarImagesScreen(
     }
 
     fun selectTab(index: Int) {
-        if (index !in SimilarTab.entries.indices) return
+        if (index !in availableTabs.indices) return
         selectedIds = emptySet()
         selectedDetailId = null
         scope.launch {
@@ -480,7 +495,7 @@ internal fun SimilarImagesScreen(
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Box(Modifier.weight(1f)) {
                     SimilarTabBar(
-                        labels = SimilarTab.entries.map { it.label },
+                        labels = availableTabs.map { it.label },
                         counts = tabCounts,
                         selected = pagerState.currentPage,
                         onSelect = { selectTab(it) },
