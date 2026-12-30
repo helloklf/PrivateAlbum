@@ -37,7 +37,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
-import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Search
@@ -111,6 +110,8 @@ fun PhotoDetailSheet(
     onSetLabel: (mediaId: Long, label: PhotoCategory?) -> Unit,
     onCurrentChange: (PhotoEntity) -> Unit,
     onDelete: (PhotoEntity) -> Unit,
+    /** 图片详情「隐藏」回调；为 null 时不显示隐藏按钮 */
+    onHide: ((PhotoEntity) -> Unit)? = null,
     /** 点击图片区域右下角「查找相似」；为 null 或 lite 版时不显示按钮 */
     onFindSimilar: ((PhotoEntity) -> Unit)? = null,
 ) {
@@ -311,6 +312,7 @@ fun PhotoDetailSheet(
                             fullPath = fullPath,
                             onSetLabel = onSetLabel,
                             onDelete = onDelete,
+                            onHide = onHide,
                             activeMode = pageMode,
                             transformedFile = preview.transformedFile(pageKey),
                         )
@@ -345,6 +347,7 @@ fun PhotoDetailSheet(
                         fullPath = fullPath,
                         onSetLabel = onSetLabel,
                         onDelete = onDelete,
+                        onHide = onHide,
                         activeMode = pageMode,
                         transformedFile = preview.transformedFile(pageKey),
                     )
@@ -471,6 +474,7 @@ private fun PhotoPageInfo(
     fullPath: String?,
     onSetLabel: (mediaId: Long, label: PhotoCategory?) -> Unit,
     onDelete: (PhotoEntity) -> Unit,
+    onHide: ((PhotoEntity) -> Unit)? = null,
     activeMode: ObfuscateMode? = null,
     transformedFile: File? = null,
 ) {
@@ -642,14 +646,21 @@ private fun PhotoPageInfo(
             },
         )
         Spacer(Modifier.weight(1f))
+        if (onHide != null) {
+            TextButton(
+                onClick = { onHide(photo) },
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                modifier = Modifier.height(36.dp),
+            ) {
+                Text("隐藏", style = MaterialTheme.typography.labelLarge)
+            }
+        }
         TextButton(
             onClick = { onDelete(photo) },
             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
             colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
             modifier = Modifier.height(36.dp),
         ) {
-            Icon(Icons.Filled.Delete, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(Modifier.width(4.dp))
             Text("删除", style = MaterialTheme.typography.labelLarge)
         }
     }
@@ -719,8 +730,6 @@ private fun VideoPageInfo(
             colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
             modifier = Modifier.height(36.dp),
         ) {
-            Icon(Icons.Filled.Delete, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(Modifier.width(4.dp))
             Text("删除", style = MaterialTheme.typography.labelLarge)
         }
     }

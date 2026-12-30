@@ -112,12 +112,16 @@ private enum class QqSort(val label: String, val defaultDescending: Boolean) {
     SIZE("文件大小", true),
 }
 
-/** 形状筛选：长图 = 高/宽 ≥ 4:3；宽图 = 宽/高 ≥ 4:3；方图 = 宽高相等；其它 = 其余；视频 = 仅视频 */
-private enum class ShapeFilter(val label: String) {
+/**
+ * 分辨率筛选（按最长边划分区间）：
+ * 1K+ = 1024 ~ 2047，2K+ = 2048 ~ 3071，3K+ = 3072 ~ 3839，4K+ = 3840 及以上，其它 = 小于 1K 或分辨率未知；视频 = 仅视频
+ */
+private enum class ResolutionFilter(val label: String) {
     ALL("全部"),
-    TALL("长图"),
-    WIDE("宽图"),
-    SQUARE("方图"),
+    K1("1K+"),
+    K2("2K+"),
+    K3("3K+"),
+    K4("4K+"),
     OTHER("其它"),
     VIDEO("视频"),
 }
@@ -133,22 +137,24 @@ private enum class SizeFilter(val label: String, val description: String) {
 
 private const val SIZE_KB = 1024L
 private const val SIZE_MB = 1024L * 1024L
+private const val RES_1K = 1024
+private const val RES_2K = 2048
+private const val RES_3K = 3072
+private const val RES_4K = 3840
 
-private fun matchesShape(item: QqChatImage, filter: ShapeFilter): Boolean {
+private fun matchesResolution(item: QqChatImage, filter: ResolutionFilter): Boolean {
     // 「全部」只显示图片（视频通过单独的「视频」标签查看）
-    if (filter == ShapeFilter.ALL) return !item.isVideo
-    if (filter == ShapeFilter.VIDEO) return item.isVideo
+    if (filter == ResolutionFilter.ALL) return !item.isVideo
+    if (filter == ResolutionFilter.VIDEO) return item.isVideo
     if (item.isVideo) return false
-    val w = item.width.toLong()
-    val h = item.height.toLong()
-    if (w <= 0 || h <= 0) return filter == ShapeFilter.OTHER
-    return when (filter) {
-        ShapeFilter.ALL -> false
-        ShapeFilter.SQUARE -> w == h
-        ShapeFilter.TALL -> h * 3 >= w * 4
-        ShapeFilter.WIDE -> w * 3 >= h * 4
-        ShapeFilter.OTHER -> w != h && h * 3 < w * 4 && w * 3 < h * 4
-        ShapeFilter.VIDEO -> false
+    val longSide = maxOf(item.width, item.height)
+    if (longSide <= 0) return filter == ResolutionFilter.OTHER
+    return when {
+        longSide >= RES_4K -> filter == ResolutionFilter.K4
+        longSide >= RES_3K -> filter == ResolutionFilter.K3
+        longSide >= RES_2K -> filter == ResolutionFilter.K2
+        longSide >= RES_1K -> filter == ResolutionFilter.K1
+        else -> filter == ResolutionFilter.OTHER
     }
 }
 
@@ -197,11 +203,11 @@ fun QqChatImagesScreen(
     var sortDescending by rememberSaveable {
         mutableStateOf(qqPrefs.getBoolean("sort_desc", QqSort.MODIFIED.defaultDescending))
     }
-    var shapeName by rememberSaveable { mutableStateOf(ShapeFilter.ALL.name) }
+    var resolutionName by rememberSaveable { mutableStateOf(ResolutionFilter.ALL.name) }
     var sizeName by rememberSaveable { mutableStateOf(SizeFilter.ALL.name) }
     var confirmDelete by remember { mutableStateOf(false) }
     // 排序/筛选变化后等列表按新条件重组完成，再滚动到顶部（直接改状态前调用会被 LazyGrid 的 key 锚定拉回原位置）
-    val listKey = "$sortName|$sortDescending|$shapeName|$sizeName"
+    val listKey = "$sortName|$sortDescending|$resolutionName|$sizeName"
     var handledListKey by rememberSaveable { mutableStateOf(listKey) }
     LaunchedEffect(listKey) {
         if (listKey != handledListKey) {
@@ -213,12 +219,12 @@ fun QqChatImagesScreen(
     var sizeMenuExpanded by remember { mutableStateOf(false) }
 
     val sort = QqSort.entries.firstOrNull { it.name == sortName } ?: QqSort.MODIFIED
-    val shapeFilter = ShapeFilter.entries.firstOrNull { it.name == shapeName } ?: ShapeFilter.ALL
+    val resolutionFilter = ResolutionFilter.entries.firstOrNull { it.name == resolutionName } ?: ResolutionFilter.ALL
     val sizeFilter = SizeFilter.entries.firstOrNull { it.name == sizeName } ?: SizeFilter.ALL
-    val filteredImages = remember(images, shapeFilter, sizeFilter) {
-        images.orEmpty().filter { matchesShape(it, shapeFilter) && matchesSize(it, sizeFilter) }
+    val filteredImages = remember(images, resolutionFilter, sizeFilter) {
+        images.orEmpty().filter { matchesResolution(it, resolutionFilter) && matchesSize(it, sizeFilter) }
     }
-    // 右上角大小下拉是一级筛选，数量统计忽略下方的形状标签筛选
+    // 右上角大小下拉是一级筛选，数量统计忽略下方的分辨率标签筛选
     val sizeCounts = remember(images) {
         val all = images.orEmpty()
         SizeFilter.entries.associateWith { filter -> all.count { matchesSize(it, filter) } }
@@ -233,7 +239,7 @@ fun QqChatImagesScreen(
     // 图片查看器与视频查看器各自只接收同类型条目，避免在“全部”里左右滑动串到另一种媒体
     val imageViewerList = remember(sortedImages) { sortedImages.filter { !it.isVideo } }
     val videoViewerList = remember(sortedImages) { sortedImages.filter { it.isVideo } }
-    val pageTitle = if (shapeFilter == ShapeFilter.VIDEO) "Telegram聊天视频" else source.title
+    val pageTitle = if (resolutionFilter == ResolutionFilter.VIDEO) "Telegram聊天视频" else source.title
     val inSelection = selectedPaths.isNotEmpty()
     var saveMenuExpanded by remember { mutableStateOf(false) }
 
@@ -573,14 +579,14 @@ fun QqChatImagesScreen(
                                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    ShapeFilter.entries
-                                        .filter { it != ShapeFilter.VIDEO }
+                                    ResolutionFilter.entries
+                                        .filter { it != ResolutionFilter.VIDEO }
                                         .forEach { filter ->
                                             QqFilterPill(
                                                 label = filter.label,
-                                                selected = shapeFilter == filter,
+                                                selected = resolutionFilter == filter,
                                                 onClick = {
-                                                    shapeName = filter.name
+                                                    resolutionName = filter.name
                                                     selectedPaths = emptySet()
                                                 },
                                             )
@@ -592,10 +598,10 @@ fun QqChatImagesScreen(
                                         color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
                                     )
                                     QqFilterPill(
-                                        label = ShapeFilter.VIDEO.label,
-                                        selected = shapeFilter == ShapeFilter.VIDEO,
+                                        label = ResolutionFilter.VIDEO.label,
+                                        selected = resolutionFilter == ResolutionFilter.VIDEO,
                                         onClick = {
-                                            shapeName = ShapeFilter.VIDEO.name
+                                            resolutionName = ResolutionFilter.VIDEO.name
                                             selectedPaths = emptySet()
                                         },
                                     )
@@ -634,7 +640,7 @@ fun QqChatImagesScreen(
                                 Text(
                                     "当前筛选条件下没有${
                                         when {
-                                            shapeFilter == ShapeFilter.VIDEO -> "视频"
+                                            resolutionFilter == ResolutionFilter.VIDEO -> "视频"
                                             isTelegram -> "内容"
                                             else -> "图片"
                                         }

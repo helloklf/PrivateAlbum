@@ -25,7 +25,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
 data class AnalysisProgress(
@@ -213,13 +216,26 @@ class AnalysisManager(
         val canReadLocation = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_MEDIA_LOCATION) ==
             PackageManager.PERMISSION_GRANTED
         val resolvedLocations: Map<Long, Pair<Double, Double>> = withContext(Dispatchers.IO) {
-            val out = HashMap<Long, Pair<Double, Double>>()
+            val out = ConcurrentHashMap<Long, Pair<Double, Double>>()
             if (canReadLocation) {
-                for (item in media) {
+                val pending = media.filter { item ->
                     val old = existing[item.id]
-                    val needsResolve = old == null || old.signature != item.signature ||
+                    old == null || old.signature != item.signature ||
                         old.latitude == null || old.longitude == null
-                    if (needsResolve) out[item.id] = resolveLocation(context, item)
+                }
+                if (pending.isNotEmpty()) {
+                    // 历史照片首次补地点时要读 EXIF，数量多时串行很慢，这里并发解析避免卡在「正在扫描相册…」
+                    val concurrency = (Runtime.getRuntime().availableProcessors() - 1).coerceIn(2, 6)
+                    val semaphore = Semaphore(concurrency)
+                    coroutineScope {
+                        for (item in pending) {
+                            launch {
+                                semaphore.withPermit {
+                                    out[item.id] = resolveLocation(context, item)
+                                }
+                            }
+                        }
+                    }
                 }
             }
             out

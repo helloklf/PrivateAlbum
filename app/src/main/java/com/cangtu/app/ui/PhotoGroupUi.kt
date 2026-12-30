@@ -16,6 +16,7 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -38,14 +39,16 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -65,11 +68,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -152,59 +160,63 @@ internal fun PhotoGroupFolderCell(
             ),
     ) {
         // 选中时只缩小文件夹视觉内容，格子本身保持和照片格子一致的大小
-        Box(Modifier.matchParentSize().scale(scale)) {
-            // 文件夹背景铺满整个宫格
-            Box(Modifier.matchParentSize().background(folderColor))
-            AsyncImage(
-                model = ImageRequest.Builder(context)
-                    .data(MediaThumb(Uri.parse(cover.uri), thumbSizePx, thumbAttempt, deobfuscate = cover.obfuscated))
-                    .crossfade(false)
-                    .build(),
-                contentDescription = "图集 ${group.name}，${group.memberIds.size} 张",
-                contentScale = ContentScale.Crop,
-                modifier = Modifier
-                    .matchParentSize()
-                    .padding(5.dp),
-                onError = { err ->
-                    android.util.Log.w("CangTu", "图集封面加载失败 uri=${cover.uri} attempt=$thumbAttempt: ${err.result}")
-                    if (thumbAttempt < 2) thumbAttempt++
-                },
-            )
-            // 左上角标签：紧贴文件夹左上边缘，鹅黄色底 + 黑色小字显示图集名称，过长自动省略
-            Surface(
-                modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .widthIn(min = 32.dp, max = 76.dp),
-                shape = RoundedCornerShape(topStart = 0.dp, topEnd = 6.dp, bottomEnd = 6.dp, bottomStart = 0.dp),
-                color = folderColor,
-                contentColor = Color.Black,
-            ) {
-                Text(
-                    text = group.name,
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
-                    textAlign = TextAlign.Center,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+        BoxWithConstraints(Modifier.matchParentSize().scale(scale)) {
+            // 图集名称标签最宽可占格子的 80%，长图集名也能尽量完整显示（过长仍省略）
+            val labelMaxWidth = maxWidth * 0.8f
+            Box(Modifier.matchParentSize()) {
+                // 文件夹背景铺满整个宫格
+                Box(Modifier.matchParentSize().background(folderColor))
+                AsyncImage(
+                    model = ImageRequest.Builder(context)
+                        .data(MediaThumb(Uri.parse(cover.uri), thumbSizePx, thumbAttempt, deobfuscate = cover.obfuscated))
+                        .crossfade(false)
+                        .build(),
+                    contentDescription = "图集 ${group.name}，${group.memberIds.size} 张",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .matchParentSize()
+                        .padding(5.dp),
+                    onError = { err ->
+                        android.util.Log.w("CangTu", "图集封面加载失败 uri=${cover.uri} attempt=$thumbAttempt: ${err.result}")
+                        if (thumbAttempt < 2) thumbAttempt++
+                    },
                 )
-            }
-            // 右下角直接显示数量，底色沿用文件夹鹅黄、黑字
-            Surface(
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(end = 9.dp, bottom = 9.dp),
-                shape = RoundedCornerShape(50),
-                color = folderColor,
-                contentColor = Color.Black,
-            ) {
-                Text(
-                    text = "${group.memberIds.size}",
-                    style = MaterialTheme.typography.labelSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
-                    maxLines = 1,
-                )
+                // 左上角标签：紧贴文件夹左上边缘，鹅黄色底 + 黑色小字显示图集名称，过长自动省略
+                Surface(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .widthIn(min = 32.dp, max = labelMaxWidth),
+                    shape = RoundedCornerShape(topStart = 0.dp, topEnd = 6.dp, bottomEnd = 6.dp, bottomStart = 0.dp),
+                    color = folderColor,
+                    contentColor = Color.Black,
+                ) {
+                    Text(
+                        text = group.name,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp),
+                        textAlign = TextAlign.Center,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                // 右下角直接显示数量，底色沿用文件夹鹅黄、黑字
+                Surface(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = 9.dp, bottom = 9.dp),
+                    shape = RoundedCornerShape(50),
+                    color = folderColor,
+                    contentColor = Color.Black,
+                ) {
+                    Text(
+                        text = "${group.memberIds.size}",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                        maxLines = 1,
+                    )
+                }
             }
         }
         if (selectionMode) {
@@ -245,6 +257,7 @@ internal fun PhotoGroupDetailScreen(
     onBack: () -> Unit,
     onRename: (String) -> Unit,
     onDissolve: () -> Unit,
+    onHide: ((PhotoEntity) -> Unit)? = null,
     onFindSimilar: ((PhotoEntity) -> Unit)? = null,
 ) {
     val context = LocalContext.current
@@ -273,7 +286,7 @@ internal fun PhotoGroupDetailScreen(
     val inSelection = selectedIds.isNotEmpty()
     var showMenu by remember { mutableStateOf(false) }
     var showRename by remember { mutableStateOf(false) }
-    var renameText by remember { mutableStateOf("") }
+    var renameText by remember { mutableStateOf(TextFieldValue("")) }
     var showDissolveConfirm by remember { mutableStateOf(false) }
     var pendingDeleteIds by remember { mutableStateOf<List<Long>>(emptyList()) }
 
@@ -375,28 +388,54 @@ internal fun PhotoGroupDetailScreen(
                         }
                     } else {
                         Box {
-                            IconButton(onClick = { showMenu = true }) {
-                                Icon(Icons.Filled.MoreVert, contentDescription = "更多操作")
+                            // 右上角「更多」按钮与首页图标按钮风格一致（带背景的圆形按钮）
+                            FilledTonalIconButton(
+                                onClick = { showMenu = true },
+                                modifier = Modifier.padding(end = 4.dp).size(40.dp),
+                                colors = IconButtonDefaults.filledTonalIconButtonColors(
+                                    containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                ),
+                            ) {
+                                Icon(Icons.Filled.MoreVert, contentDescription = "更多操作", modifier = Modifier.size(20.dp))
                             }
-                            DropdownMenu(
+                            // 复用图片分享菜单的自定义卡片样式
+                            CompactPopupMenu(
                                 expanded = showMenu,
                                 onDismissRequest = { showMenu = false },
-                                shape = RoundedCornerShape(18.dp),
-                                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-                                tonalElevation = 0.dp,
-                                shadowElevation = 10.dp,
-                                modifier = Modifier.width(168.dp),
+                                width = 172.dp,
                             ) {
-                                DropdownMenuItem(
-                                    text = { Text("重命名") },
+                                CompactMenuItem(
+                                    text = "重命名",
+                                    leadingIcon = {
+                                        Icon(
+                                            Icons.Filled.Edit,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp),
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    },
                                     onClick = {
                                         showMenu = false
-                                        renameText = group.name
+                                        // 光标默认放到已有名称末尾，方便直接追加或退格修改
+                                        renameText = TextFieldValue(
+                                            group.name,
+                                            selection = TextRange(group.name.length),
+                                        )
                                         showRename = true
                                     },
                                 )
-                                DropdownMenuItem(
-                                    text = { Text("解散图集", color = MaterialTheme.colorScheme.error) },
+                                CompactMenuItem(
+                                    text = "解散图集",
+                                    textColor = MaterialTheme.colorScheme.error,
+                                    leadingIcon = {
+                                        Icon(
+                                            Icons.Filled.Delete,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp),
+                                            tint = MaterialTheme.colorScheme.error,
+                                        )
+                                    },
                                     onClick = {
                                         showMenu = false
                                         showDissolveConfirm = true
@@ -489,10 +528,17 @@ internal fun PhotoGroupDetailScreen(
             onDismissRequest = { showRename = false },
             title = { Text("重命名图集") },
             text = {
+                // 重命名弹窗打开后自动让输入框获得焦点并弹出键盘
+                val focusRequester = remember { FocusRequester() }
+                val keyboard = LocalSoftwareKeyboardController.current
+                LaunchedEffect(Unit) {
+                    runCatching { focusRequester.requestFocus() }
+                    keyboard?.show()
+                }
                 OutlinedTextField(
                     value = renameText,
                     onValueChange = { renameText = it },
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier.fillMaxWidth().focusRequester(focusRequester),
                     singleLine = true,
                     placeholder = { Text("输入图集名称") },
                 )
@@ -501,9 +547,9 @@ internal fun PhotoGroupDetailScreen(
                 TextButton(
                     onClick = {
                         showRename = false
-                        onRename(renameText)
+                        onRename(renameText.text)
                     },
-                    enabled = renameText.isNotBlank(),
+                    enabled = renameText.text.isNotBlank(),
                 ) { Text("保存") }
             },
             dismissButton = {
@@ -549,6 +595,7 @@ internal fun PhotoGroupDetailScreen(
             onSetLabel = { mediaId, label -> vm.setUserLabel(mediaId, label) },
             onCurrentChange = { selectedId = it.mediaId },
             onDelete = { photo -> deletePhotos(listOf(photo.mediaId)) },
+            onHide = onHide,
             onFindSimilar = onFindSimilar?.let { cb ->
                 { photo ->
                     selectedId = null

@@ -492,6 +492,10 @@ fun AlbumScreen(vm: AlbumViewModel) {
     var pendingDeleteIds by remember { mutableStateOf<List<Long>>(emptyList()) }
     // 等待系统"修改照片"授权弹窗返回的隐藏 id
     var pendingHideIds by remember { mutableStateOf<List<Long>>(emptyList()) }
+    // 本次隐藏流程的 id（root 先复制再回收站时用于完成后切到下一张详情）
+    var pendingHideResultIds by remember { mutableStateOf<List<Long>>(emptyList()) }
+    // 隐藏成功后待处理：若详情弹窗正显示被隐藏的照片，切到下一张
+    var advanceDetailAfterHide by remember { mutableStateOf<List<Long>>(emptyList()) }
     // 发起隐藏前发现已不存在/无法访问而跳过的照片数量
     var pendingHideSkipped by remember { mutableStateOf(0) }
 
@@ -515,10 +519,15 @@ fun AlbumScreen(vm: AlbumViewModel) {
             vm.completeHide(ids, skipped) { moved, msg ->
                 cleanupFinishing = false
                 Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
-                if (moved > 0) selectedIds = emptySet()
+                if (moved > 0) {
+                    selectedIds = emptySet()
+                    advanceDetailAfterHide = ids
+                }
+                pendingHideResultIds = emptyList()
             }
         } else {
             cleanupFinishing = false
+            pendingHideResultIds = emptyList()
             Toast.makeText(context, "已取消隐藏", Toast.LENGTH_SHORT).show()
         }
     }
@@ -530,19 +539,26 @@ fun AlbumScreen(vm: AlbumViewModel) {
         android.util.Log.i("CangTu", "trashLauncher result=${result.resultCode}")
         if (result.resultCode == Activity.RESULT_OK) {
             cleanupFinishing = true
+            val hiddenIds = pendingHideResultIds
             vm.completeHideCopy { moved, msg ->
                 cleanupFinishing = false
                 Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
-                if (moved > 0) selectedIds = emptySet()
+                if (moved > 0) {
+                    selectedIds = emptySet()
+                    advanceDetailAfterHide = hiddenIds
+                }
+                pendingHideResultIds = emptyList()
             }
         } else {
             cleanupFinishing = false
+            pendingHideResultIds = emptyList()
             vm.cancelHideCopy()
             Toast.makeText(context, "已取消隐藏", Toast.LENGTH_SHORT).show()
         }
     }
 
     fun launchHide(ids: List<Long>) {
+        pendingHideResultIds = ids
         // 推荐流程：先复制到隐私相册，再让原图走系统回收站（正常删除，避免系统云相册误判后把原图拉回来）
         if (vm.canCopyThenTrashHide()) {
             vm.prepareHideCopy(
@@ -719,6 +735,14 @@ fun AlbumScreen(vm: AlbumViewModel) {
         val next = if (curIdx >= 0) list.drop(curIdx + 1).firstOrNull { it.mediaId !in ids } else null
         detailIds = detailIds.filter { it !in ids }
         selectedId = next?.mediaId
+    }
+    // 详情里确认隐藏后：同样自动切到下一张；详情没打开时为空操作
+    LaunchedEffect(advanceDetailAfterHide) {
+        val ids = advanceDetailAfterHide
+        if (ids.isNotEmpty()) {
+            advanceDetailAfterHide = emptyList()
+            advanceAfterDetailDelete(ids)
+        }
     }
 
     val deleteLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
@@ -1659,6 +1683,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
                 // 不预先关闭详情弹窗：取消删除留在原处；确认删除后自动切下一张，没得切才收起
                 startDelete(listOf(photo.mediaId))
             },
+            onHide = { photo -> beginHide(listOf(photo.mediaId)) },
             onFindSimilar = { photo ->
                 selectedId = null
                 similarSourceId = photo.mediaId
@@ -1703,6 +1728,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
                         onBack = { openedGroupId = null },
                         onRename = { name -> vm.renamePhotoGroup(group.id, name) },
                         onDissolve = { vm.dissolvePhotoGroup(group.id) },
+                        onHide = { photo -> beginHide(listOf(photo.mediaId)) },
                         onFindSimilar = { photo -> similarSourceId = photo.mediaId },
                     )
                 }
@@ -1991,7 +2017,7 @@ private fun MenuStrictToggle(
         ),
     ) {
         Row(
-            modifier = Modifier.fillMaxSize().padding(start = 8.dp, end = 0.dp),
+            modifier = Modifier.fillMaxSize().padding(start = 12.dp, end = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(2.dp),
         ) {

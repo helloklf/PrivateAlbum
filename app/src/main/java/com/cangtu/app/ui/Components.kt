@@ -446,6 +446,8 @@ fun CompactMenuItem(
     enabled: Boolean = true,
     dotColor: Color? = null,
     leadingIcon: (@Composable () -> Unit)? = null,
+    /** 文字颜色；传 Color.Unspecified 时按默认主题色（禁用态仍走半透明） */
+    textColor: Color = Color.Unspecified,
 ) {
     Row(
         modifier = Modifier
@@ -469,7 +471,11 @@ fun CompactMenuItem(
             text = text,
             style = MaterialTheme.typography.bodyMedium,
             fontWeight = FontWeight.Medium,
-            color = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f),
+            color = when {
+                !enabled -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+                textColor != Color.Unspecified -> textColor
+                else -> MaterialTheme.colorScheme.onSurface
+            },
         )
     }
 }
