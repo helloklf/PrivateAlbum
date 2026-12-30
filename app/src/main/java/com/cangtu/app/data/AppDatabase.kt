@@ -7,7 +7,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
     entities = [PhotoEntity::class, HiddenPhotoEntity::class, CloudBackupEntity::class, PhotoGroupEntity::class, PhotoGroupItemEntity::class],
-    version = 17,
+    version = 19,
     exportSchema = false,
 )
 abstract class AppDatabase : RoomDatabase() {
@@ -80,6 +80,21 @@ abstract class AppDatabase : RoomDatabase() {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL("ALTER TABLE `photos` ADD COLUMN `isVideo` INTEGER NOT NULL DEFAULT 0")
                 db.execSQL("ALTER TABLE `photos` ADD COLUMN `durationMs` INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
+        /** v17 -> v18：照片表增加 CLIP 图像特征向量（找相似图片用；历史照片由后台补建索引） */
+        val MIGRATION_17_18 = object : Migration(17, 18) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `photos` ADD COLUMN `embedding` BLOB")
+            }
+        }
+
+        /** v18 -> v19：照片表增加拍摄地点经纬度（相似图片按拍摄地点匹配用；下次扫描时从媒体库补齐） */
+        val MIGRATION_18_19 = object : Migration(18, 19) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `photos` ADD COLUMN `latitude` REAL")
+                db.execSQL("ALTER TABLE `photos` ADD COLUMN `longitude` REAL")
             }
         }
     }

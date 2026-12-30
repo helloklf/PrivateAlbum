@@ -56,7 +56,23 @@ data class PhotoEntity(
     @ColumnInfo(defaultValue = "0") val isVideo: Boolean = false,
     /** 视频时长（毫秒）；图片为 0 */
     @ColumnInfo(defaultValue = "0") val durationMs: Long = 0,
+    /**
+     * 相似图片用的 CLIP 图像特征向量（512 维 fp16，L2 归一化，1024 字节，见 EmbeddingCodec）；
+     * null = 尚未建立索引；空数组 = 尝试过但读取/解码失败（不再重复重试）；视频恒为 null。
+     */
+    @ColumnInfo(typeAffinity = ColumnInfo.BLOB) val embedding: ByteArray? = null,
+    /** 拍摄地点（WGS84 经纬度，来自媒体库/EXIF GPS）；没有或无权限读取时为 null */
+    val latitude: Double? = null,
+    val longitude: Double? = null,
 ) {
+    /** 是否有有效的拍摄地点坐标（排除 0,0 占位和越界值） */
+    val hasLocation: Boolean
+        get() {
+            val lat = latitude ?: return false
+            val lon = longitude ?: return false
+            if (lat == 0.0 && lon == 0.0) return false
+            return lat in -90.0..90.0 && lon in -180.0..180.0
+        }
     /** 最终生效的类别：人工校正优先 */
     val effectiveCategory: PhotoCategory get() = PhotoCategory.fromKey(userLabel ?: category)
 

@@ -186,6 +186,8 @@ private val TAB_VIDEO = IMAGE_CATEGORIES.size + 1
 // 首页排序方式上次选择（排序字段 + 方向分开存，与隐私相册互不影响）
 private const val KEY_ALBUM_SORT = "album_sort"
 private const val KEY_ALBUM_SORT_DESC = "album_sort_desc"
+/** 是否已经单独弹过一次「读取拍摄地点」权限申请（老用户升级后补申请，不重复打扰） */
+private const val KEY_ASKED_MEDIA_LOCATION = "asked_media_location"
 
 private fun sortAlbumPhotos(items: List<PhotoEntity>, sort: AlbumSort, descending: Boolean): List<PhotoEntity> {
     if (sort == AlbumSort.MODIFIED && descending) return items // 与数据库默认查询顺序一致，无需重排
@@ -303,6 +305,8 @@ fun AlbumScreen(vm: AlbumViewModel) {
     var openedGroupId by rememberSaveable { mutableStateOf<Long?>(null) }
     // 详情关闭后仍保留最近打开的图集 id，等退场动画结束后再真正卸载内容
     var displayedGroupId by rememberSaveable { mutableStateOf<Long?>(null) }
+    // 相似图片页的源照片 id；非空时在首页/图集详情之上显示全屏相似图片蒙层
+    var similarSourceId by rememberSaveable { mutableStateOf<Long?>(null) }
     // 被点击文件夹卡片在屏幕上的位置，用来做「从文件夹展开 / 收回文件夹」动画
     var detailOrigin by remember { mutableStateOf(Rect.Zero) }
     // 隐私相册 / 回收站页面
@@ -368,18 +372,32 @@ fun AlbumScreen(vm: AlbumViewModel) {
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         hasFull = PermissionUtil.hasFullAccess(context)
         hasPartial = PermissionUtil.hasPartialAccess(context)
+        // 单独申请「读取拍摄地点」时相册读写权限没变化，回调里主动触发一次扫描以补齐经纬度
+        if (hasFull || hasPartial) vm.startAnalysis()
     }
     val permissions = remember { PermissionUtil.requiredPermissions() }
 
     // 首次进入自动申请权限
     LaunchedEffect(Unit) {
         if (!PermissionUtil.hasFullAccess(context) && !PermissionUtil.hasPartialAccess(context)) {
+            context.getSharedPreferences("settings", android.content.Context.MODE_PRIVATE)
+                .edit().putBoolean(KEY_ASKED_MEDIA_LOCATION, true).apply()
             launcher.launch(permissions)
         }
     }
     // 拿到权限后自动开始（增量）分析
     LaunchedEffect(hasFull, hasPartial) {
-        if (hasFull || hasPartial) vm.startAnalysis()
+        if (hasFull || hasPartial) {
+            vm.startAnalysis()
+            // 老版本升级用户已有相册权限但还没有 ACCESS_MEDIA_LOCATION：单独补申请一次（用于相似图片按拍摄地点匹配）
+            if (!PermissionUtil.hasMediaLocationAccess(context)) {
+                val sp = context.getSharedPreferences("settings", android.content.Context.MODE_PRIVATE)
+                if (!sp.getBoolean(KEY_ASKED_MEDIA_LOCATION, false)) {
+                    sp.edit().putBoolean(KEY_ASKED_MEDIA_LOCATION, true).apply()
+                    launcher.launch(arrayOf(android.Manifest.permission.ACCESS_MEDIA_LOCATION))
+                }
+            }
+        }
     }
     // 从系统设置/其他页面回来时刷新权限并检查新照片
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
@@ -638,6 +656,10 @@ fun AlbumScreen(vm: AlbumViewModel) {
     }
     val selectedPhoto = selectedId?.let { photoById[it] }
     val detailPhotos = remember(detailIds, photoById) { detailIds.mapNotNull { photoById[it] } }
+    // 源照片被删除/隐藏后自动关闭相似图片页
+    LaunchedEffect(similarSourceId, photoById) {
+        if (similarSourceId != null && photoById[similarSourceId] == null) similarSourceId = null
+    }
     // 关闭详情时，如果最后浏览的照片已经滑出列表可见区域，把列表滚到它所在的位置
     fun closeDetailAndSyncScroll() {
         val closingId = selectedId
@@ -1587,6 +1609,10 @@ fun AlbumScreen(vm: AlbumViewModel) {
                 // 不预先关闭详情弹窗：取消删除留在原处；确认删除后自动切下一张，没得切才收起
                 startDelete(listOf(photo.mediaId))
             },
+            onFindSimilar = { photo ->
+                selectedId = null
+                similarSourceId = photo.mediaId
+            },
         )
     }
 
@@ -1627,8 +1653,36 @@ fun AlbumScreen(vm: AlbumViewModel) {
                         onBack = { openedGroupId = null },
                         onRename = { name -> vm.renamePhotoGroup(group.id, name) },
                         onDissolve = { vm.dissolvePhotoGroup(group.id) },
+                        onFindSimilar = { photo -> similarSourceId = photo.mediaId },
                     )
                 }
+            }
+        }
+    }
+
+    // 相似图片临时图集蒙层：类似图集详情但不持久化，返回后回到原来的首页/图集详情
+    val similarSource = similarSourceId?.let { photoById[it] }
+    if (similarSource != null) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .background(MaterialTheme.colorScheme.surface)
+                // 蒙层拦截触摸，避免误触背后的首页网格
+                .pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        while (true) { awaitPointerEvent() }
+                    }
+                },
+        ) {
+            key(similarSource.mediaId) {
+                SimilarImagesScreen(
+                    vm = vm,
+                    source = similarSource,
+                    photoById = photoById,
+                    photoGroups = photoGroups,
+                    onBack = { similarSourceId = null },
+                    onFindSimilar = { photo -> similarSourceId = photo.mediaId },
+                )
             }
         }
     }
@@ -2292,6 +2346,10 @@ internal fun PhotoCell(
     selected: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
+    /** 所属图集名称（相似图片列表用）；null 时不显示 */
+    albumName: String? = null,
+    /** 高亮标签（相似图片列表里标记源图「当前」）；非 null 时画主题色边框并在右下角显示标签 */
+    highlightLabel: String? = null,
 ) {
     val context = LocalContext.current
     val interaction = remember { MutableInteractionSource() }
@@ -2345,7 +2403,47 @@ internal fun PhotoCell(
                 ObfuscatedBadge(
                     modifier = Modifier
                         .align(Alignment.BottomStart)
-                        .padding(4.dp),
+                        // 下方有图集名称角标时往上让开
+                        .padding(start = 4.dp, end = 4.dp, top = 4.dp, bottom = if (albumName != null) 26.dp else 4.dp),
+                )
+            }
+            if (albumName != null) {
+                // 所属图集：左下角小标签（超长省略）
+                Text(
+                    text = albumName,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Medium,
+                    color = Color.White,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        // 右下角有「当前」高亮标签时右侧让开，避免长图集名盖住高亮标签
+                        .padding(start = 4.dp, top = 4.dp, bottom = 4.dp, end = if (highlightLabel != null) 46.dp else 4.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(Color.Black.copy(alpha = 0.5f))
+                        .padding(horizontal = 5.dp, vertical = 1.dp),
+                )
+            }
+            if (highlightLabel != null) {
+                // 高亮（如相似图片的源图「当前」）：主题色边框 + 右下角标签
+                Box(
+                    Modifier
+                        .matchParentSize()
+                        .border(3.dp, MaterialTheme.colorScheme.primary),
+                )
+                Text(
+                    text = highlightLabel,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.onPrimary,
+                    maxLines = 1,
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(4.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(MaterialTheme.colorScheme.primary)
+                        .padding(horizontal = 5.dp, vertical = 1.dp),
                 )
             }
         }

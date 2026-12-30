@@ -245,6 +245,7 @@ internal fun PhotoGroupDetailScreen(
     onBack: () -> Unit,
     onRename: (String) -> Unit,
     onDissolve: () -> Unit,
+    onFindSimilar: ((PhotoEntity) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val members = remember(photos) {
@@ -548,6 +549,12 @@ internal fun PhotoGroupDetailScreen(
             onSetLabel = { mediaId, label -> vm.setUserLabel(mediaId, label) },
             onCurrentChange = { selectedId = it.mediaId },
             onDelete = { photo -> deletePhotos(listOf(photo.mediaId)) },
+            onFindSimilar = onFindSimilar?.let { cb ->
+                { photo ->
+                    selectedId = null
+                    cb(photo)
+                }
+            },
         )
     }
 }

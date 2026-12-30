@@ -14,8 +14,8 @@ android {
         // 只支持 Android 11（API 30）及以上，系统回收站、分区存储等能力可直接使用
         minSdk = 30
         targetSdk = 35
-        versionCode = 16
-        versionName = "1.6.0"
+        versionCode = 17
+        versionName = "1.7.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -103,6 +103,8 @@ dependencies {
     implementation(libs.shizuku.api)
     implementation(libs.shizuku.provider)
     implementation(libs.okhttp)
+    // 读取照片 EXIF 里的拍摄地点（媒体库 LATITUDE/LONGITUDE 在新系统上可能为 null）
+    implementation(libs.androidx.exifinterface)
 
     // 识别引擎依赖（ONNX Runtime + ML Kit 人脸/中文 OCR）只打进完整版，lite 版不包含
     add("fullImplementation", libs.kotlinx.coroutines.play.services)

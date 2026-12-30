@@ -40,6 +40,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -110,6 +111,8 @@ fun PhotoDetailSheet(
     onSetLabel: (mediaId: Long, label: PhotoCategory?) -> Unit,
     onCurrentChange: (PhotoEntity) -> Unit,
     onDelete: (PhotoEntity) -> Unit,
+    /** 点击图片区域右下角「查找相似」；为 null 或 lite 版时不显示按钮 */
+    onFindSimilar: ((PhotoEntity) -> Unit)? = null,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val context = LocalContext.current
@@ -289,6 +292,7 @@ fun PhotoDetailSheet(
                         context = context,
                         overrideFile = preview.transformedFile(pageKey),
                         overrideMode = pageMode,
+                        onFindSimilar = onFindSimilar?.let { cb -> { cb(photo) } },
                         modifier = Modifier
                             .weight(1.15f)
                             .fillMaxHeight()
@@ -328,6 +332,7 @@ fun PhotoDetailSheet(
                         context = context,
                         overrideFile = preview.transformedFile(pageKey),
                         overrideMode = pageMode,
+                        onFindSimilar = onFindSimilar?.let { cb -> { cb(photo) } },
                         modifier = Modifier
                             .fillMaxWidth()
                             .weight(1f)
@@ -357,6 +362,7 @@ private fun PhotoMediaBox(
     modifier: Modifier,
     overrideFile: File? = null,
     overrideMode: ObfuscateMode? = null,
+    onFindSimilar: (() -> Unit)? = null,
 ) {
     if (photo.isVideo) {
         val uri = remember(photo.uri) { Uri.parse(photo.uri) }
@@ -373,6 +379,7 @@ private fun PhotoMediaBox(
             context = context,
             overrideFile = overrideFile,
             overrideMode = overrideMode,
+            onFindSimilar = onFindSimilar,
             modifier = modifier,
         )
     }
@@ -385,6 +392,7 @@ private fun PhotoImageBox(
     modifier: Modifier,
     overrideFile: File? = null,
     overrideMode: ObfuscateMode? = null,
+    onFindSimilar: (() -> Unit)? = null,
 ) {
     Box(
         modifier = modifier
@@ -415,6 +423,39 @@ private fun PhotoImageBox(
                     .padding(10.dp),
             )
         }
+        // lite 版没有识别引擎，不提供「查找相似」
+        if (onFindSimilar != null && AppFeatures.HAS_RECOGNITION_ENGINE) {
+            FindSimilarButton(
+                onClick = onFindSimilar,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    // 有「保存到相册」按钮（混淆处理后）时上下错开，避免重叠
+                    .padding(end = 10.dp, bottom = if (overrideFile != null) 48.dp else 10.dp),
+            )
+        }
+    }
+}
+
+/** 图片显示区域右下角的「查找相似」圆形图标按钮 */
+@Composable
+private fun FindSimilarButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Box(
+        modifier = modifier
+            .size(32.dp)
+            .clip(CircleShape)
+            .background(Color.Black.copy(alpha = 0.42f))
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            imageVector = Icons.Filled.Search,
+            contentDescription = "查找相似",
+            tint = Color.White,
+            modifier = Modifier.size(19.dp),
+        )
     }
 }
 

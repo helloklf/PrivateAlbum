@@ -66,6 +66,20 @@ interface PhotoDao {
     @Query("UPDATE photos SET userLabel = :label, userLabelAt = :at WHERE mediaId IN (:ids)")
     suspend fun setUserLabels(ids: List<Long>, label: String?, at: Long?)
 
+    // ---- 相似图片特征索引 ----
+
+    /** 还没有特征向量的图片（视频不参与）；签名变化时重新分析会顺带重算 */
+    @Query("SELECT * FROM photos WHERE isVideo = 0 AND embedding IS NULL")
+    suspend fun getPhotosMissingEmbedding(): List<PhotoEntity>
+
+    /** 写入特征向量；只在照片文件签名未变化时更新，避免覆盖并发重新分析写出的新结果 */
+    @Query("UPDATE photos SET embedding = :embedding WHERE mediaId = :mediaId AND signature = :signature")
+    suspend fun setEmbeddingIfUnchanged(mediaId: Long, signature: String, embedding: ByteArray?)
+
+    /** 补齐历史照片的拍摄地点（扫描时从媒体库经纬度同步） */
+    @Query("UPDATE photos SET latitude = :latitude, longitude = :longitude WHERE mediaId = :mediaId")
+    suspend fun setLocation(mediaId: Long, latitude: Double?, longitude: Double?)
+
     // ---- 隐私相册（已隐藏的照片） ----
 
     @Query("SELECT * FROM hidden_photos WHERE trashedAt = 0 ORDER BY hiddenAt DESC")

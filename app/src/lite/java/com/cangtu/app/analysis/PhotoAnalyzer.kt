@@ -5,6 +5,7 @@ import android.content.Context
 import com.cangtu.app.data.ImageObfuscator
 import com.cangtu.app.data.MediaItem
 import com.cangtu.app.data.PhotoCategory
+import com.cangtu.app.data.PhotoEntity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
@@ -52,6 +53,9 @@ class AnalyzerWorker internal constructor() : AutoCloseable {
             obfuscated = obfuscated,
         )
     }
+
+    /** lite 版没有视觉模型，不建立相似索引（界面也不提供「查找相似」入口） */
+    suspend fun embedPhoto(resolver: ContentResolver, photo: PhotoEntity): ByteArray? = null
 
     override fun close() = Unit
 }

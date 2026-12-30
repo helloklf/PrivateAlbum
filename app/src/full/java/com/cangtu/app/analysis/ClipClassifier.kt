@@ -53,8 +53,17 @@ class ClipClassifier(context: Context) : AutoCloseable {
         return Array(count) { FloatArray(DIM) { buf.float } }
     }
 
+    /** 一次推理的输出：各类别概率（顺序与 [ClipLabels.CLASS_NAMES] 一致）+ 512 维 L2 归一化图像特征向量 */
+    class ClipOutput(val probs: FloatArray, val embedding: FloatArray)
+
     /** 返回各类别概率（softmax），顺序与 [ClipLabels.CLASS_NAMES] 一致 */
-    fun classify(bitmap: Bitmap): FloatArray {
+    fun classify(bitmap: Bitmap): FloatArray = analyze(bitmap).probs
+
+    /**
+     * 推理一次，同时给分类（零样本概率）和找相似（图像特征向量）用。
+     * 特征向量已在 [0,1] 区间按 L2 归一化，两张图的余弦相似度可直接用点积计算。
+     */
+    fun analyze(bitmap: Bitmap): ClipOutput {
         val input = preprocess(bitmap)
         val embedding = FloatArray(DIM)
         val shape = longArrayOf(1, 3, SIZE.toLong(), SIZE.toLong())
@@ -79,7 +88,8 @@ class ClipClassifier(context: Context) : AutoCloseable {
         val probs = softmax(logits)
         // 某些推理后端/模型组合可能算出 NaN/Infinity；宁可让这张照片走"分析失败"，也不要写入非法数据
         if (probs.any { !it.isFinite() }) throw IllegalStateException("视觉模型输出异常（NaN/Infinity）")
-        return probs
+        if (embedding.any { !it.isFinite() }) throw IllegalStateException("视觉模型输出异常（NaN/Infinity）")
+        return ClipOutput(probs, embedding)
     }
 
     /** 短边缩放到 256 -> 中心裁剪 256×256 -> RGB /255 -> CHW */

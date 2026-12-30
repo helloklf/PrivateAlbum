@@ -15,6 +15,9 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.cangtu.app.CangTuApp
 import com.cangtu.app.analysis.AnalysisProgress
+import com.cangtu.app.analysis.EmbeddingIndexProgress
+import com.cangtu.app.analysis.SimilarResults
+import com.cangtu.app.analysis.SimilarSearch
 import com.cangtu.app.data.PhotoCategory
 import com.cangtu.app.data.Cloud139Client
 import com.cangtu.app.data.Cloud139Store
@@ -101,8 +104,22 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val progress: StateFlow<AnalysisProgress> = manager.progress
+    /** 相似图片特征索引后台补建进度（找相似页面展示） */
+    val embeddingProgress: StateFlow<EmbeddingIndexProgress> = manager.embeddingProgress
 
     fun startAnalysis(force: Boolean = false) = manager.start(force)
+
+    // ---------------- 相似图片 ----------------
+
+    /**
+     * 按拍摄时间 / 拍摄地点 / 画面内容三个维度分别找出与指定照片相似的本机照片 id 列表（逻辑见 [SimilarSearch]）。
+     * 只覆盖首页本地图库（隐私相册/云端暂不参与）。
+     */
+    suspend fun findSimilarResults(mediaId: Long): SimilarResults = withContext(Dispatchers.Default) {
+        val all = withContext(Dispatchers.IO) { dao.getAll() }
+        val source = all.firstOrNull { it.mediaId == mediaId } ?: return@withContext SimilarResults()
+        SimilarSearch.findSimilar(source, all)
+    }
 
     // ---------------- 手动图集 ----------------
 

@@ -1,13 +1,17 @@
 package com.cangtu.app.analysis
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.os.SystemClock
 import android.util.Log
+import androidx.core.content.ContextCompat
 import com.cangtu.app.AppFeatures
 import com.cangtu.app.data.MediaItem
 import com.cangtu.app.data.MediaStoreScanner
 import com.cangtu.app.data.PhotoCategory
 import com.cangtu.app.data.PhotoDao
+import androidx.exifinterface.media.ExifInterface
 import com.cangtu.app.data.PhotoEntity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -36,6 +40,15 @@ data class AnalysisProgress(
     val isBusy: Boolean get() = phase == Phase.SCANNING || phase == Phase.ANALYZING
 }
 
+/** 相似图片特征索引的后台补建进度（历史照片一次性补算，可断点续传） */
+data class EmbeddingIndexProgress(
+    val indexing: Boolean = false,
+    val done: Int = 0,
+    val total: Int = 0,
+) {
+    val pending: Int get() = (total - done).coerceAtLeast(0)
+}
+
 /**
  * 负责"扫描相册 -> 增量分析 -> 写入数据库"的调度。
  * 分析结果逐张落库，中途退出再进入会从没分析完的照片继续。
@@ -51,9 +64,16 @@ class AnalysisManager(
     val progress: StateFlow<AnalysisProgress> = _progress.asStateFlow()
     private var job: Job? = null
 
+    private val _embeddingProgress = MutableStateFlow(EmbeddingIndexProgress())
+    /** 相似索引补建进度（找相似图片界面展示，不弹窗打扰） */
+    val embeddingProgress: StateFlow<EmbeddingIndexProgress> = _embeddingProgress.asStateFlow()
+    private var embedJob: Job? = null
+
     /** 开始（或继续）分析。force = true 时忽略已有结果重新分析全部照片（人工校正会保留）。 */
     fun start(force: Boolean = false) {
         if (job?.isActive == true) return
+        // 强制重新分析会重算全部特征向量，正在跑的补建任务没必要继续
+        if (force) embedJob?.cancel()
         job = scope.launch {
             try {
                 run(force)
@@ -63,6 +83,77 @@ class AnalysisManager(
                 // 分析在后台协程里跑，任何未捕获异常都不能让它把整个 App 带走
                 Log.w(TAG, "分析异常终止", e)
                 _progress.value = AnalysisProgress(AnalysisProgress.Phase.ERROR, message = "分析出错：${e.message ?: e.javaClass.simpleName}")
+            }
+            // 扫描/分析结束后，后台给缺特征向量的历史照片补建相似索引（lite 版没有模型不执行）
+            if (AppFeatures.HAS_RECOGNITION_ENGINE) startEmbeddingIndex()
+        }
+    }
+
+    /**
+     * 后台给还没有特征向量的历史照片补建相似索引（单 worker 顺序处理，不弹进度窗）。
+     * 每张算完立刻落库，中途退出下次启动会从剩余的照片继续；解码失败的写空数组占位，不再重复尝试。
+     */
+    private fun startEmbeddingIndex() {
+        if (embedJob?.isActive == true) return
+        embedJob = scope.launch {
+            try {
+                val missing = dao.getPhotosMissingEmbedding()
+                if (missing.isEmpty()) {
+                    _embeddingProgress.value = EmbeddingIndexProgress()
+                    return@launch
+                }
+                Log.i(TAG, "开始补建相似索引：${missing.size} 张")
+                val startedAt = SystemClock.elapsedRealtime()
+                _embeddingProgress.value = EmbeddingIndexProgress(indexing = true, done = 0, total = missing.size)
+                val next = AtomicInteger(0)
+                val done = AtomicInteger(0)
+                // 留出 CPU 给前台：最多同时 3 个 worker（每个持有一份轻量 ML Kit 实例，共用 CLIP 会话）
+                val workers = minOf(3, workerCount())
+                coroutineScope {
+                    repeat(workers) {
+                        launch(Dispatchers.Default) {
+                            val worker = analyzer.newWorker()
+                            try {
+                                while (true) {
+                                    val idx = next.getAndIncrement()
+                                    if (idx >= missing.size) break
+                                    val photo = missing[idx]
+                                    val embedding = try {
+                                        worker.embedPhoto(context.contentResolver, photo)
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (e: Throwable) {
+                                        Log.w(TAG, "相似索引计算失败：${photo.displayName}", e)
+                                        null
+                                    }
+                                    try {
+                                        // 失败时写空数组占位，避免每次启动都反复重试同一张坏图
+                                        dao.setEmbeddingIfUnchanged(photo.mediaId, photo.signature, embedding ?: ByteArray(0))
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (e: Throwable) {
+                                        Log.w(TAG, "相似索引写入失败：${photo.displayName}", e)
+                                    }
+                                    val d = done.incrementAndGet()
+                                    if (d % EMBED_PROGRESS_STEP == 0 || d == missing.size) {
+                                        _embeddingProgress.value = EmbeddingIndexProgress(indexing = true, done = d, total = missing.size)
+                                    }
+                                }
+                            } finally {
+                                worker.close()
+                            }
+                        }
+                    }
+                }
+                Log.i(TAG, "相似索引补建完成：${missing.size} 张，用时 ${SystemClock.elapsedRealtime() - startedAt}ms")
+                _embeddingProgress.value = EmbeddingIndexProgress(indexing = false, done = missing.size, total = missing.size)
+            } catch (e: CancellationException) {
+                // 强制重新分析时被取消：清掉进度提示，等重新分析结束后再按新结果补建
+                _embeddingProgress.value = EmbeddingIndexProgress()
+                throw e
+            } catch (e: Throwable) {
+                Log.w(TAG, "相似索引补建异常终止", e)
+                _embeddingProgress.value = _embeddingProgress.value.copy(indexing = false)
             }
         }
     }
@@ -87,6 +178,38 @@ class AnalysisManager(
         val aliveIds = media.map { it.id }.toSet()
         val staleIds = existing.keys.filter { it !in aliveIds }
         staleIds.chunked(500).forEach { chunk -> dao.deleteByIds(chunk) }
+
+        // 解析拍摄地点：媒体库经纬度优先，缺失时读 EXIF GPS；新照片/签名变化的照片以及还没检查过地点的历史照片才需要。
+        // Android 10+ 没有 ACCESS_MEDIA_LOCATION 时经纬度会被隐去（读 EXIF 也拿不到），先跳过，授予后再补
+        val canReadLocation = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_MEDIA_LOCATION) ==
+            PackageManager.PERMISSION_GRANTED
+        val resolvedLocations: Map<Long, Pair<Double, Double>> = withContext(Dispatchers.IO) {
+            val out = HashMap<Long, Pair<Double, Double>>()
+            if (canReadLocation) {
+                for (item in media) {
+                    val old = existing[item.id]
+                    val needsResolve = old == null || old.signature != item.signature ||
+                        old.latitude == null || old.longitude == null
+                    if (needsResolve) out[item.id] = resolveLocation(context, item)
+                }
+            }
+            out
+        }
+        // 已有照片（签名未变）补写解析出的拍摄地点；0,0 表示已检查过但没有地点，避免每次扫描重复读 EXIF
+        val locationUpdates = media.mapNotNull { item ->
+            val old = existing[item.id] ?: return@mapNotNull null
+            if (old.signature != item.signature) return@mapNotNull null
+            val loc = resolvedLocations[item.id] ?: return@mapNotNull null
+            if (old.latitude == loc.first && old.longitude == loc.second) null else item.id to loc
+        }
+        if (locationUpdates.isNotEmpty()) {
+            Log.i(TAG, "补写拍摄地点：${locationUpdates.size} 张")
+            withContext(Dispatchers.IO) {
+                for ((id, loc) in locationUpdates) {
+                    runCatching { dao.setLocation(id, loc.first, loc.second) }
+                }
+            }
+        }
 
         val todo = media.filter { item ->
             val old = existing[item.id]
@@ -154,7 +277,13 @@ class AnalysisManager(
 
                                 // 文件没变化时保留之前的人工校正
                                 val old = existing[item.id]?.takeIf { it.signature == item.signature }
-                                pending += item.toEntity(result, old?.userLabel, old?.userLabelAt)
+                                val entity = item.toEntity(result, old?.userLabel, old?.userLabelAt)
+                                val loc = resolvedLocations[item.id]
+                                pending += if (loc != null) {
+                                    entity.copy(latitude = loc.first, longitude = loc.second)
+                                } else {
+                                    entity
+                                }
                                 if (pending.size >= batchSize) flush()
 
                                 val d = done.incrementAndGet()
@@ -202,12 +331,53 @@ class AnalysisManager(
     private fun workerCount(): Int =
         (Runtime.getRuntime().availableProcessors() - 2).coerceIn(2, 6)
 
+    /**
+     * 解析照片的拍摄地点：
+     * 1) 媒体库已给出有效经纬度（非 null、非 0,0）直接用；
+     * 2) 否则读取照片 EXIF 的 GPS 信息（Android 10+ 媒体库 LATITUDE/LONGITUDE 经常为空）；
+     * 3) 都没有时返回 (0.0, 0.0) 作为「已检查过、没有地点」的占位。
+     */
+    private fun resolveLocation(context: Context, item: MediaItem): Pair<Double, Double> {
+        val lat = item.latitude
+        val lon = item.longitude
+        if (lat != null && lon != null && isValidLocation(lat, lon)) return lat to lon
+        if (!item.isVideo) {
+            readExifLocation(context, item)?.let { return it }
+        }
+        return 0.0 to 0.0
+    }
+
+    private fun isValidLocation(lat: Double, lon: Double): Boolean {
+        if (lat == 0.0 && lon == 0.0) return false
+        return lat in -90.0..90.0 && lon in -180.0..180.0
+    }
+
+    private fun readExifLocation(context: Context, item: MediaItem): Pair<Double, Double>? {
+        fun fromExif(exif: ExifInterface?): Pair<Double, Double>? {
+            if (exif == null) return null
+            val ll = runCatching { exif.latLong }.getOrNull() ?: return null
+            if (ll.size < 2) return null
+            return if (isValidLocation(ll[0], ll[1])) ll[0] to ll[1] else null
+        }
+        // 优先直接按文件路径读（快）；路径不可读时退回 ContentResolver 流
+        item.dataPath?.let { path ->
+            fromExif(runCatching { ExifInterface(path) }.getOrNull())?.let { return it }
+        }
+        return runCatching {
+            context.contentResolver.openInputStream(item.uri)?.use { stream ->
+                fromExif(ExifInterface(stream))
+            }
+        }.getOrNull()
+    }
+
     companion object {
         private const val TAG = "CangTu"
         private const val FULL_BATCH_SIZE = 10
         private const val LITE_BATCH_SIZE = 50
         /** 进度界面刷新间隔（张）：高速扫描时降低界面重组频率 */
         private const val PROGRESS_STEP = 50
+        /** 相似索引补建进度刷新间隔（张） */
+        private const val EMBED_PROGRESS_STEP = 20
     }
 }
 
@@ -238,4 +408,7 @@ private fun MediaItem.toEntity(result: AnalysisResult, keepUserLabel: String?, k
         obfuscated = result.obfuscated,
         isVideo = isVideo,
         durationMs = durationMs,
+        embedding = result.embedding,
+        latitude = latitude,
+        longitude = longitude,
     )

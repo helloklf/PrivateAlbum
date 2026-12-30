@@ -2,9 +2,11 @@ package com.cangtu.app.analysis
 
 import android.content.ContentResolver
 import android.content.Context
+import android.net.Uri
 import android.util.Log
 import com.cangtu.app.data.ImageObfuscator
 import com.cangtu.app.data.MediaItem
+import com.cangtu.app.data.PhotoEntity
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.face.FaceDetection
 import com.google.mlkit.vision.face.FaceDetectorOptions
@@ -111,7 +113,8 @@ class AnalyzerWorker internal constructor(
             val imgW = if (item.width > 0) item.width else w
             val imgH = if (item.height > 0) item.height else h
 
-            val clipProbs = withContext(Dispatchers.Default) { clipClassifier.classify(bitmap) }
+            val clipOutput = withContext(Dispatchers.Default) { clipClassifier.analyze(bitmap) }
+            val clipProbs = clipOutput.probs
 
             // 证件/证书候选才跑 OCR 关键词校验（OCR 较慢，且用更高分辨率重解码以看清证件上的小字）
             val docSum = clipProbs[ClipLabels.IDX_ID_CARD] + clipProbs[ClipLabels.IDX_CERTIFICATE]
@@ -165,9 +168,44 @@ class AnalyzerWorker internal constructor(
                 clipProbs = clipProbs.toList(),
                 aspectRatio = if (imgH > 0) imgW.toFloat() / imgH else 0f,
                 obfuscated = check.obfuscated,
+                embedding = EmbeddingCodec.encode(clipOutput.embedding),
             )
         } catch (e: CancellationException) {
             throw e
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    /**
+     * 只计算并返回图片特征向量（fp16 BLOB），用于给已有分析结果的历史照片补建相似索引；
+     * 不做人脸/OCR，比完整分析快很多。图片无法解码时返回 null。
+     */
+    suspend fun embedPhoto(resolver: ContentResolver, photo: PhotoEntity): ByteArray? {
+        val uri = Uri.parse(photo.uri)
+        val bitmap = withContext(Dispatchers.IO) {
+            val restored = if (photo.obfuscated) {
+                runCatching {
+                    ImageObfuscator.detectObfuscated(
+                        resolver,
+                        uri,
+                        restore = true,
+                        widthHint = photo.width,
+                        heightHint = photo.height,
+                    )
+                }.getOrNull()?.restored
+            } else {
+                null
+            }
+            if (restored != null) {
+                BitmapLoader.scaleToMaxSide(restored, PhotoAnalyzer.MAX_SIDE)
+            } else {
+                BitmapLoader.decode(resolver, uri, PhotoAnalyzer.MAX_SIDE)
+            }
+        } ?: return null
+        return try {
+            val output = withContext(Dispatchers.Default) { clipClassifier.analyze(bitmap) }
+            EmbeddingCodec.encode(output.embedding)
         } finally {
             bitmap.recycle()
         }

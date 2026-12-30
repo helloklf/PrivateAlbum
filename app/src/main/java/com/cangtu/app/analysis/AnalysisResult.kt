@@ -17,6 +17,8 @@ data class AnalysisResult(
     /** 扫描时识别为混淆图（元数据标记或像素特征），分类基于解混淆后的内容 */
     val obfuscated: Boolean = false,
     val error: String? = null,
+    /** CLIP 图像特征向量（512 维 fp16，见 [EmbeddingCodec]），找相似图片用；lite 版/视频为 null */
+    val embedding: ByteArray? = null,
 ) {
     /** 形如 "动漫=0.98;截图UI=0.01;..."，用于存储与导出 */
     val clipProbsText: String
