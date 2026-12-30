@@ -92,6 +92,14 @@ data class OpProgress(
     val indeterminate: Boolean = false,
 )
 
+/** 恢复后媒体库扫描的进度弹窗状态（只允许点「后台扫描」隐藏，扫描在后台继续） */
+data class MediaScanState(
+    val active: Boolean = false,
+    val hidden: Boolean = false,
+    val done: Int = 0,
+    val total: Int = 0,
+)
+
 class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
 
     private val dao = app.database.photoDao()
@@ -2057,22 +2065,44 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
                 val note = "已清理 $ghosts 条原文件已不存在的失效记录"
                 msg = if (msg.isBlank()) note else "$msg；$note"
             }
-            if (r.moved > 0) startAnalysis()   // 恢复的照片重新扫描入库
+            if (r.restoredPaths.isNotEmpty()) {
+                // 媒体库扫描放到后台异步执行（扫完后会自动触发增量分析），恢复进度弹窗立刻结束，不再卡在 100% 等待
+                scanRestoredMediaPaths(r.restoredPaths)
+            } else if (r.moved > 0) {
+                startAnalysis()
+            }
             onResult(r.moved, msg)
         }
     }
 
     private var reconcileGhostJob: Job? = null
 
-    /** 回收站恢复后主动触发媒体库扫描，让恢复的照片立即出现在相册/首页（部分机型系统恢复不自动刷新媒体库） */
+    private val _mediaScan = MutableStateFlow(MediaScanState())
+    /** 恢复后媒体库扫描进度（隐私相册里用独立弹窗展示，可点「后台扫描」关掉） */
+    val mediaScan: StateFlow<MediaScanState> = _mediaScan.asStateFlow()
+
+    /** 关闭媒体库扫描弹窗，扫描继续在后台执行 */
+    fun hideMediaScanDialog() {
+        val cur = _mediaScan.value
+        if (cur.active) _mediaScan.value = cur.copy(hidden = true)
+    }
+
+    /** 恢复后主动触发媒体库扫描，让恢复的照片立即出现在相册/首页（部分机型系统恢复不自动刷新媒体库） */
     fun scanRestoredMediaPaths(paths: List<String>) {
         if (paths.isEmpty()) return
+        val total = paths.distinct().size
+        _mediaScan.value = MediaScanState(active = true, hidden = false, done = 0, total = total)
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                privateAlbum.rescanMediaFiles(paths)
+                privateAlbum.rescanMediaFiles(paths) { done, all ->
+                    val cur = _mediaScan.value
+                    if (cur.active) _mediaScan.value = cur.copy(done = done, total = all)
+                }
                 startAnalysis()
             } catch (e: Exception) {
                 Log.w(TAG, "扫描恢复文件失败", e)
+            } finally {
+                _mediaScan.value = MediaScanState()
             }
         }
     }

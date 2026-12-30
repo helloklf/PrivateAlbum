@@ -103,6 +103,8 @@ class PrivateAlbumManager(
         val message: String,
         /** 本次操作成功处理的条目（恢复成功/删除成功的原记录），用于同步删除云端备份 */
         val succeededItems: List<HiddenPhotoEntity> = emptyList(),
+        /** 恢复后回到相册的文件路径，由调用方在后台触发媒体库扫描，不阻塞恢复进度 */
+        val restoredPaths: List<String> = emptyList(),
     )
 
     /**
@@ -2910,7 +2912,6 @@ class PrivateAlbumManager(
             // 先删隐藏记录，再删预览图：中途被杀最多留下"有记录有预览"的已恢复项，不会出现缺预览的灰格子
             deleteHiddenChunked(removedKeys)
             succeeded.forEach { previewFile(it.mediaId).delete() }
-            scanFilesAndWait(restoredPaths)
         }
         val message = when {
             moved == 0 -> "恢复失败：隐藏文件不存在（$failed 张）"
@@ -2919,7 +2920,7 @@ class PrivateAlbumManager(
             relocated > 0 -> "已恢复 $moved 张（其中 $relocated 张原位置已有同名文件，已加序号）"
             else -> "已恢复 $moved 张到原位置"
         }
-        OpResult(moved, failed, message, succeededItems = succeeded)
+        OpResult(moved, failed, message, succeededItems = succeeded, restoredPaths = restoredPaths.toList())
     }
 
     /**
@@ -3027,8 +3028,7 @@ class PrivateAlbumManager(
             // 先删隐藏记录，再删预览图：恢复中途进程被杀也不会留下"记录还在、预览已删"的灰格子
             deleteHiddenChunked(removedKeys)
             succeeded.forEach { previewFile(it.mediaId).delete() }
-            // 等媒体库扫描完成后再返回，这样调用方紧接着的增量分析能立刻看到恢复的照片
-            scanFilesAndWait(restoredPaths)
+            // 媒体库扫描由调用方转入后台执行，不再阻塞恢复进度到 100% 后继续等待
         }
         android.util.Log.i(
             "CangTu",
@@ -3041,17 +3041,22 @@ class PrivateAlbumManager(
             relocated > 0 -> "已恢复 $moved 张（其中 $relocated 张原位置已有同名文件，已加序号）"
             else -> "已恢复 $moved 张到原位置"
         }
-        OpResult(moved, failed, message, succeededItems = succeeded)
+        OpResult(moved, failed, message, succeededItems = succeeded, restoredPaths = restoredPaths.toList())
     }
 
     /**
      * 触发媒体库扫描并等待完成：直接调用 MediaProvider 的 scan_file（等价 MediaScannerConnection 底层调用，
      * 但同步返回、能拿到失败原因），8 路并发处理大批量恢复；默认最多等 60 秒，超时后剩余文件后台继续。
      */
-    private suspend fun scanFilesAndWait(paths: List<String>, timeoutMs: Long = 60_000) {
+    private suspend fun scanFilesAndWait(
+        paths: List<String>,
+        timeoutMs: Long = 60_000,
+        onProgress: ((done: Int, total: Int) -> Unit)? = null,
+    ) {
         if (paths.isEmpty()) return
         val distinct = paths.distinct()
         val failed = AtomicInteger(0)
+        val scanned = AtomicInteger(0)
         val timedOut = AtomicBoolean(false)
         val elapsedStart = android.os.SystemClock.elapsedRealtime()
         withTimeoutOrNull(timeoutMs) {
@@ -3065,6 +3070,11 @@ class PrivateAlbumManager(
                             } catch (e: Exception) {
                                 failed.incrementAndGet()
                                 android.util.Log.w("CangTu", "媒体库扫描失败 $path: ${e.message}")
+                            } finally {
+                                val d = scanned.incrementAndGet()
+                                if (onProgress != null && (d == distinct.size || d % 10 == 0)) {
+                                    onProgress(d, distinct.size)
+                                }
                             }
                         }
                     }
@@ -3078,9 +3088,12 @@ class PrivateAlbumManager(
         )
     }
 
-    /** 供外部（如回收站恢复后）主动触发媒体库扫描，让新恢复的文件出现在相册/首页 */
-    suspend fun rescanMediaFiles(paths: List<String>) {
-        scanFilesAndWait(paths)
+    /** 供外部（如恢复/回收站恢复后）主动触发媒体库扫描，让新恢复的文件出现在相册/首页 */
+    suspend fun rescanMediaFiles(
+        paths: List<String>,
+        onProgress: ((done: Int, total: Int) -> Unit)? = null,
+    ) {
+        scanFilesAndWait(paths, onProgress = onProgress)
     }
 
     private fun rootExists(path: String): Boolean {
@@ -3188,7 +3201,6 @@ class PrivateAlbumManager(
                 deleteHiddenChunked(removedKeys)
                 succeeded.forEach { previewFile(it.mediaId).delete() }
             }
-            if (recoveredPaths.isNotEmpty()) scanFilesAndWait(recoveredPaths)
         }
         val message = when {
             moved == 0 -> "恢复失败：隐藏文件不存在或没有 Pictures 目录授权（$failed 张）"
@@ -3197,7 +3209,7 @@ class PrivateAlbumManager(
             relocated > 0 -> "已恢复 $moved 张；其中 $relocated 张原目录不是标准相册目录，已放到 Pictures/"
             else -> "已恢复 $moved 张到原位置"
         }
-        return OpResult(moved, failed, message, succeededItems = succeeded)
+        return OpResult(moved, failed, message, succeededItems = succeeded, restoredPaths = recoveredPaths.toList())
     }
 
     // ---------------- 工具 ----------------

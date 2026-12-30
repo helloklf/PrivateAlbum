@@ -1390,6 +1390,24 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
         onBackground = { vm.hideBackupProgress() },
     )
 
+    // 恢复完成后的媒体库扫描单独弹窗提示：只提供「后台扫描」，点了之后扫描继续在后台进行
+    val mediaScan by vm.mediaScan.collectAsStateWithLifecycle()
+    if (mediaScan.active && !mediaScan.hidden) {
+        OpProgressDialog(
+            progress = OpProgress(
+                active = true,
+                title = "正在刷新媒体库",
+                done = mediaScan.done,
+                total = mediaScan.total,
+                canCancel = true,
+            ),
+            onCancel = null,
+            onBackground = { vm.hideMediaScanDialog() },
+            showCancel = false,
+            backgroundLabel = "后台执行",
+        )
+    }
+
     confirmAction?.let { action ->
         val count = confirmPaths.size
         val isRestore = action == HiddenConfirmAction.RESTORE

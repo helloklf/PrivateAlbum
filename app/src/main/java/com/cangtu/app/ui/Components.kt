@@ -199,6 +199,9 @@ fun OpProgressDialog(
     progress: OpProgress,
     onCancel: (() -> Unit)? = null,
     onBackground: (() -> Unit)? = null,
+    /** 是否显示「停止」按钮（如媒体库扫描只允许转入后台，不允许取消） */
+    showCancel: Boolean = true,
+    backgroundLabel: String = "后台进行",
 ) {
     var stopping by remember(progress.active, progress.canCancel) { mutableStateOf(false) }
     if (!progress.active) return
@@ -243,7 +246,7 @@ fun OpProgressDialog(
             }
         },
         confirmButton = {
-            if (progress.canCancel && onCancel != null) {
+            if (progress.canCancel && showCancel && onCancel != null) {
                 TextButton(
                     onClick = {
                         stopping = true
@@ -255,7 +258,7 @@ fun OpProgressDialog(
         },
         dismissButton = {
             if (progress.canCancel && !stopping && onBackground != null) {
-                TextButton(onClick = onBackground) { Text("后台进行") }
+                TextButton(onClick = onBackground) { Text(backgroundLabel) }
             }
         },
     )
