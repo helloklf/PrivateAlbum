@@ -400,7 +400,14 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
                 var ok = 0
                 var failed = 0
                 var skipped = 0
-                var existingMin = runCatching { dao.getHidden().minOfOrNull { it.mediaId } ?: 0L }.getOrDefault(0L)
+                // 负数 id 同时避开隐藏库与云备份表里的历史最小 id，防止新保存的照片撞上残留的旧备份记录
+                var existingMin = runCatching {
+                    listOfNotNull(
+                        dao.getHidden().minOfOrNull { it.mediaId },
+                        dao.minCloudBackupMediaId(),
+                        0L,
+                    ).min()
+                }.getOrDefault(0L)
                 for (item in files) {
                     val sha = try {
                         HashName.sha256File(item.file)
@@ -414,7 +421,7 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
                         skipped++
                         continue
                     }
-                    val mediaId = if (existingMin < 0) existingMin - 1 else -1L
+                    val mediaId = existingMin - 1
                     val category = if (item.isVideo) PhotoCategory.VIDEO else PhotoCategory.OTHER
                     val ext = HashName.extFromName(item.fileName) ?: if (item.isVideo) "mp4" else "jpg"
                     val hiddenName = HashName.fileName(sha, ext)
@@ -458,6 +465,20 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
             if (ok > 0) autoUploadAfterHide()
             onResult(ok, failed, message)
         }
+    }
+
+    /** 隐私相册（含隐私相册回收站）内已保存内容的 SHA-256 集合，用于聊天详情判断某个保存目的地是否已保存 */
+    suspend fun privacyAlbumHashes(): Set<String> = withContext(Dispatchers.IO) {
+        runCatching {
+            val out = HashSet<String>()
+            dao.getHidden().forEach { h ->
+                HashName.shaFromName(h.hiddenPath.substringAfterLast('/'))?.let { out += it }
+            }
+            dao.getHiddenTrash().forEach { h ->
+                HashName.shaFromName(h.hiddenPath.substringAfterLast('/'))?.let { out += it }
+            }
+            out
+        }.getOrDefault(emptySet())
     }
 
     // ---------------- 中移云盘备份 ----------------

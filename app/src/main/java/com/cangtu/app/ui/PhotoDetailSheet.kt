@@ -370,7 +370,8 @@ private fun PhotoMediaBox(
             input = VideoInput.Content(uri),
             placeholder = MediaThumb(uri, 1400),
             initialDurationMs = photo.durationMs,
-            requireTapToStart = true,
+            // 详情页视频直接自动播放，不再需要先点封面上的播放按钮
+            requireTapToStart = false,
             modifier = modifier,
         )
     } else {

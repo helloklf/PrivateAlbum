@@ -142,6 +142,10 @@ interface PhotoDao {
     @Query("SELECT * FROM cloud_backups")
     suspend fun getCloudBackups(): List<CloudBackupEntity>
 
+    /** 云备份记录里最小的 mediaId：外部导入隐私相册分配负数 id 时避开，防止撞上历史遗留记录 */
+    @Query("SELECT MIN(mediaId) FROM cloud_backups")
+    suspend fun minCloudBackupMediaId(): Long?
+
     @Upsert
     suspend fun upsertCloudBackup(item: CloudBackupEntity)
 

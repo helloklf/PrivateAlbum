@@ -277,7 +277,14 @@ class CloudBackupManager(
         } catch (e: Exception) {
             return@withContext Result(0, 0, 0, false, false, "读取云端文件列表失败：${e.message ?: "网络错误"}")
         }
-        val records = dao.getCloudBackups().associateBy { it.mediaId }
+        // 备份记录按 mediaId 关联；restore 后旧记录可能残留，负数 id 复用时会撞上别的照片，
+        // 这里只保留与当前隐藏文件（内容哈希/大小）对得上的记录，防止新保存的照片被误判为「已上传过」而跳过自动上传
+        val allRecords = dao.getCloudBackups().associateBy { it.mediaId }
+        val records = HashMap<Long, CloudBackupEntity>()
+        for (item in items) {
+            val rec = allRecords[item.mediaId] ?: continue
+            if (backupRecordMatchesItem(rec, item)) records[item.mediaId] = rec
+        }
         // 从没上传过，但云端已经有相同哈希的文件（其他设备传过）：来源直接标为「云端下载」，之后跟随云端删除
         val matchedFromCloud = localItemsMatchedCloudByHash(items, records, cloudFiles)
         if (matchedFromCloud.isNotEmpty()) {
@@ -874,6 +881,16 @@ class CloudBackupManager(
         // ---- 本地照片与云端文件的对应关系（供 UI 计数与上传/下载判断共用） ----
 
         private fun hiddenFileName(item: HiddenPhotoEntity): String = item.hiddenPath.substringAfterLast('/')
+
+        /** 备份记录是否确实对应这张隐藏照片：大小一致，且（能取到哈希名时）内容哈希一致 */
+        private fun backupRecordMatchesItem(rec: CloudBackupEntity, item: HiddenPhotoEntity): Boolean {
+            if (rec.size > 0 && item.size > 0 && rec.size != item.size) return false
+            val itemSha = HashName.shaFromName(hiddenFileName(item))
+            if (itemSha != null && rec.sha256.isNotBlank() && !rec.sha256.equals(itemSha, ignoreCase = true)) {
+                return false
+            }
+            return true
+        }
 
         private fun cloudKey(label: String, name: String, size: Long): String = "n\u0001$label\u0001$name\u0001$size"
 

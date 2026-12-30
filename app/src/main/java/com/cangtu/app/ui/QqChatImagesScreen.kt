@@ -1351,13 +1351,25 @@ private fun QqChatDetailPage(
     var exportFile by remember(item.path) { mutableStateOf<File?>(null) }
     var exportMode by remember(item.path) { mutableStateOf<ObfuscateMode?>(null) }
     var actionBusy by remember(item.path) { mutableStateOf<String?>(null) }
-    var saved by remember(item.path) { mutableStateOf<Boolean?>(null) }
+    // 两个保存目的地分别检测：本地相册按哈希文件名查 MediaStore，隐私相册按原始内容 SHA-256 查隐藏库
+    var savedLocal by remember(item.path) { mutableStateOf<Boolean?>(null) }
+    var savedPrivacy by remember(item.path) { mutableStateOf<Boolean?>(null) }
     var confirmDelete by remember(item.path) { mutableStateOf(false) }
     var saveMenuExpanded by remember(item.path) { mutableStateOf(false) }
 
     val mode = state?.mode
     LaunchedEffect(item.path) {
-        saved = withContext(Dispatchers.IO) { QqChatManager.isSaved(context, item) }
+        savedLocal = withContext(Dispatchers.IO) { QqChatManager.isSaved(context, item) }
+    }
+    LaunchedEffect(item.path) {
+        savedPrivacy = withContext(Dispatchers.IO) {
+            val sha = loader.originalSha256(item)
+            if (sha == null) {
+                false
+            } else {
+                runCatching { vm.privacyAlbumHashes().contains(sha) }.getOrDefault(false)
+            }
+        }
     }
     // 模式切换后旧导出文件作废；处于混淆/解混淆模式时提前生成处理后的文件，供图片右下角保存图标使用
     LaunchedEffect(mode, state?.loading) {
@@ -1424,7 +1436,7 @@ private fun QqChatDetailPage(
     }
 
     fun saveOriginal() {
-        if (saved == true || actionBusy != null) return
+        if (savedLocal == true || actionBusy != null) return
         scope.launch {
             actionBusy = "正在保存…"
             val dir = File(context.cacheDir, "qq_chat_work").apply { mkdirs() }
@@ -1438,7 +1450,7 @@ private fun QqChatDetailPage(
             }
             if (withContext(Dispatchers.IO) { QqChatManager.isSaved(context, item) }) {
                 actionBusy = null
-                saved = true
+                savedLocal = true
                 onSaved(item)
                 runCatching { out.delete() }
                 Toast.makeText(context, "已保存过，无需重复保存", Toast.LENGTH_SHORT).show()
@@ -1449,7 +1461,7 @@ private fun QqChatDetailPage(
             actionBusy = null
             runCatching { out.delete() }
             if (ok) {
-                saved = true
+                savedLocal = true
                 onSaved(item)
                 Toast.makeText(context, "已保存到相册", Toast.LENGTH_SHORT).show()
             } else {
@@ -1460,7 +1472,7 @@ private fun QqChatDetailPage(
 
     /** 单张图片保存到隐私相册：导出临时文件后写入隐私相册「其它」分组 */
     fun saveToPrivacy() {
-        if (actionBusy != null) return
+        if (savedPrivacy == true || actionBusy != null) return
         scope.launch {
             actionBusy = "正在保存…"
             val dir = File(context.cacheDir, "qq_chat_work").apply { mkdirs() }
@@ -1479,9 +1491,13 @@ private fun QqChatDetailPage(
                 val fmt = withContext(Dispatchers.IO) { QqChatManager.probeImageFormat(out) }
                 QqChatManager.savedFileName(item, fmt.ext)
             }
-            vm.saveFilesToPrivacyAlbum(listOf(PrivacyImportFile(out, name, item.isVideo, displayName = item.name))) { _, _, msg ->
+            vm.saveFilesToPrivacyAlbum(listOf(PrivacyImportFile(out, name, item.isVideo, displayName = item.name))) { ok, _, msg ->
                 actionBusy = null
                 runCatching { out.delete() }
+                // 保存成功或提示已存在时标记为已保存（保存过程本身按内容哈希去重）
+                if (ok > 0 || msg.contains("已存在") || msg.contains("已在隐私相册")) {
+                    savedPrivacy = true
+                }
                 Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
             }
         }
@@ -1602,19 +1618,21 @@ private fun QqChatDetailPage(
                     Text("分享", style = MaterialTheme.typography.labelLarge)
                 }
                 Spacer(Modifier.weight(1f))
-                val alreadySaved = saved == true
-                // 与隐私相册云盘详情的「已下载」按钮一致：禁用态 TextButton 直接显示状态文字
+                val localSaved = savedLocal == true
+                val privacySaved = savedPrivacy == true
+                val allSaved = localSaved && privacySaved
+                // 两个目的地都保存过才整体禁用；否则仍可点开菜单保存到另一个目的地
                 Box {
                     TextButton(
                         onClick = { saveMenuExpanded = true },
-                        enabled = !alreadySaved && actionBusy == null && state != null && !state.loading,
+                        enabled = !allSaved && actionBusy == null && state != null && !state.loading,
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                         modifier = Modifier.height(36.dp),
                     ) {
                         Text(
                             when {
-                                alreadySaved -> "已保存"
                                 actionBusy == "正在保存…" -> "保存中…"
+                                localSaved || privacySaved -> "已保存"
                                 else -> "保存到"
                             },
                             style = MaterialTheme.typography.labelLarge,
@@ -1625,14 +1643,16 @@ private fun QqChatDetailPage(
                         onDismissRequest = { saveMenuExpanded = false },
                     ) {
                         CompactMenuItem(
-                            text = "本地相册",
+                            text = if (localSaved) "本地相册 √" else "本地相册",
+                            enabled = !localSaved,
                             onClick = {
                                 saveMenuExpanded = false
                                 saveOriginal()
                             },
                         )
                         CompactMenuItem(
-                            text = "隐私相册",
+                            text = if (privacySaved) "隐私相册 √" else "隐私相册",
+                            enabled = !privacySaved,
                             onClick = {
                                 saveMenuExpanded = false
                                 saveToPrivacy()

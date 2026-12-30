@@ -519,6 +519,31 @@ class QqChatImageLoader(context: Context, private val source: ChatImageSource) {
     }
     private val obfuscated = ConcurrentHashMap<String, Boolean>()
 
+    /** 原始文件内容 SHA-256 缓存（key 带路径/大小/修改时间）：隐私相册按内容哈希查重 */
+    private val originalShaCache = ConcurrentHashMap<String, String>()
+
+    private fun shaCacheKey(item: QqChatImage): String = "${item.path}#${item.modifiedMs}#${item.size}"
+
+    /** 把已复制到临时文件的原始内容哈希写入缓存；已缓存过则跳过 */
+    private fun cacheOriginalSha(item: QqChatImage, file: File) {
+        val key = shaCacheKey(item)
+        if (originalShaCache.containsKey(key)) return
+        runCatching { HashName.sha256File(file) }.getOrNull()?.let { originalShaCache[key] = it }
+    }
+
+    /** 计算聊天原始文件内容 SHA-256，用于判断该内容是否已保存进隐私相册 */
+    suspend fun originalSha256(item: QqChatImage): String? = withContext(Dispatchers.IO) {
+        originalShaCache[shaCacheKey(item)]?.let { return@withContext it }
+        val key = md5(item.path)
+        val tmp = File(workDir, key + "_sha")
+        if (!copySourceToWork(item, tmp)) return@withContext null
+        try {
+            runCatching { HashName.sha256File(tmp) }.getOrNull()?.also { originalShaCache[shaCacheKey(item)] = it }
+        } finally {
+            runCatching { tmp.delete() }
+        }
+    }
+
     /** 串行化 root 复制，避免同一时间并发请求多条 root 命令 */
     private val copyMutex = Mutex()
 
@@ -643,6 +668,7 @@ class QqChatImageLoader(context: Context, private val source: ChatImageSource) {
         val tmp = File(workDir, key + "_full")
         if (!copySourceToWork(item, tmp)) return@withContext null
         try {
+            cacheOriginalSha(item, tmp)
             val check = ImageObfuscator.detectObfuscated(tmp, restore = true)
             writeFlag(item.path, check.obfuscated)
             if (check.obfuscated) {
@@ -676,6 +702,7 @@ class QqChatImageLoader(context: Context, private val source: ChatImageSource) {
         val tmp = File(workDir, key + "_trans")
         if (!copySourceToWork(item, tmp)) return@withContext null
         try {
+            cacheOriginalSha(item, tmp)
             val bmp = if (decode == null) {
                 decodeScaled(tmp, FULL_MAX_SIDE)
             } else {
@@ -730,6 +757,7 @@ class QqChatImageLoader(context: Context, private val source: ChatImageSource) {
         val tmp = File(workDir, key + "_orig")
         if (!copySourceToWork(item, tmp)) return@withContext false
         try {
+            cacheOriginalSha(item, tmp)
             outFile.parentFile?.mkdirs()
             runCatching { tmp.copyTo(outFile, overwrite = true) }.isSuccess && outFile.length() > 0L
         } finally {

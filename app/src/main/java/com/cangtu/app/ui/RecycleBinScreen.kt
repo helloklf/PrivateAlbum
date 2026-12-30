@@ -20,16 +20,23 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
@@ -39,15 +46,21 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -62,6 +75,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -73,6 +87,9 @@ import coil.request.ImageRequest
 import com.cangtu.app.data.HiddenPhotoEntity
 import com.cangtu.app.data.TrashedPhoto
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 private val TrashSelectedSaver = listSaver<Set<String>, String>(
     // 选中上万项时不能塞进 saved instance state（会触发 TransactionTooLargeException 崩溃），超量时不恢复选中
@@ -124,17 +141,21 @@ fun RecycleBinScreen(vm: AlbumViewModel, onBack: () -> Unit) {
 
     var selectedKeys by rememberSaveable(stateSaver = TrashSelectedSaver) { mutableStateOf(emptySet<String>()) }
     val gridState = rememberLazyGridState()
-    // 列表刷新后去掉已经不存在的选中项
+    // 详情弹窗当前展示的条目 key；null 表示未打开
+    var detailKey by rememberSaveable { mutableStateOf<String?>(null) }
+    // 列表刷新后去掉已经不存在的选中项 / 关闭已失效的详情
     LaunchedEffect(entries) {
         if (selectedKeys.isNotEmpty()) {
             val alive = entries.map { it.key }.toSet()
             val filtered = selectedKeys.filter { it in alive }.toSet()
             if (filtered != selectedKeys) selectedKeys = filtered
         }
+        if (detailKey != null && entries.none { it.key == detailKey }) detailKey = null
     }
     var pendingAction by remember { mutableStateOf<TrashAction?>(null) }
     var nextSystemAction by remember { mutableStateOf<TrashAction?>(null) }
-    var showPurgeConfirm by remember { mutableStateOf(false) }
+    // 待确认彻底删除的条目（选中删除 / 详情删除 / 一键清空共用）
+    var purgeRequest by remember { mutableStateOf<List<TrashEntry>?>(null) }
 
     val confirmLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) { result ->
         val action = pendingAction
@@ -214,12 +235,12 @@ fun RecycleBinScreen(vm: AlbumViewModel, onBack: () -> Unit) {
         requestSystemAction(TrashAction(firstBatch, restore, rest, doneBefore = 0))
     }
 
-    fun startRestore() {
-        val selected = entries.filter { it.key in selectedKeys }
-        val hidden = selected.mapNotNull { (it as? TrashEntry.Hidden)?.item }
-        val sysIds = selected.mapNotNull { (it as? TrashEntry.System)?.photo?.mediaId }
+    fun startRestoreEntries(targets: List<TrashEntry>) {
+        if (targets.isEmpty()) return
+        val hidden = targets.mapNotNull { (it as? TrashEntry.Hidden)?.item }
+        val sysIds = targets.mapNotNull { (it as? TrashEntry.System)?.photo?.mediaId }
         if (hidden.isNotEmpty()) {
-            val hiddenKeys = selected.filterIsInstance<TrashEntry.Hidden>().map { it.key }.toSet()
+            val hiddenKeys = targets.filterIsInstance<TrashEntry.Hidden>().map { it.key }.toSet()
             selectedKeys = selectedKeys - hiddenKeys
             vm.restoreHiddenTrash(hidden.map { it.hiddenPath }) { n ->
                 if (n > 0) Toast.makeText(context, "已恢复 $n 张到隐私相册", Toast.LENGTH_SHORT).show()
@@ -228,12 +249,12 @@ fun RecycleBinScreen(vm: AlbumViewModel, onBack: () -> Unit) {
         startSystemAction(sysIds, restore = true)
     }
 
-    fun startPurge() {
-        val selected = entries.filter { it.key in selectedKeys }
-        val hidden = selected.mapNotNull { (it as? TrashEntry.Hidden)?.item }
-        val sysIds = selected.mapNotNull { (it as? TrashEntry.System)?.photo?.mediaId }
+    fun startPurgeEntries(targets: List<TrashEntry>) {
+        if (targets.isEmpty()) return
+        val hidden = targets.mapNotNull { (it as? TrashEntry.Hidden)?.item }
+        val sysIds = targets.mapNotNull { (it as? TrashEntry.System)?.photo?.mediaId }
         if (hidden.isNotEmpty()) {
-            val hiddenKeys = selected.filterIsInstance<TrashEntry.Hidden>().map { it.key }.toSet()
+            val hiddenKeys = targets.filterIsInstance<TrashEntry.Hidden>().map { it.key }.toSet()
             selectedKeys = selectedKeys - hiddenKeys
             vm.purgeHiddenTrash(hidden.map { it.hiddenPath }) { _, msg ->
                 if (msg.isNotBlank()) Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
@@ -242,9 +263,17 @@ fun RecycleBinScreen(vm: AlbumViewModel, onBack: () -> Unit) {
         startSystemAction(sysIds, restore = false)
     }
 
+    fun startRestore() {
+        startRestoreEntries(entries.filter { it.key in selectedKeys })
+    }
+
     // 选择状态下按返回 = 取消选择；否则退出回收站
     BackHandler {
-        if (selectedKeys.isNotEmpty()) selectedKeys = emptySet() else onBack()
+        when {
+            selectedKeys.isNotEmpty() -> selectedKeys = emptySet()
+            detailKey != null -> detailKey = null
+            else -> onBack()
+        }
     }
 
     Scaffold(
@@ -274,6 +303,23 @@ fun RecycleBinScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                         IconButton(onClick = { selectedKeys = emptySet() }) {
                             Icon(Icons.Filled.Close, contentDescription = "取消选择")
                         }
+                    } else if (entries.isNotEmpty()) {
+                        // 浏览态右上角一键清空整个回收站（包括系统回收站与隐私相册回收站）；
+                        // 按钮样式与首页右上角设置按钮一致：带背景的圆形图标按钮
+                        FilledTonalIconButton(
+                            onClick = { purgeRequest = entries },
+                            modifier = Modifier.padding(end = 4.dp).size(40.dp),
+                            colors = IconButtonDefaults.filledTonalIconButtonColors(
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                            ),
+                        ) {
+                            Icon(
+                                Icons.Filled.Delete,
+                                contentDescription = "一键清空",
+                                modifier = Modifier.size(20.dp),
+                            )
+                        }
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -294,7 +340,9 @@ fun RecycleBinScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                     TextButton(onClick = { startRestore() }, contentPadding = compact) {
                         Text("恢复", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
                     }
-                    TextButton(onClick = { showPurgeConfirm = true }, contentPadding = compact) {
+                    TextButton(onClick = {
+                        purgeRequest = entries.filter { it.key in selectedKeys }
+                    }, contentPadding = compact) {
                         Text("彻底删除", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.SemiBold)
                     }
                 }
@@ -326,21 +374,6 @@ fun RecycleBinScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                     }
                 }
             } else {
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 4.dp, bottom = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        if (selectedKeys.isNotEmpty()) {
-                            "已选 ${selectedKeys.size} 张 · 点按照片继续选择 · 横向滑动框选 / 取消"
-                        } else {
-                            "共 ${entries.size} 张 · 点按或横向滑动选择"
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.weight(1f),
-                    )
-                }
                 Box(Modifier.fillMaxSize()) {
                     LazyVerticalGrid(
                         columns = GridCells.Adaptive(minSize = 112.dp),
@@ -352,7 +385,6 @@ fun RecycleBinScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                                 currentKeys = entries.map { it.key },
                                 selected = selectedKeys,
                                 onSelectedChange = { selectedKeys = it },
-                                requireExistingSelection = false,
                             ),
                         contentPadding = PaddingValues(4.dp),
                         horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -360,14 +392,20 @@ fun RecycleBinScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                     ) {
                         items(entries, key = { it.key }) { entry ->
                             val selected = entry.key in selectedKeys
+                            val selectionMode = selectedKeys.isNotEmpty()
                             val onClick = {
-                                selectedKeys = if (selected) selectedKeys - entry.key else selectedKeys + entry.key
+                                if (selectionMode) {
+                                    selectedKeys = if (selected) selectedKeys - entry.key else selectedKeys + entry.key
+                                } else {
+                                    detailKey = entry.key
+                                }
                             }
                             val onLongClick = { selectedKeys = selectedKeys + entry.key }
                             when (entry) {
                                 is TrashEntry.System -> TrashCell(
                                     model = entry.photo.uri,
                                     label = entry.photo.displayName,
+                                    selectionMode = selectionMode,
                                     selected = selected,
                                     onClick = onClick,
                                     onLongClick = onLongClick,
@@ -375,6 +413,7 @@ fun RecycleBinScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                                 is TrashEntry.Hidden -> TrashCell(
                                     model = hiddenTrashPreviewFile(context, entry.item.mediaId),
                                     label = entry.item.displayName,
+                                    selectionMode = selectionMode,
                                     selected = selected,
                                     onClick = onClick,
                                     onLongClick = onLongClick,
@@ -388,19 +427,49 @@ fun RecycleBinScreen(vm: AlbumViewModel, onBack: () -> Unit) {
         }
     }
 
-    if (showPurgeConfirm && selectedKeys.isNotEmpty()) {
-        AlertDialog(
-            onDismissRequest = { showPurgeConfirm = false },
-            title = { Text("彻底删除 ${selectedKeys.size} 张照片？") },
-            text = { Text("这些照片将被永久删除，无法恢复。") },
-            confirmButton = {
-                TextButton(onClick = {
-                    showPurgeConfirm = false
-                    startPurge()
-                }) { Text("彻底删除", color = MaterialTheme.colorScheme.error) }
+    val detail = detailKey
+    if (detail != null && entries.isNotEmpty()) {
+        TrashDetailSheet(
+            entries = entries,
+            initialKey = detail,
+            onDismiss = { detailKey = null },
+            onRestore = { entry ->
+                detailKey = null
+                startRestoreEntries(listOf(entry))
             },
-            dismissButton = { TextButton(onClick = { showPurgeConfirm = false }) { Text("取消") } },
+            onPurge = { entry ->
+                detailKey = null
+                purgeRequest = listOf(entry)
+            },
         )
+    }
+
+    purgeRequest?.let { targets ->
+        if (targets.isNotEmpty()) {
+            val clearAll = selectedKeys.isEmpty() && targets.size == entries.size
+            AlertDialog(
+                onDismissRequest = { purgeRequest = null },
+                title = {
+                    Text(
+                        if (clearAll) "彻底清空回收站？"
+                        else "彻底删除 ${targets.size} 张照片？",
+                    )
+                },
+                text = {
+                    Text(
+                        if (clearAll) "回收站内 ${targets.size} 张照片将被永久删除，无法恢复。"
+                        else "这些照片将被永久删除，无法恢复。",
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        purgeRequest = null
+                        startPurgeEntries(targets)
+                    }) { Text("彻底删除", color = MaterialTheme.colorScheme.error) }
+                },
+                dismissButton = { TextButton(onClick = { purgeRequest = null }) { Text("取消") } },
+            )
+        }
     }
 }
 
@@ -409,12 +478,16 @@ fun RecycleBinScreen(vm: AlbumViewModel, onBack: () -> Unit) {
 private fun TrashCell(
     model: Any?,
     label: String,
+    selectionMode: Boolean,
     selected: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
 ) {
     val context = LocalContext.current
-    val scale by animateFloatAsState(targetValue = if (selected) 0.90f else 1f, label = "trashCellScale")
+    val scale by animateFloatAsState(
+        targetValue = if (selectionMode && selected) 0.90f else 1f,
+        label = "trashCellScale",
+    )
     Box(
         modifier = Modifier
             .aspectRatio(1f)
@@ -427,7 +500,7 @@ private fun TrashCell(
             contentScale = ContentScale.Crop,
             modifier = Modifier.fillMaxSize().scale(scale),
         )
-        if (selected) {
+        if (selectionMode && selected) {
             Box(Modifier.matchParentSize().background(Color.Black.copy(alpha = 0.22f)))
             Box(
                 Modifier
@@ -435,24 +508,233 @@ private fun TrashCell(
                     .border(3.dp, MaterialTheme.colorScheme.primary),
             )
         }
+        if (selectionMode) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(6.dp)
+                    .size(24.dp)
+                    .clip(CircleShape)
+                    .background(if (selected) MaterialTheme.colorScheme.primary else Color.Black.copy(alpha = 0.30f))
+                    .border(1.5.dp, Color.White, CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (selected) {
+                    Icon(
+                        Icons.Filled.Check,
+                        contentDescription = "已选中",
+                        tint = MaterialTheme.colorScheme.onPrimary,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** 回收站详情弹窗：左右滑动浏览各条目，展示图片与来源/大小/时间等信息，可直接恢复或彻底删除 */
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
+@Composable
+private fun TrashDetailSheet(
+    entries: List<TrashEntry>,
+    initialKey: String,
+    onDismiss: () -> Unit,
+    onRestore: (TrashEntry) -> Unit,
+    onPurge: (TrashEntry) -> Unit,
+) {
+    if (entries.isEmpty()) return
+    val configuration = LocalConfiguration.current
+    val isLandscape = configuration.screenWidthDp > configuration.screenHeightDp
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val startIndex = remember { entries.indexOfFirst { it.key == initialKey }.coerceAtLeast(0) }
+    val pagerState = rememberPagerState(initialPage = startIndex) { entries.size }
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        sheetMaxWidth = configuration.screenWidthDp.dp,
+    ) {
         Box(
             modifier = Modifier
-                .align(Alignment.TopEnd)
-                .padding(6.dp)
-                .size(24.dp)
-                .clip(CircleShape)
-                .background(if (selected) MaterialTheme.colorScheme.primary else Color.Black.copy(alpha = 0.30f))
-                .border(1.5.dp, Color.White, CircleShape),
-            contentAlignment = Alignment.Center,
+                .fillMaxWidth()
+                .fillMaxHeight(0.90f),
         ) {
-            if (selected) {
-                Icon(
-                    Icons.Filled.Check,
-                    contentDescription = "已选中",
-                    tint = MaterialTheme.colorScheme.onPrimary,
-                    modifier = Modifier.size(16.dp),
+            HorizontalPager(
+                state = pagerState,
+                modifier = Modifier.fillMaxSize(),
+                pageSpacing = 16.dp,
+            ) { page ->
+                val entry = entries.getOrNull(page) ?: return@HorizontalPager
+                TrashDetailPage(
+                    entry = entry,
+                    isLandscape = isLandscape,
+                    onRestore = { onRestore(entry) },
+                    onPurge = { onPurge(entry) },
+                )
+            }
+            if (entries.size > 1) {
+                Text(
+                    "${pagerState.currentPage + 1} / ${entries.size}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(end = 20.dp, top = 2.dp),
                 )
             }
         }
     }
 }
+
+@Composable
+private fun TrashDetailPage(
+    entry: TrashEntry,
+    isLandscape: Boolean,
+    onRestore: () -> Unit,
+    onPurge: () -> Unit,
+) {
+    val context = LocalContext.current
+    val model: Any? = when (entry) {
+        is TrashEntry.System -> entry.photo.uri
+        is TrashEntry.Hidden -> hiddenTrashPreviewFile(context, entry.item.mediaId)
+    }
+    val name = when (entry) {
+        is TrashEntry.System -> entry.photo.displayName
+        is TrashEntry.Hidden -> entry.item.displayName
+    }
+    val imageContent: @Composable (Modifier) -> Unit = { modifier ->
+        Box(
+            modifier = modifier
+                .clip(RoundedCornerShape(14.dp))
+                .background(MaterialTheme.colorScheme.surfaceVariant),
+            contentAlignment = Alignment.Center,
+        ) {
+            AsyncImage(
+                model = ImageRequest.Builder(context).data(model).crossfade(true).build(),
+                contentDescription = name,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+    }
+    val infoContent: @Composable () -> Unit = {
+        Column {
+            Text(
+                name,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(6.dp))
+            when (entry) {
+                is TrashEntry.System -> {
+                    val p = entry.photo
+                    TrashInfoLine("来源", "系统回收站")
+                    if (p.width > 0 && p.height > 0) TrashInfoLine("尺寸", "${p.width} × ${p.height}")
+                    TrashInfoLine("大小", formatTrashSize(p.size))
+                    TrashInfoLine("修改时间", formatTrashDate(p.dateModified))
+                    p.originalPath?.let { TrashInfoLine("原路径", it) }
+                }
+                is TrashEntry.Hidden -> {
+                    val h = entry.item
+                    TrashInfoLine("来源", "隐私相册回收站")
+                    TrashInfoLine("分组", h.photoCategory.label)
+                    TrashInfoLine("大小", formatTrashSize(h.size))
+                    TrashInfoLine(
+                        "移入回收站",
+                        formatTrashDate(if (h.trashedAt > 0) h.trashedAt else h.hiddenAt),
+                    )
+                    TrashInfoLine("位置", h.hiddenPath)
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                FilledTonalButton(
+                    onClick = onRestore,
+                    modifier = Modifier.weight(1f).height(40.dp),
+                ) {
+                    Text("恢复", style = MaterialTheme.typography.labelLarge)
+                }
+                OutlinedButton(
+                    onClick = onPurge,
+                    modifier = Modifier.weight(1f).height(40.dp),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                ) {
+                    Text("彻底删除", style = MaterialTheme.typography.labelLarge)
+                }
+            }
+        }
+    }
+    if (isLandscape) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 12.dp),
+        ) {
+            imageContent(
+                Modifier
+                    .weight(1.15f)
+                    .fillMaxHeight()
+                    .padding(bottom = 6.dp),
+            )
+            Spacer(Modifier.width(16.dp))
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .verticalScroll(rememberScrollState()),
+            ) {
+                infoContent()
+            }
+        }
+    } else {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 20.dp),
+        ) {
+            imageContent(
+                Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .padding(bottom = 12.dp),
+            )
+            infoContent()
+        }
+    }
+}
+
+@Composable
+private fun TrashInfoLine(label: String, value: String) {
+    Row(modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
+        Text(
+            "$label：",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        Text(
+            value,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 3,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+    }
+}
+
+private fun formatTrashSize(bytes: Long): String = when {
+    bytes >= 1024L * 1024L -> String.format(Locale.ROOT, "%.2f MB", bytes / (1024.0 * 1024.0))
+    bytes >= 1024L -> String.format(Locale.ROOT, "%.1f KB", bytes / 1024.0)
+    bytes > 0 -> "$bytes B"
+    else -> "未知"
+}
+
+private fun formatTrashDate(millis: Long): String =
+    if (millis <= 0) "未知" else SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(millis))
