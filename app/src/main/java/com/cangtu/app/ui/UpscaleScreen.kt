@@ -370,7 +370,7 @@ private fun SettingsContent(
         ScaleOption(
             title = "动漫专用",
             desc = if (AppFeatures.hasCpuSuperResolution) {
-                "Real-ESRGAN animevideov3，线条更干净，适合动漫/插画"
+                "Real-ESRGAN animevideov3 + 20% 原图细节，线条柔和并保留瞳色/纹理"
             } else {
                 "Real-ESRGAN animevideov3，需要安装「超分增强」CPU 插件"
             },

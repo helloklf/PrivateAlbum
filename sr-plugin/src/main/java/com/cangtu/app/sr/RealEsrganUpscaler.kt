@@ -19,7 +19,8 @@ import kotlin.math.min
  * 超分实现：CPU 上支持三个 ONNX 模型（均为 SRVGGNetCompact，输入 [1,3,H,W] float32 0..1，输出 [1,3,4H,4W]）：
  * - 标准降噪：Real-ESRGAN general-x4v3（约 4.9MB，BSD-3-Clause）
  * - 弱降噪：general-x4v3-dn50（约 4.9MB，BSD-3-Clause）
- * - 动漫专用：realesr-animevideov3（约 2.5MB，BSD-3-Clause，来自官方 v0.2.5.0 权重的动态输入 ONNX 导出）
+ * - 动漫专用：realesr-animevideov3（约 2.5MB，BSD-3-Clause，来自官方 v0.2.5.0 权重的动态输入 ONNX 导出），
+ *   输出后按 80% AI + 20% 原图（双线性放大）混合，保留瞳孔渐变/衣褶等原图细节，减弱“过度干净”的扁平感
  *
  * 大图按 256×256 分块（带 16px 重叠）逐块推理后拼回输出位图，控制单次推理的内存占用；
  * 请求 2× 时把 4× 输出按 2×2 均值缩小后再写入，避免生成整张 4× 中间图导致内存爆炸。
@@ -69,6 +70,7 @@ class RealEsrganUpscaler(private val context: Context) : ImageTool {
         val session = loaded.session
         val inputName = loaded.inputName
         val outputName = loaded.outputName
+        val isAnime = denoiseMode == ImageTool.DENOISE_ANIME
         val src = decode(inputUri) ?: throw IllegalArgumentException("无法解码图片")
         try {
             val w = src.width
@@ -79,6 +81,8 @@ class RealEsrganUpscaler(private val context: Context) : ImageTool {
                 "图片过大：输出 ${outW}×${outH} 超出上限（约 ${MAX_OUTPUT_PIXELS / 1_000_000} 百万像素）"
             }
             val out = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+            // 动漫专用模式额外准备一份原图放大画面，用于 20% 细节叠加
+            val origOverlay = if (isAnime) Bitmap.createScaledBitmap(src, outW, outH, true) else null
             try {
                 val cols = (w + TILE - 1) / TILE
                 val rows = (h + TILE - 1) / TILE
@@ -157,6 +161,24 @@ class RealEsrganUpscaler(private val context: Context) : ImageTool {
                         val offY = (cy - ry) * scale
                         val cropW = cw * scale
                         val cropH = ch * scale
+                        if (origOverlay != null) {
+                            // 动漫专用：核心区域按 80% AI + 20% 原图混合（4:1 整数加权）
+                            val origPixels = IntArray(cropW * cropH)
+                            origOverlay.getPixels(origPixels, 0, cropW, cx * scale, cy * scale, cropW, cropH)
+                            var oi = 0
+                            for (yy in 0 until cropH) {
+                                var pi = (offY + yy) * sW + offX
+                                for (xx in 0 until cropW) {
+                                    val a = outPixels[pi]
+                                    val b = origPixels[oi++]
+                                    val r = (((a shr 16) and 0xFF) * 4 + ((b shr 16) and 0xFF) + 2) / 5
+                                    val g = (((a shr 8) and 0xFF) * 4 + ((b shr 8) and 0xFF) + 2) / 5
+                                    val bl = ((a and 0xFF) * 4 + (b and 0xFF) + 2) / 5
+                                    outPixels[pi] = (0xFF shl 24) or (r shl 16) or (g shl 8) or bl
+                                    pi++
+                                }
+                            }
+                        }
                         out.setPixels(
                             outPixels,
                             offY * sW + offX,
@@ -178,6 +200,7 @@ class RealEsrganUpscaler(private val context: Context) : ImageTool {
                 }
                 return ImageToolResult(outputPath, outW, outH)
             } finally {
+                origOverlay?.recycle()
                 out.recycle()
             }
         } finally {
