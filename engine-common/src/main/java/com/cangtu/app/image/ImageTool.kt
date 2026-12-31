@@ -14,7 +14,7 @@ interface ImageTool : AutoCloseable {
      * @param outputPath 输出 JPEG 文件路径（由插件写入）
      * @param onProgress 进度回调 0..1（在调用线程上回调）
      * @param isCancelled 取消检查回调；返回 true 时应尽快中止并抛出 CancellationException
-     * @param denoiseMode 降噪模式：标准 / 弱降噪（见 [DENOISE_STANDARD]、[DENOISE_WEAK]）
+     * @param denoiseMode 超分模型：标准降噪 / 弱降噪 / 动漫专用（见 [DENOISE_STANDARD]、[DENOISE_WEAK]、[DENOISE_ANIME]）
      * @return 输出图片路径与尺寸
      */
     fun upscale(
@@ -31,6 +31,8 @@ interface ImageTool : AutoCloseable {
         const val DENOISE_STANDARD = "standard"
         /** 弱降噪（general-x4v3-dn50 预混合模型，保留更多纹理细节、去噪更轻） */
         const val DENOISE_WEAK = "weak"
+        /** 动漫专用（realesr-animevideov3，线条更干净，仅 CPU 超分插件支持） */
+        const val DENOISE_ANIME = "anime"
     }
 }
 

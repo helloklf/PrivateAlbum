@@ -222,7 +222,7 @@ private fun PluginRow(
 private fun pluginDescription(kind: PluginKind): String = when (kind) {
     PluginKind.RUNTIME -> "ONNX Runtime 推理运行时（约 28MB），识别引擎、超分与去水印共用"
     PluginKind.ENGINE -> "离线图片分类与识别（约 74MB），提供智能分组、找相似、证件/截图识别"
-    PluginKind.SR -> "Real-ESRGAN 超分模型（约 12MB），图片详情可 2×/4× 放大"
+    PluginKind.SR -> "Real-ESRGAN 超分模型（约 14MB），通用/弱降噪/动漫专用，图片详情可 2×/4× 放大"
     PluginKind.SR_NPU -> "骁龙 Hexagon NPU 超分（约 80MB，标准降噪模型，单次最高 2.16 亿像素）；仅骁龙 8 系"
     PluginKind.WM -> "LaMa 智能去水印（约 64MB），自动识别右下角水印或手动框选区域"
 }

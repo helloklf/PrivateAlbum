@@ -52,6 +52,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.cangtu.app.AppFeatures
+import com.cangtu.app.data.PhotoCategory
 import com.cangtu.app.data.PhotoEntity
 import com.cangtu.app.image.ImageTool
 import kotlinx.coroutines.launch
@@ -109,7 +110,15 @@ fun UpscaleScreen(
     var stage by remember { mutableStateOf(SrStage.SETTINGS) }
     var scale by remember { mutableStateOf(2) }
     var denoiseMode by remember {
-        mutableStateOf(if (AppFeatures.hasFastSuperResolution) ImageTool.DENOISE_STANDARD else ImageTool.DENOISE_WEAK)
+        // 动漫分类照片默认选动漫专用模型（需 CPU 超分插件）；否则有 NPU 默认标准降噪，没有则弱降噪
+        val animeDefault = photo.category == PhotoCategory.ANIME.key && AppFeatures.hasCpuSuperResolution
+        mutableStateOf(
+            when {
+                animeDefault -> ImageTool.DENOISE_ANIME
+                AppFeatures.hasFastSuperResolution -> ImageTool.DENOISE_STANDARD
+                else -> ImageTool.DENOISE_WEAK
+            }
+        )
     }
     var progress by remember { mutableStateOf(0f) }
     var result by remember { mutableStateOf<UpscaleResult?>(null) }
@@ -339,10 +348,10 @@ private fun SettingsContent(
             onClick = { onSelectScale(4) },
         )
         Spacer(Modifier.height(2.dp))
-        Text("降噪模式", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
+        Text("超分模型", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
         ScaleOption(
             title = "标准降噪",
-            desc = "Real-ESRGAN general-x4v3，去噪更充分、画面更干净",
+            desc = "Real-ESRGAN general-x4v3，适合真实照片，去噪更充分",
             selected = denoiseMode == ImageTool.DENOISE_STANDARD,
             enabled = true,
             onClick = { onSelectDenoise(ImageTool.DENOISE_STANDARD) },
@@ -358,12 +367,23 @@ private fun SettingsContent(
             enabled = AppFeatures.hasCpuSuperResolution,
             onClick = { onSelectDenoise(ImageTool.DENOISE_WEAK) },
         )
+        ScaleOption(
+            title = "动漫专用",
+            desc = if (AppFeatures.hasCpuSuperResolution) {
+                "Real-ESRGAN animevideov3，线条更干净，适合动漫/插画"
+            } else {
+                "Real-ESRGAN animevideov3，需要安装「超分增强」CPU 插件"
+            },
+            selected = denoiseMode == ImageTool.DENOISE_ANIME,
+            enabled = AppFeatures.hasCpuSuperResolution,
+            onClick = { onSelectDenoise(ImageTool.DENOISE_ANIME) },
+        )
         if (AppFeatures.hasFastSuperResolution) {
             Text(
                 if (AppFeatures.hasCpuSuperResolution) {
-                    "已安装骁龙 NPU 超分加速：标准降噪走 Hexagon NPU 快速通道；弱降噪由 CPU 插件处理。"
+                    "已安装骁龙 NPU 超分加速：标准降噪走 Hexagon NPU 快速通道；弱降噪与动漫专用由 CPU 插件处理。"
                 } else {
-                    "已安装骁龙 NPU 超分加速：标准降噪走 Hexagon NPU 快速通道；未安装 CPU 超分插件，弱降噪不可用。"
+                    "已安装骁龙 NPU 超分加速：标准降噪走 Hexagon NPU 快速通道；未安装 CPU 超分插件，弱降噪与动漫专用不可用。"
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.primary,
@@ -371,9 +391,9 @@ private fun SettingsContent(
         }
         Text(
             if (maxOutputPixels == SR_NPU_MAX_OUTPUT_PIXELS) {
-                "使用 Real-ESRGAN 通用超分模型在本地处理，原图不会被修改；当前标准降噪走 Hexagon NPU 加速，单次输出上限约 2.16 亿像素（最长边不超过 $SR_MAX_OUTPUT_SIDE），耗时取决于图片大小与设备性能。"
+                "使用 Real-ESRGAN 超分模型在本地处理，原图不会被修改；当前标准降噪走 Hexagon NPU 加速，单次输出上限约 2.16 亿像素（最长边不超过 $SR_MAX_OUTPUT_SIDE），耗时取决于图片大小与设备性能。"
             } else {
-                "使用 Real-ESRGAN 通用超分模型在本地处理，原图不会被修改；当前走 CPU 处理，单次输出上限约 ${maxOutputPixels / 1_000_000} 百万像素，耗时取决于图片大小与设备性能。"
+                "使用 Real-ESRGAN 超分模型在本地处理，原图不会被修改；当前走 CPU 处理，单次输出上限约 1600 万像素，耗时取决于图片大小与设备性能。"
             },
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,

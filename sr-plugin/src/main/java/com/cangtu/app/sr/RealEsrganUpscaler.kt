@@ -16,8 +16,10 @@ import java.util.concurrent.CancellationException
 import kotlin.math.min
 
 /**
- * 超分实现：Real-ESRGAN general-x4v3（SRVGGNetCompact，约 4.9MB，BSD-3-Clause），
- * 模型输入 [1,3,H,W] float32（0..1），输出 [1,3,4H,4W]。
+ * 超分实现：CPU 上支持三个 ONNX 模型（均为 SRVGGNetCompact，输入 [1,3,H,W] float32 0..1，输出 [1,3,4H,4W]）：
+ * - 标准降噪：Real-ESRGAN general-x4v3（约 4.9MB，BSD-3-Clause）
+ * - 弱降噪：general-x4v3-dn50（约 4.9MB，BSD-3-Clause）
+ * - 动漫专用：realesr-animevideov3（约 2.5MB，BSD-3-Clause，来自官方 v0.2.5.0 权重的动态输入 ONNX 导出）
  *
  * 大图按 256×256 分块（带 16px 重叠）逐块推理后拼回输出位图，控制单次推理的内存占用；
  * 请求 2× 时把 4× 输出按 2×2 均值缩小后再写入，避免生成整张 4× 中间图导致内存爆炸。
@@ -31,11 +33,19 @@ class RealEsrganUpscaler(private val context: Context) : ImageTool {
 
     private class LoadedSession(val session: OrtSession, val inputName: String, val outputName: String)
 
-    /** 按降噪模式懒加载对应模型（标准 / 弱降噪 dn50），避免同时常驻两份会话占内存 */
+    /** 按模型模式懒加载对应会话（标准 / 弱降噪 dn50 / 动漫专用），同一进程内复用 */
     private fun loadedSession(denoiseMode: String): LoadedSession = synchronized(sessionLock) {
-        val key = if (denoiseMode == ImageTool.DENOISE_WEAK) ImageTool.DENOISE_WEAK else ImageTool.DENOISE_STANDARD
+        val key = when (denoiseMode) {
+            ImageTool.DENOISE_WEAK -> ImageTool.DENOISE_WEAK
+            ImageTool.DENOISE_ANIME -> ImageTool.DENOISE_ANIME
+            else -> ImageTool.DENOISE_STANDARD
+        }
         sessionCache[key]?.let { return it }
-        val asset = if (key == ImageTool.DENOISE_WEAK) MODEL_ASSET_WEAK else MODEL_ASSET
+        val asset = when (key) {
+            ImageTool.DENOISE_WEAK -> MODEL_ASSET_WEAK
+            ImageTool.DENOISE_ANIME -> MODEL_ASSET_ANIME
+            else -> MODEL_ASSET
+        }
         val bytes = context.assets.open(asset).use { it.readBytes() }
         val options = OrtSession.SessionOptions().apply {
             // 超分是纯计算密集任务，给到 4 线程（但不抢满所有核）
@@ -208,6 +218,7 @@ class RealEsrganUpscaler(private val context: Context) : ImageTool {
     companion object {
         private const val MODEL_ASSET = "models/realesr-general-x4v3.onnx"
         private const val MODEL_ASSET_WEAK = "models/realesr-general-x4v3-dn50.onnx"
+        private const val MODEL_ASSET_ANIME = "models/realesr-animevideov3.onnx"
         private const val TILE = 256
         private const val PAD = 16
         private const val MAX_INPUT_SIDE = 4096
