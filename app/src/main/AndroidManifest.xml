@@ -35,6 +35,13 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.CangTu">
         <!-- 旋转/窗口尺寸变化不重建 Activity：超分、去水印等耗时处理中旋转屏幕时保持处理状态与进度不丢失 -->
+        <!-- 超分 NPU 加速插件（QNN）需要访问高通 DSP RPC 厂商库 -->
+        <uses-native-library
+            android:name="libcdsprpc.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libadsprpc.so"
+            android:required="false" />
         <activity
             android:name=".MainActivity"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"

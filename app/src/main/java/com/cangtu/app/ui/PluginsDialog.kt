@@ -76,6 +76,7 @@ fun PluginsDialog(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
             for (kind in PluginKind.entries) {
+                if (!kind.supportedOnThisDevice) continue
                 PluginRow(
                     kind = kind,
                     state = states[kind] ?: PluginState(),
@@ -105,6 +106,7 @@ fun PluginsDialog(
                         PluginKind.RUNTIME -> "运行时插件是识别引擎和超分共用的推理组件，移除后它们也会被一并移除（已有分析结果会保留）。"
                         PluginKind.ENGINE -> "移除后回到轻量扫描模式，已有分析结果会保留；重新安装后可恢复智能分组和找相似功能。"
                         PluginKind.SR -> "移除后图片详情不再显示超分入口，已有的超分结果图片不受影响。"
+                        PluginKind.SR_NPU -> "移除后标准降噪超分将回退 CPU 处理，弱降噪不受影响；已生成的超分结果图片不受影响。"
                         PluginKind.WM -> "移除后图片详情不再显示去水印入口，已有的处理结果图片不受影响。"
                     },
                 )
@@ -221,6 +223,7 @@ private fun pluginDescription(kind: PluginKind): String = when (kind) {
     PluginKind.RUNTIME -> "ONNX Runtime 推理运行时（约 28MB），识别引擎、超分与去水印共用"
     PluginKind.ENGINE -> "离线图片分类与识别（约 74MB），提供智能分组、找相似、证件/截图识别"
     PluginKind.SR -> "Real-ESRGAN 超分模型（约 12MB），图片详情可 2×/4× 放大"
+    PluginKind.SR_NPU -> "骁龙 Hexagon NPU 超分（约 80MB，标准降噪模型，可独立使用）；仅高通机型"
     PluginKind.WM -> "LaMa 智能去水印（约 64MB），自动识别右下角水印或手动框选区域"
 }
 

@@ -14,8 +14,8 @@ android {
         // 只支持 Android 11（API 30）及以上，系统回收站、分区存储等能力可直接使用
         minSdk = 30
         targetSdk = 35
-        versionCode = 19
-        versionName = "1.9.0"
+        versionCode = 20
+        versionName = "1.10.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -55,7 +55,7 @@ android {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
     }
-    // 输出文件名带上版本名，如 cangtu-1.9.0-release.apk
+    // 输出文件名带上版本名，如 cangtu-1.10.0-release.apk
     @Suppress("DEPRECATION")
     applicationVariants.all {
         val version = versionName

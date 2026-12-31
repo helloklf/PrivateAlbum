@@ -14,11 +14,19 @@ object AppFeatures {
     var hasRecognitionEngine: Boolean by mutableStateOf(false)
         internal set
 
-    /** 是否可用超分增强（超分插件已安装并成功加载）；由 PluginManager 更新 */
+    /** 是否可用超分（CPU 超分插件或骁龙 NPU 超分插件任一已安装并成功加载）；由 PluginManager 更新 */
     var hasSuperResolution: Boolean by mutableStateOf(false)
+        internal set
+
+    /** 是否可用 CPU 超分插件（弱降噪依赖它）；由 PluginManager 更新 */
+    var hasCpuSuperResolution: Boolean by mutableStateOf(false)
         internal set
 
     /** 是否可用去水印（去水印插件已安装并成功加载）；由 PluginManager 更新 */
     var hasWatermarkRemoval: Boolean by mutableStateOf(false)
+        internal set
+
+    /** 是否可用骁龙 NPU 超分加速（QNN 加速插件已安装并成功加载）；由 PluginManager 更新 */
+    var hasFastSuperResolution: Boolean by mutableStateOf(false)
         internal set
 }

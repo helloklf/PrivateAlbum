@@ -51,6 +51,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import com.cangtu.app.AppFeatures
 import com.cangtu.app.data.PhotoEntity
 import com.cangtu.app.image.ImageTool
 import kotlinx.coroutines.launch
@@ -90,7 +91,9 @@ fun UpscaleScreen(
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
     var stage by remember { mutableStateOf(SrStage.SETTINGS) }
     var scale by remember { mutableStateOf(2) }
-    var denoiseMode by remember { mutableStateOf(ImageTool.DENOISE_WEAK) }
+    var denoiseMode by remember {
+        mutableStateOf(if (AppFeatures.hasFastSuperResolution) ImageTool.DENOISE_STANDARD else ImageTool.DENOISE_WEAK)
+    }
     var progress by remember { mutableStateOf(0f) }
     var result by remember { mutableStateOf<UpscaleResult?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -320,11 +323,26 @@ private fun SettingsContent(
         )
         ScaleOption(
             title = "弱降噪",
-            desc = "general-x4v3-dn50，去噪更轻、保留更多纹理与细节",
+            desc = if (AppFeatures.hasCpuSuperResolution) {
+                "general-x4v3-dn50，去噪更轻、保留更多纹理与细节"
+            } else {
+                "general-x4v3-dn50，需要安装「超分增强」CPU 插件"
+            },
             selected = denoiseMode == ImageTool.DENOISE_WEAK,
-            enabled = true,
+            enabled = AppFeatures.hasCpuSuperResolution,
             onClick = { onSelectDenoise(ImageTool.DENOISE_WEAK) },
         )
+        if (AppFeatures.hasFastSuperResolution) {
+            Text(
+                if (AppFeatures.hasCpuSuperResolution) {
+                    "已安装骁龙 NPU 超分加速：标准降噪走 Hexagon NPU 快速通道；弱降噪由 CPU 插件处理。"
+                } else {
+                    "已安装骁龙 NPU 超分加速：标准降噪走 Hexagon NPU 快速通道；未安装 CPU 超分插件，弱降噪不可用。"
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.primary,
+            )
+        }
         Text(
             "使用 Real-ESRGAN 通用超分模型在本地处理，原图不会被修改；单次输出上限约 1600 万像素，耗时取决于图片大小与设备性能。",
             style = MaterialTheme.typography.bodySmall,

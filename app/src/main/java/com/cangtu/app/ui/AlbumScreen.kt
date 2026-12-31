@@ -2672,6 +2672,7 @@ private fun pluginMenuSummary(states: Map<PluginKind, PluginState>): String {
     }
     val engine = states[PluginKind.ENGINE] ?: PluginState()
     val sr = states[PluginKind.SR] ?: PluginState()
+    val srNpu = states[PluginKind.SR_NPU] ?: PluginState()
     val engineText = when {
         engine.active -> "识别 v${engine.installedVersion.orEmpty()}"
         engine.installedVersion != null -> "识别加载失败"
@@ -2682,5 +2683,10 @@ private fun pluginMenuSummary(states: Map<PluginKind, PluginState>): String {
         sr.installedVersion != null -> "超分加载失败"
         else -> "超分未安装"
     }
-    return "$engineText · $srText"
+    val npuText = when {
+        srNpu.active -> " · NPU v${srNpu.installedVersion.orEmpty()}"
+        srNpu.installedVersion != null -> " · NPU 加载失败"
+        else -> ""
+    }
+    return "$engineText · $srText$npuText"
 }

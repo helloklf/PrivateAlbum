@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- 骁龙超分 NPU 加速插件只作为 zip 容器被宿主进程内加载，testOnly 让系统安装器拒绝直接安装 -->
+    <application
+        android:label="藏图超分 NPU 加速插件"
+        android:testOnly="true"
+        android:extractNativeLibs="true">
+        <meta-data
+            android:name="com.cangtu.plugin.api"
+            android:value="${pluginApi}" />
+    </application>
+
+</manifest>

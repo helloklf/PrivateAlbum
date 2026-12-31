@@ -2,11 +2,13 @@ package com.cangtu.app.engine
 
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.content.pm.SigningInfo
 import android.content.res.AssetManager
 import android.net.Uri
+import android.os.Build
 import android.os.SystemClock
 import android.util.Log
 import com.cangtu.app.AppFeatures
@@ -59,7 +61,22 @@ enum class PluginKind(
     RUNTIME("runtime", "插件运行时", "cangtu-runtime", "com.cangtu.app.runtimepack", 1, null),
     ENGINE("engine", "识别引擎", "cangtu-engine", "com.cangtu.app.enginepack", 1, "com.cangtu.app.analysis.EngineProvider"),
     SR("sr", "超分增强", "cangtu-sr", "com.cangtu.app.srpack", 1, "com.cangtu.app.sr.SrProvider"),
-    WM("wm", "去水印", "cangtu-wm", "com.cangtu.app.wmpack", 1, "com.cangtu.app.wm.WmProvider"),
+    SR_NPU("sr_npu", "超分 NPU 加速", "cangtu-sr-qnn", "com.cangtu.app.srqnnpack", 1, "com.cangtu.app.srqnn.QnnSrProvider"),
+    WM("wm", "去水印", "cangtu-wm", "com.cangtu.app.wmpack", 1, "com.cangtu.app.wm.WmProvider");
+
+    /** 该插件是否适用于当前设备（骁龙 NPU 加速插件仅高通机型显示） */
+    val supportedOnThisDevice: Boolean
+        get() = this != SR_NPU || isQualcommDevice()
+
+    companion object {
+        fun isQualcommDevice(): Boolean {
+            val soc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MANUFACTURER.orEmpty() else ""
+            val hw = Build.HARDWARE.orEmpty()
+            return soc.contains("qti", ignoreCase = true) ||
+                soc.contains("qualcomm", ignoreCase = true) ||
+                hw.contains("qcom", ignoreCase = true)
+        }
+    }
 }
 
 /** 单个插件的安装/加载状态（界面用） */
@@ -127,6 +144,10 @@ class PluginManager(context: Context) {
     @Volatile
     private var activeImageTool: ImageTool? = null
 
+    /** 骁龙 NPU 超分加速工具（QNN 插件，仅标准降噪模型；未安装时为 null） */
+    @Volatile
+    private var activeFastSrTool: ImageTool? = null
+
     /** 识别引擎插件的 ClassLoader：去水印插件借它复用 ML Kit OCR 做水印自动识别（未安装引擎时为空） */
     @Volatile
     private var engineLoader: DexClassLoader? = null
@@ -142,6 +163,9 @@ class PluginManager(context: Context) {
 
     /** 当前生效的图像处理工具（超分插件未安装/加载失败时为 null） */
     fun imageTool(): ImageTool? = activeImageTool
+
+    /** 当前生效的骁龙 NPU 超分加速工具（NPU 插件未安装/加载失败时为 null） */
+    fun fastSrTool(): ImageTool? = activeFastSrTool
 
     /** 当前生效的去水印工具（去水印插件未安装/加载失败时为 null） */
     fun watermarkTool(): WatermarkTool? = activeWatermarkTool
@@ -228,7 +252,9 @@ class PluginManager(context: Context) {
     private suspend fun syncFeatures() {
         withContext(Dispatchers.Main.immediate) {
             AppFeatures.hasRecognitionEngine = activeEngine !is NoopRecognitionEngine
-            AppFeatures.hasSuperResolution = activeImageTool != null
+            AppFeatures.hasSuperResolution = activeImageTool != null || activeFastSrTool != null
+            AppFeatures.hasCpuSuperResolution = activeImageTool != null
+            AppFeatures.hasFastSuperResolution = activeFastSrTool != null
             AppFeatures.hasWatermarkRemoval = activeWatermarkTool != null
         }
     }
@@ -403,6 +429,11 @@ class PluginManager(context: Context) {
                 activeImageTool = null
                 if (old != null) runCatching { old.close() }
             }
+            PluginKind.SR_NPU -> {
+                val old = activeFastSrTool
+                activeFastSrTool = null
+                if (old != null) runCatching { old.close() }
+            }
             PluginKind.WM -> {
                 val old = activeWatermarkTool
                 activeWatermarkTool = null
@@ -465,7 +496,9 @@ class PluginManager(context: Context) {
                 // 先更新状态再刷新 AppFeatures，让界面组合时读到一致的状态
                 withContext(Dispatchers.Main.immediate) {
                     AppFeatures.hasRecognitionEngine = activeEngine !is NoopRecognitionEngine
-                    AppFeatures.hasSuperResolution = activeImageTool != null
+                    AppFeatures.hasSuperResolution = activeImageTool != null || activeFastSrTool != null
+                    AppFeatures.hasCpuSuperResolution = activeImageTool != null
+                    AppFeatures.hasFastSuperResolution = activeFastSrTool != null
                     AppFeatures.hasWatermarkRemoval = activeWatermarkTool != null
                 }
                 true
@@ -594,6 +627,25 @@ class PluginManager(context: Context) {
                 activeImageTool = tool
                 if (old != null) runCatching { old.close() }
             }
+            PluginKind.SR_NPU -> {
+                // 骁龙 QNN 超分插件自带 TFLite + QNN runtime，不依赖运行时插件
+                val pluginAssets = createPluginAssetManager(pack)
+                val loader = DexClassLoader(
+                    pack.absolutePath,
+                    odexDir.absolutePath,
+                    libDir.absolutePath,
+                    appContext.classLoader,
+                )
+                // 把插件解压出的 lib 目录作为 Context.applicationInfo.nativeLibraryDir，供 QNN delegate 定位厂商库
+                val pluginContext = PluginContext(appContext, pluginAssets, loader, libDir)
+                val provider = loader.loadClass(kind.entryClass!!)
+                val create = provider.getMethod("create", Context::class.java)
+                val tool = create.invoke(null, pluginContext) as? ImageTool
+                    ?: throw IllegalStateException("插件入口返回类型不正确")
+                val old = activeFastSrTool
+                activeFastSrTool = tool
+                if (old != null) runCatching { old.close() }
+            }
             PluginKind.WM -> {
                 if (requiresRuntime && runtimeLoader == null) throw IllegalStateException("需要先安装插件运行时")
                 val pluginAssets = createPluginAssetManager(pack)
@@ -666,7 +718,11 @@ class PluginManager(context: Context) {
             for (j in 0 until assets.length()) {
                 val asset = assets.getJSONObject(j)
                 val name = asset.optString("name")
-                if (name.startsWith(kind.assetPrefix) && name.endsWith(".zip")) {
+                val prefix = kind.assetPrefix
+                // 资产名必须形如 cangtu-sr-1.1.0-release.zip，避免 cangtu-sr 误匹配 cangtu-sr-qnn-*.zip
+                val nameMatches = name.startsWith("$prefix-") && name.endsWith(".zip") &&
+                    name.length > prefix.length + 1 && name[prefix.length + 1].isDigit()
+                if (nameMatches) {
                     val url = asset.optString("browser_download_url")
                     if (url.isNotEmpty()) return url
                 }
@@ -695,9 +751,17 @@ class PluginManager(context: Context) {
         base: Context,
         private val pluginAssets: AssetManager,
         private val pluginClassLoader: ClassLoader,
+        /** 非空时把 applicationInfo.nativeLibraryDir 指到插件的 .so 解压目录（QNN delegate 需要） */
+        private val pluginNativeLibDir: File? = null,
     ) : ContextWrapper(base) {
         // 对 ML Kit 隐藏 GMS：强制始终使用插件里打包的 bundled 人脸/OCR 模块，见 EnginePackageManager 注释
         private val pluginPackageManager = EnginePackageManager(base.packageManager)
+
+        override fun getApplicationInfo(): ApplicationInfo {
+            val info = ApplicationInfo(super.getApplicationInfo())
+            if (pluginNativeLibDir != null) info.nativeLibraryDir = pluginNativeLibDir.absolutePath
+            return info
+        }
 
         override fun getAssets(): AssetManager = pluginAssets
         override fun getApplicationContext(): Context = this
@@ -722,13 +786,18 @@ class PluginManager(context: Context) {
 
     private fun kindRoot(kind: PluginKind): File = File(pluginsRoot, kind.id)
 
-    /** 识别引擎/超分需要运行时插件（旧版引擎包自带 ORT 的情况由 requiresRuntime=false 兼容） */
-    private fun needsRuntime(kind: PluginKind): Boolean = kind != PluginKind.RUNTIME
+    /**
+     * 识别引擎/超分/去水印需要运行时插件（旧版引擎包自带 ORT 的情况由 requiresRuntime=false 兼容）；
+     * 骁龙 NPU 超分插件自带 TFLite + QNN runtime，不依赖运行时插件
+     */
+    private fun needsRuntime(kind: PluginKind): Boolean =
+        kind != PluginKind.RUNTIME && kind != PluginKind.SR_NPU
 
     private fun isActive(kind: PluginKind): Boolean = when (kind) {
         PluginKind.RUNTIME -> runtimeLoader != null
         PluginKind.ENGINE -> activeEngine !is NoopRecognitionEngine
         PluginKind.SR -> activeImageTool != null
+        PluginKind.SR_NPU -> activeFastSrTool != null
         PluginKind.WM -> activeWatermarkTool != null
     }
 

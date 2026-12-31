@@ -165,12 +165,27 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
         denoiseMode: String = com.cangtu.app.image.ImageTool.DENOISE_STANDARD,
     ): Result<UpscaleResult> =
         withContext(Dispatchers.Default) {
-            val tool = app.pluginManager.imageTool()
-                ?: return@withContext Result.failure(IllegalStateException("超分插件未安装或加载失败"))
+            val normal = app.pluginManager.imageTool()
+            val fast = app.pluginManager.fastSrTool()
+            // NPU 加速插件目前只有标准降噪模型；标准降噪优先走 NPU，弱降噪继续走 CPU 插件
+            val useFast = fast != null && denoiseMode == com.cangtu.app.image.ImageTool.DENOISE_STANDARD
+            val primary = if (useFast) fast else normal
+            if (primary == null) {
+                return@withContext Result.failure(IllegalStateException("超分插件未安装或加载失败"))
+            }
             val tmp = File(app.cacheDir, "sr_${photo.mediaId}_${scale}x_${System.currentTimeMillis()}.jpg")
-            val result = runCatching {
-                val out = tool.upscale(photo.uri, scale, tmp.absolutePath, onProgress, isCancelled, denoiseMode)
+            var result = runCatching {
+                val out = primary.upscale(photo.uri, scale, tmp.absolutePath, onProgress, isCancelled, denoiseMode)
                 UpscaleResult(out.outputPath, out.width, out.height, scale)
+            }
+            if (result.isFailure && useFast && normal != null && !isCancelled()) {
+                val err = result.exceptionOrNull()
+                android.util.Log.w("CangTu", "NPU 超分失败，回退 CPU 处理：${err?.message}", err)
+                runCatching { tmp.delete() }
+                result = runCatching {
+                    val out = normal.upscale(photo.uri, scale, tmp.absolutePath, onProgress, isCancelled, denoiseMode)
+                    UpscaleResult(out.outputPath, out.width, out.height, scale)
+                }
             }
             if (result.isFailure) runCatching { tmp.delete() }
             result
