@@ -69,8 +69,25 @@ import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.draw.drawWithContent
 
-/** 单次超分输出像素上限，与超分插件内 RealEsrganUpscaler.MAX_OUTPUT_PIXELS 保持一致 */
-private const val SR_MAX_OUTPUT_PIXELS = 16_000_000L
+/** CPU 超分单次输出像素上限，与 sr-plugin 的 RealEsrganUpscaler.MAX_OUTPUT_PIXELS 保持一致 */
+private const val SR_CPU_MAX_OUTPUT_PIXELS = 16_000_000L
+
+/** 骁龙 NPU 超分单次输出像素上限，与 sr-qnn-plugin 的 QnnSrEngine.MAX_OUTPUT_PIXELS 保持一致 */
+private const val SR_NPU_MAX_OUTPUT_PIXELS = 216_000_000L
+
+/** 输出位图尺寸上限（超过 JPEG/位图的安全范围） */
+private const val SR_MAX_OUTPUT_SIDE = 32766L
+
+/** 按当前降噪模式/插件状态选择本次实际生效的输出像素上限 */
+private fun maxOutputPixelsFor(denoiseMode: String): Long =
+    if (AppFeatures.hasFastSuperResolution && denoiseMode == ImageTool.DENOISE_STANDARD) {
+        SR_NPU_MAX_OUTPUT_PIXELS
+    } else {
+        SR_CPU_MAX_OUTPUT_PIXELS
+    }
+
+private fun outputFits(ow: Long, oh: Long, maxPixels: Long): Boolean =
+    ow > 0 && oh > 0 && ow <= SR_MAX_OUTPUT_SIDE && oh <= SR_MAX_OUTPUT_SIDE && ow * oh <= maxPixels
 
 private enum class SrStage { SETTINGS, PROCESSING, DONE }
 
@@ -104,8 +121,9 @@ fun UpscaleScreen(
     val w = photo.width
     val h = photo.height
     val sizeKnown = w > 0 && h > 0
-    val fits2 = !sizeKnown || w.toLong() * 2 * h * 2 <= SR_MAX_OUTPUT_PIXELS
-    val fits4 = !sizeKnown || w.toLong() * 4 * h * 4 <= SR_MAX_OUTPUT_PIXELS
+    val maxOutputPixels = maxOutputPixelsFor(denoiseMode)
+    val fits2 = !sizeKnown || outputFits(w.toLong() * 2, h.toLong() * 2, maxOutputPixels)
+    val fits4 = !sizeKnown || outputFits(w.toLong() * 4, h.toLong() * 4, maxOutputPixels)
 
     fun cancelProcessing() {
         if (stage == SrStage.PROCESSING && !cancelling) {
@@ -167,9 +185,16 @@ fun UpscaleScreen(
                         fits2 = fits2,
                         fits4 = fits4,
                         denoiseMode = denoiseMode,
+                        maxOutputPixels = maxOutputPixels,
                         error = error,
                         onSelectScale = { scale = it },
-                        onSelectDenoise = { denoiseMode = it },
+                        onSelectDenoise = { mode ->
+                            denoiseMode = mode
+                            // 从 NPU 切回 CPU 时上限缩小，若当前 4× 已超限则自动回到 2×
+                            if (scale == 4 && !outputFits(w.toLong() * 4, h.toLong() * 4, maxOutputPixelsFor(mode))) {
+                                scale = 2
+                            }
+                        },
                         onStart = {
                             error = null
                             progress = 0f
@@ -253,6 +278,7 @@ private fun SettingsContent(
     fits2: Boolean,
     fits4: Boolean,
     denoiseMode: String,
+    maxOutputPixels: Long,
     error: String?,
     onSelectScale: (Int) -> Unit,
     onSelectDenoise: (String) -> Unit,
@@ -264,9 +290,9 @@ private fun SettingsContent(
 
     fun optionDesc(s: Int): String {
         if (!sizeKnown) return "放大 $s 倍"
-        val ow = w * s
-        val oh = h * s
-        return if (ow.toLong() * oh > SR_MAX_OUTPUT_PIXELS) {
+        val ow = w.toLong() * s
+        val oh = h.toLong() * s
+        return if (!outputFits(ow, oh, maxOutputPixels)) {
             "输出 $ow × $oh（超出单次上限）"
         } else {
             "输出 $ow × $oh"
@@ -344,7 +370,11 @@ private fun SettingsContent(
             )
         }
         Text(
-            "使用 Real-ESRGAN 通用超分模型在本地处理，原图不会被修改；单次输出上限约 1600 万像素，耗时取决于图片大小与设备性能。",
+            if (maxOutputPixels == SR_NPU_MAX_OUTPUT_PIXELS) {
+                "使用 Real-ESRGAN 通用超分模型在本地处理，原图不会被修改；当前标准降噪走 Hexagon NPU 加速，单次输出上限约 2.16 亿像素（最长边不超过 $SR_MAX_OUTPUT_SIDE），耗时取决于图片大小与设备性能。"
+            } else {
+                "使用 Real-ESRGAN 通用超分模型在本地处理，原图不会被修改；当前走 CPU 处理，单次输出上限约 ${maxOutputPixels / 1_000_000} 百万像素，耗时取决于图片大小与设备性能。"
+            },
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -361,7 +391,7 @@ private fun SettingsContent(
         Spacer(Modifier.height(4.dp))
         Button(
             onClick = onStart,
-            enabled = fits2 || fits4,
+            enabled = (scale == 2 && fits2) || (scale == 4 && fits4),
             modifier = Modifier.fillMaxWidth().height(48.dp),
         ) { Text("开始超分", style = MaterialTheme.typography.titleSmall) }
         Spacer(Modifier.height(8.dp))

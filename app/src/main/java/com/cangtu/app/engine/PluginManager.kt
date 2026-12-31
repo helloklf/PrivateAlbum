@@ -64,17 +64,18 @@ enum class PluginKind(
     SR_NPU("sr_npu", "超分 NPU 加速", "cangtu-sr-qnn", "com.cangtu.app.srqnnpack", 1, "com.cangtu.app.srqnn.QnnSrProvider"),
     WM("wm", "去水印", "cangtu-wm", "com.cangtu.app.wmpack", 1, "com.cangtu.app.wm.WmProvider");
 
-    /** 该插件是否适用于当前设备（骁龙 NPU 加速插件仅高通机型显示） */
+    /** 该插件是否适用于当前设备（骁龙 NPU 加速插件仅骁龙 8 系旗舰机型显示） */
     val supportedOnThisDevice: Boolean
-        get() = this != SR_NPU || isQualcommDevice()
+        get() = this != SR_NPU || isQualcommFlagship()
 
     companion object {
-        fun isQualcommDevice(): Boolean {
-            val soc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) Build.SOC_MANUFACTURER.orEmpty() else ""
-            val hw = Build.HARDWARE.orEmpty()
-            return soc.contains("qti", ignoreCase = true) ||
-                soc.contains("qualcomm", ignoreCase = true) ||
-                hw.contains("qcom", ignoreCase = true)
+        fun isQualcommFlagship(): Boolean {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val model = Build.SOC_MODEL.orEmpty().uppercase()
+                return model.startsWith("SM8") || model.startsWith("SC8")
+            }
+            // Android 11 及以下没有 SOC_MODEL，只能退化为按高通硬件粗判
+            return Build.HARDWARE.orEmpty().contains("qcom", ignoreCase = true)
         }
     }
 }

@@ -178,7 +178,9 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
                 val out = primary.upscale(photo.uri, scale, tmp.absolutePath, onProgress, isCancelled, denoiseMode)
                 UpscaleResult(out.outputPath, out.width, out.height, scale)
             }
-            if (result.isFailure && useFast && normal != null && !isCancelled()) {
+            val cpuOutputFits = photo.width <= 0 || photo.height <= 0 ||
+                photo.width.toLong() * scale * photo.height * scale <= 16_000_000L
+            if (result.isFailure && useFast && normal != null && !isCancelled() && cpuOutputFits) {
                 val err = result.exceptionOrNull()
                 android.util.Log.w("CangTu", "NPU 超分失败，回退 CPU 处理：${err?.message}", err)
                 runCatching { tmp.delete() }
