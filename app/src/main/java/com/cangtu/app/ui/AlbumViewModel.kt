@@ -254,6 +254,100 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
         runCatching { File(result.filePath).delete() }
     }
 
+    // ---------------- 压缩裁剪 ----------------
+
+    /** 估算裁剪并按指定格式/质量编码后的文件大小（字节）；失败返回 null */
+    suspend fun estimateCropSize(
+        photo: PhotoEntity,
+        crop: NormalizedRect,
+        format: String,
+        quality: Int,
+        scalePercent: Int = 100,
+    ): Long? = withContext(Dispatchers.IO) {
+        runCatching {
+            com.cangtu.app.data.CropCompressor.estimateSize(
+                context = app,
+                uri = Uri.parse(photo.uri),
+                crop = crop,
+                format = format,
+                quality = quality,
+                scalePercent = scalePercent,
+            )
+        }.getOrNull()
+    }
+
+    /**
+     * 按裁剪框、缩放百分比与输出格式压缩保存到系统相册 Pictures/CangTu/，保存后同步刷新媒体库再返回。
+     * format：CropCompressor.FORMAT_PNG / FORMAT_JPG；quality 仅对 JPG 生效（1..100）。
+     */
+    suspend fun saveCropCompressToAlbum(
+        photo: PhotoEntity,
+        crop: NormalizedRect,
+        format: String,
+        quality: Int,
+        scalePercent: Int = 100,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val isPng = format == com.cangtu.app.data.CropCompressor.FORMAT_PNG
+            val ext = if (isPng) "png" else "jpg"
+            val mime = if (isPng) "image/png" else "image/jpeg"
+            val tmp = File(app.cacheDir, "crop_${photo.mediaId}_${System.currentTimeMillis()}.$ext")
+            try {
+                com.cangtu.app.data.CropCompressor.encodeToFile(
+                    context = app,
+                    uri = Uri.parse(photo.uri),
+                    crop = crop,
+                    format = format,
+                    quality = quality,
+                    outFile = tmp,
+                    scalePercent = scalePercent,
+                )
+            } catch (e: OutOfMemoryError) {
+                runCatching { tmp.delete() }
+                throw IllegalStateException("内存不足，图片过大，无法裁剪")
+            } catch (e: Throwable) {
+                runCatching { tmp.delete() }
+                throw e
+            }
+            if (!tmp.exists() || tmp.length() <= 0L) {
+                runCatching { tmp.delete() }
+                throw IllegalStateException("图片编码失败")
+            }
+            val resolver = app.contentResolver
+            val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US).format(java.util.Date())
+            val baseName = photo.displayName.substringBeforeLast('.', photo.displayName)
+            val displayName = "${baseName}_裁剪_$stamp.$ext"
+            val values = android.content.ContentValues().apply {
+                put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, displayName)
+                put(android.provider.MediaStore.MediaColumns.MIME_TYPE, mime)
+                put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/CangTu/")
+                put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val collection = android.provider.MediaStore.Images.Media.getContentUri(android.provider.MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            val uri = resolver.insert(collection, values)
+            if (uri == null) {
+                runCatching { tmp.delete() }
+                throw java.io.IOException("保存到相册失败")
+            }
+            try {
+                val out = resolver.openOutputStream(uri) ?: throw java.io.IOException("写入相册失败")
+                out.use { o ->
+                    tmp.inputStream().use { i -> i.copyTo(o) }
+                }
+                values.clear()
+                values.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0)
+                resolver.update(uri, values, null, null)
+            } catch (e: Throwable) {
+                runCatching { resolver.delete(uri, null, null) }
+                runCatching { tmp.delete() }
+                throw e
+            }
+            runCatching { tmp.delete() }
+            refreshSavedMedia(uri, displayName)
+            Unit
+        }
+    }
+
     // ---------------- 去水印 ----------------
 
     /** 自动检测右下角水印区域，检测不到返回 null（未安装去水印插件/识别引擎时也会返回 null） */

@@ -260,6 +260,7 @@ internal fun PhotoGroupDetailScreen(
     onHide: ((PhotoEntity) -> Unit)? = null,
     onUpscale: ((PhotoEntity) -> Unit)? = null,
     onRemoveWatermark: ((PhotoEntity) -> Unit)? = null,
+    onCropCompress: ((PhotoEntity) -> Unit)? = null,
     onFindSimilar: ((PhotoEntity) -> Unit)? = null,
 ) {
     val context = LocalContext.current
@@ -605,6 +606,12 @@ internal fun PhotoGroupDetailScreen(
                 }
             },
             onRemoveWatermark = onRemoveWatermark?.let { cb ->
+                { photo ->
+                    selectedId = null
+                    cb(photo)
+                }
+            },
+            onCropCompress = onCropCompress?.let { cb ->
                 { photo ->
                     selectedId = null
                     cb(photo)

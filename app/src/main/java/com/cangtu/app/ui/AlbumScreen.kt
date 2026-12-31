@@ -471,6 +471,8 @@ fun AlbumScreen(vm: AlbumViewModel) {
     var upscaleTarget by remember { mutableStateOf<PhotoEntity?>(null) }
     // 当前正在去水印的图片
     var watermarkTarget by remember { mutableStateOf<PhotoEntity?>(null) }
+    // 当前正在压缩裁剪的图片
+    var cropCompressTarget by remember { mutableStateOf<PhotoEntity?>(null) }
     // 从本地文件导入插件包（自动识别是运行时 / 识别引擎 / 超分插件）
     val pluginImportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) vm.installPluginFromUri(uri)
@@ -1780,6 +1782,10 @@ fun AlbumScreen(vm: AlbumViewModel) {
                 selectedId = null
                 watermarkTarget = photo
             },
+            onCropCompress = { photo ->
+                selectedId = null
+                cropCompressTarget = photo
+            },
             onFindSimilar = { photo ->
                 selectedId = null
                 similarSourceId = photo.mediaId
@@ -1827,6 +1833,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
                         onHide = { photo -> beginHide(listOf(photo.mediaId)) },
                         onUpscale = { photo -> upscaleTarget = photo },
                         onRemoveWatermark = { photo -> watermarkTarget = photo },
+                        onCropCompress = { photo -> cropCompressTarget = photo },
                         onFindSimilar = { photo -> similarSourceId = photo.mediaId },
                     )
                 }
@@ -1861,12 +1868,15 @@ fun AlbumScreen(vm: AlbumViewModel) {
         }
     }
 
-    // 超分/去水印独立界面：作为根布局最后一个子项铺满全屏（在详情弹窗/图集详情/相似图片等所有内容之上）
+    // 超分/去水印/压缩裁剪独立界面：作为根布局最后一个子项铺满全屏（在详情弹窗/图集详情/相似图片等所有内容之上）
     upscaleTarget?.let { photo ->
         UpscaleScreen(photo = photo, vm = vm, onClose = { upscaleTarget = null })
     }
     watermarkTarget?.let { photo ->
         WatermarkScreen(photo = photo, vm = vm, onClose = { watermarkTarget = null })
+    }
+    cropCompressTarget?.let { photo ->
+        CropCompressScreen(photo = photo, vm = vm, onClose = { cropCompressTarget = null })
     }
     }
 }

@@ -243,6 +243,8 @@ internal fun SimilarImagesScreen(
     var selectedIds by remember { mutableStateOf<Set<Long>>(emptySet()) }
     val inSelection = selectedIds.isNotEmpty()
     var selectedDetailId by remember { mutableStateOf<Long?>(null) }
+    // 当前正在压缩裁剪的图片
+    var cropCompressTarget by remember { mutableStateOf<PhotoEntity?>(null) }
     var detailOrder by remember { mutableStateOf<List<Long>>(emptyList()) }
     var pendingDeleteIds by remember { mutableStateOf<List<Long>>(emptyList()) }
 
@@ -661,11 +663,18 @@ internal fun SimilarImagesScreen(
             onSetLabel = { mediaId, label -> vm.setUserLabel(mediaId, label) },
             onCurrentChange = { selectedDetailId = it.mediaId },
             onDelete = { photo -> deletePhotos(listOf(photo.mediaId)) },
+            onCropCompress = { photo ->
+                selectedDetailId = null
+                cropCompressTarget = photo
+            },
             onFindSimilar = { photo ->
                 selectedDetailId = null
                 onFindSimilar(photo)
             },
         )
+    }
+    cropCompressTarget?.let { photo ->
+        CropCompressScreen(photo = photo, vm = vm, onClose = { cropCompressTarget = null })
     }
 }
 

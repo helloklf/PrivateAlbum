@@ -116,6 +116,8 @@ fun PhotoDetailSheet(
     onUpscale: ((PhotoEntity) -> Unit)? = null,
     /** 图片详情「去水印」回调；为 null 时不显示菜单项 */
     onRemoveWatermark: ((PhotoEntity) -> Unit)? = null,
+    /** 图片详情「压缩裁剪」回调；为 null 时不显示菜单项 */
+    onCropCompress: ((PhotoEntity) -> Unit)? = null,
     /** 点击图片区域右下角「查找相似」；为 null 或未安装识别引擎时不显示按钮 */
     onFindSimilar: ((PhotoEntity) -> Unit)? = null,
 ) {
@@ -319,6 +321,7 @@ fun PhotoDetailSheet(
                             onHide = onHide,
                             onUpscale = onUpscale,
                             onRemoveWatermark = onRemoveWatermark,
+                            onCropCompress = onCropCompress,
                             activeMode = pageMode,
                             transformedFile = preview.transformedFile(pageKey),
                         )
@@ -356,6 +359,7 @@ fun PhotoDetailSheet(
                         onHide = onHide,
                         onUpscale = onUpscale,
                         onRemoveWatermark = onRemoveWatermark,
+                        onCropCompress = onCropCompress,
                         activeMode = pageMode,
                         transformedFile = preview.transformedFile(pageKey),
                     )
@@ -485,6 +489,7 @@ private fun PhotoPageInfo(
     onHide: ((PhotoEntity) -> Unit)? = null,
     onUpscale: ((PhotoEntity) -> Unit)? = null,
     onRemoveWatermark: ((PhotoEntity) -> Unit)? = null,
+    onCropCompress: ((PhotoEntity) -> Unit)? = null,
     activeMode: ObfuscateMode? = null,
     transformedFile: File? = null,
 ) {
@@ -672,6 +677,15 @@ private fun PhotoPageInfo(
                         onClick = {
                             showToolsMenu = false
                             onRemoveWatermark(photo)
+                        },
+                    )
+                }
+                if (onCropCompress != null) {
+                    CompactMenuItem(
+                        text = "压缩裁剪",
+                        onClick = {
+                            showToolsMenu = false
+                            onCropCompress(photo)
                         },
                     )
                 }
