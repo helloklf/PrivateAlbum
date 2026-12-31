@@ -1,8 +1,7 @@
 # 藏图 R8 规则
 
-# ONNX Runtime：Java 类通过 JNI 被 native 代码调用，且内部有反射/服务加载
--keep class ai.onnxruntime.** { *; }
--dontwarn ai.onnxruntime.**
+# 识别引擎插件相关：共享接口/模型类的 keep 规则由 engine-common 模块的 consumer-rules.pro 提供；
+# 插件通过反射按类名 "com.cangtu.app.analysis.EngineProvider" 创建，宿主无需保留该类（不在宿主 dex 中）
 
 # 保留行号信息，便于看混淆后的崩溃堆栈（配合 app/build/outputs/mapping/release/mapping.txt）
 -keepattributes SourceFile,LineNumberTable

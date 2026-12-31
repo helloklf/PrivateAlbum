@@ -139,6 +139,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import com.cangtu.app.AppFeatures
+import com.cangtu.app.engine.EngineState
 import com.cangtu.app.analysis.AnalysisProgress
 import com.cangtu.app.data.ChatImageSource
 import com.cangtu.app.data.PhotoCategory
@@ -146,6 +147,7 @@ import com.cangtu.app.data.PhotoEntity
 import com.cangtu.app.data.PhotoGroup
 import com.cangtu.app.data.RootHelper
 import java.util.Locale
+import kotlin.math.roundToInt
 
 /** 首页照片排序方式；默认按修改时间倒序，与数据库查询顺序一致。
  *  声明顺序即菜单里的排列顺序：一长一短交替（修改时间/文件名、拍摄时间/大小），每行宽度更均衡 */
@@ -373,6 +375,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
     val opProgress by vm.opProgress.collectAsStateWithLifecycle()
     val cloudAuth by vm.cloudAuth.collectAsStateWithLifecycle()
     val photoGroups by vm.photoGroups.collectAsStateWithLifecycle()
+    val engineState by vm.engineState.collectAsStateWithLifecycle()
 
     var hasFull by remember { mutableStateOf(PermissionUtil.hasFullAccess(context)) }
     var hasPartial by remember { mutableStateOf(PermissionUtil.hasPartialAccess(context)) }
@@ -403,6 +406,14 @@ fun AlbumScreen(vm: AlbumViewModel) {
                     sp.edit().putBoolean(KEY_ASKED_MEDIA_LOCATION, true).apply()
                     launcher.launch(arrayOf(android.Manifest.permission.ACCESS_MEDIA_LOCATION))
                 }
+            }
+        }
+    }
+    // 识别引擎插件刚安装完成：重新分析全部照片，把之前的轻量扫描结果补成带模型识别的结果
+    LaunchedEffect(Unit) {
+        vm.engineInstallEvents.collect {
+            if (PermissionUtil.hasFullAccess(context) || PermissionUtil.hasPartialAccess(context)) {
+                vm.startAnalysis(force = true)
             }
         }
     }
@@ -446,6 +457,11 @@ fun AlbumScreen(vm: AlbumViewModel) {
     // 打开详情时冻结的浏览序列（当前筛选结果的 id 顺序），用于详情弹窗左右横滑切换上一张/下一张
     var detailIds by remember { mutableStateOf<List<Long>>(emptyList()) }
     var showRescanDialog by remember { mutableStateOf(false) }
+    var showEngineDialog by remember { mutableStateOf(false) }
+    // 从本地文件导入引擎包（不经过网络，离线安装/开发调试用）
+    val engineImportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) vm.installEngineFromUri(uri)
+    }
     // 「相册瘦身」全流程共用一个弹窗，随阶段切换内容：检索比对 -> 选择方式 -> 确认 -> 执行 -> 结果提示
     var cleanupStage by remember { mutableStateOf(CleanupStage.HIDDEN) }
     var cleanupMode by remember { mutableStateOf(CleanupMode.TRASH) }
@@ -464,15 +480,16 @@ fun AlbumScreen(vm: AlbumViewModel) {
     val menuTransition = remember { MutableTransitionState(false) }
     menuTransition.targetState = showMenu
     // 设置项"精准匹配"：更严格的分组——只有分组匹配度 100% 的照片留在原分组，其余归入"其它"；
-    // 纯本地计算已有结果，不重新扫描。持久化保存。lite 版没有模型匹配度，始终关闭
+    // 纯本地计算已有结果，不重新扫描。持久化保存。未安装识别引擎插件时没有模型匹配度，始终关闭
     var strictGrouping by rememberSaveable {
         mutableStateOf(
-            AppFeatures.HAS_RECOGNITION_ENGINE &&
-                prefs.getBoolean("strict_grouping", prefs.getBoolean("perfect_match_only", false)),
+            prefs.getBoolean("strict_grouping", prefs.getBoolean("perfect_match_only", false)),
         )
     }
+    // 识别引擎是运行时下载的插件：未安装/未加载时没有模型匹配度，精准分组始终关闭
+    val strictActive = AppFeatures.hasRecognitionEngine && strictGrouping
     // 排序/筛选/分组展示开关变化后，等列表按新条件重组完成再滚动到顶部（避免 LazyGrid key 锚定把位置拉回去）
-    val listKey = "$albumSortName|$albumSortDescending|$strictGrouping|$groupDisplayEnabled"
+    val listKey = "$albumSortName|$albumSortDescending|$strictActive|$groupDisplayEnabled"
     var handledListKey by rememberSaveable { mutableStateOf(listKey) }
     LaunchedEffect(listKey) {
         if (listKey != handledListKey) {
@@ -672,13 +689,13 @@ fun AlbumScreen(vm: AlbumViewModel) {
 
     // 开启"精准匹配"时按严格分组展示现有分析结果：全部仍是全部，不匹配的归入"其它"，不触发重新扫描
     // 一次遍历同时算出每张照片的归属分组和分组计数，避免改标签/切分组时对每张照片重复计算 strictCategory
-    val categoryIndex = remember(photos, strictGrouping) {
+    val categoryIndex = remember(photos, strictActive) {
         val byId = HashMap<Long, PhotoCategory>(photos.size * 2)
         val counts = IMAGE_CATEGORIES.associateWith { 0 }.toMutableMap()
         for (p in photos) {
             // 视频不参与图片分类，也不计入各分组数量
             if (p.isVideo) continue
-            val c = if (strictGrouping) p.strictCategory else p.effectiveCategory
+            val c = if (strictActive) p.strictCategory else p.effectiveCategory
             byId[p.mediaId] = c
             counts[c] = (counts[c] ?: 0) + 1
         }
@@ -861,8 +878,8 @@ fun AlbumScreen(vm: AlbumViewModel) {
                                 overflow = TextOverflow.Ellipsis,
                             )
                         } else {
-                            Text(if (AppFeatures.HAS_RECOGNITION_ENGINE) "藏图" else "藏图 Lite", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                            val hasEngine = AppFeatures.HAS_RECOGNITION_ENGINE
+                            Text("藏图", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+                            val hasEngine = AppFeatures.hasRecognitionEngine
                             val subtitle = when {
                                 !granted -> if (hasEngine) "需要相册权限才能分析照片" else "需要相册权限才能扫描照片"
                                 progress.isBusy && photos.isEmpty() -> if (hasEngine) "正在离线分析…" else "正在扫描相册…"
@@ -872,7 +889,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
                                 photos.isNotEmpty() -> buildString {
                                     append(if (hasEngine) "离线分析" else "本地相册")
                                     append(" · ${photos.size} 张")
-                                    if (strictGrouping) append(" · 精准分组")
+                                    if (strictActive) append(" · 精准分组")
                                 }
                                 else -> if (hasEngine) "本地离线分析，不联网" else "本地浏览，手动分组"
                             }
@@ -1057,6 +1074,57 @@ fun AlbumScreen(vm: AlbumViewModel) {
                                                     thickness = 1.dp,
                                                     color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f),
                                                 )
+                                                // 识别引擎插件入口（模型/识别组件以应用内下载的插件提供）
+                                                Surface(
+                                                    onClick = {
+                                                        showMenu = false
+                                                        showEngineDialog = true
+                                                    },
+                                                    modifier = Modifier.fillMaxWidth().height(52.dp),
+                                                    shape = RoundedCornerShape(18.dp),
+                                                    color = MaterialTheme.colorScheme.surface,
+                                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.35f)),
+                                                ) {
+                                                    Row(
+                                                        modifier = Modifier.fillMaxSize().padding(horizontal = 14.dp),
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                    ) {
+                                                        Column(Modifier.weight(1f)) {
+                                                            Text(
+                                                                "识别引擎",
+                                                                style = MaterialTheme.typography.titleSmall,
+                                                                fontWeight = FontWeight.SemiBold,
+                                                            )
+                                                            Text(
+                                                                text = when (engineState.busy) {
+                                                                    EngineState.Busy.DOWNLOADING -> "正在下载 ${(engineState.progress * 100).roundToInt()}%"
+                                                                    EngineState.Busy.INSTALLING -> "正在安装…"
+                                                                    EngineState.Busy.LOADING -> "正在加载…"
+                                                                    EngineState.Busy.NONE -> when {
+                                                                        engineState.engineActive -> "已安装 v${engineState.installedVersion.orEmpty()} · 点击管理"
+                                                                        engineState.installedVersion != null -> "加载失败 · 点击查看"
+                                                                        else -> "未安装 · 点击下载"
+                                                                    }
+                                                                },
+                                                                style = MaterialTheme.typography.labelSmall,
+                                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                                maxLines = 1,
+                                                                overflow = TextOverflow.Ellipsis,
+                                                            )
+                                                        }
+                                                        Text(
+                                                            if (engineState.engineActive) "管理" else "前往",
+                                                            style = MaterialTheme.typography.labelMedium,
+                                                            color = MaterialTheme.colorScheme.primary,
+                                                        )
+                                                    }
+                                                }
+                                                HorizontalDivider(
+                                                    modifier = Modifier.padding(horizontal = 4.dp),
+                                                    thickness = 1.dp,
+                                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f),
+                                                )
                                                 // 第三行：重新分析 / 相册瘦身 / 精准匹配开关
                                                 val onRescan = {
                                                     showMenu = false
@@ -1072,7 +1140,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
                                                     }
                                                 }
                                                 // 按上方「应用数据」4 列网格对齐：重新分析 / 相册瘦身各占 1 列，精准匹配占 2 列
-                                                if (AppFeatures.HAS_RECOGNITION_ENGINE) {
+                                                if (AppFeatures.hasRecognitionEngine) {
                                                     Row(
                                                         modifier = Modifier.fillMaxWidth(),
                                                         verticalAlignment = Alignment.CenterVertically,
@@ -1102,7 +1170,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
                                                         )
                                                     }
                                                 } else {
-                                                    // Lite 版只有两个按钮：各占 1 列，右侧留 2 列空位，与上方 4 列网格对齐
+                                                    // 未安装引擎插件时只有两个按钮：各占 1 列，右侧留 2 列空位，与上方 4 列网格对齐
                                                     Row(
                                                         modifier = Modifier.fillMaxWidth(),
                                                         verticalAlignment = Alignment.CenterVertically,
@@ -1284,7 +1352,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
                                 Text(
                                     when {
                                         page == TAB_VIDEO -> "还没有视频"
-                                        strictGrouping && page != TAB_ALL -> "这个分组里没有精准匹配的照片"
+                                        strictActive && page != TAB_ALL -> "这个分组里没有精准匹配的照片"
                                         else -> "这个分组里还没有照片"
                                     },
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1294,7 +1362,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
                             PhotoGrid(
                                 entries = pageGridEntries,
                                 gridState = pageGridStates[page],
-                                strictGrouping = strictGrouping,
+                                strictGrouping = strictActive,
                                 showBadges = page == 0,
                                 selectionMode = inSelection,
                                 selectedIds = selectedIds,
@@ -1465,8 +1533,23 @@ fun AlbumScreen(vm: AlbumViewModel) {
         }
     }
 
+    if (showEngineDialog) {
+        EngineDialog(
+            state = engineState,
+            onDismiss = { showEngineDialog = false },
+            onDownload = { vm.downloadEngine() },
+            onCancelDownload = { vm.cancelEngineDownload() },
+            onImport = {
+                engineImportLauncher.launch(
+                    arrayOf("application/zip", "*/*"),
+                )
+            },
+            onUninstall = { vm.uninstallEngine() },
+        )
+    }
+
     if (showRescanDialog) {
-        val hasEngine = AppFeatures.HAS_RECOGNITION_ENGINE
+        val hasEngine = AppFeatures.hasRecognitionEngine
         AlertDialog(
             onDismissRequest = { showRescanDialog = false },
             title = { Text(if (hasEngine) "重新分析全部照片？" else "重新扫描全部照片？") },
@@ -2173,7 +2256,7 @@ private fun PermissionView(onRequest: () -> Unit, onOpenSettings: () -> Unit) {
         Text("藏图需要读取你的相册", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
         Spacer(Modifier.height(8.dp))
         Text(
-            if (AppFeatures.HAS_RECOGNITION_ENGINE) {
+            if (AppFeatures.hasRecognitionEngine) {
                 "照片只在手机本地分析，应用不申请网络权限，照片不会离开设备。"
             } else {
                 "照片只在手机本地处理，应用不申请网络权限，照片不会离开设备。"
@@ -2220,7 +2303,7 @@ private fun ProgressSection(progress: AnalysisProgress) {
         }
         AnalysisProgress.Phase.DONE -> if (progress.failed > 0) {
             Text(
-                (if (AppFeatures.HAS_RECOGNITION_ENGINE) "分析完成" else "扫描完成") +
+                (if (AppFeatures.hasRecognitionEngine) "分析完成" else "扫描完成") +
                     "，其中 ${progress.failed} 张无法读取",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.error,
@@ -2247,7 +2330,7 @@ private fun EmptyView(progress: AnalysisProgress, showPartialHint: Boolean) {
                 CircularProgressIndicator()
                 Spacer(Modifier.height(12.dp))
                 Text(
-                    if (AppFeatures.HAS_RECOGNITION_ENGINE) "正在分析第一张照片…" else "正在扫描相册…",
+                    if (AppFeatures.hasRecognitionEngine) "正在分析第一张照片…" else "正在扫描相册…",
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }

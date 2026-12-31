@@ -636,10 +636,11 @@ class QqChatImageLoader(context: Context, private val source: ChatImageSource) {
         try {
             val check = ImageObfuscator.detectObfuscated(tmp, restore = true)
             writeFlag(item.path, check.obfuscated)
-            val bitmap = if (check.obfuscated && check.restored != null) {
-                scaleBitmapToMax(check.restored, THUMB_MAX_SIDE)
+            val restored = check.restored
+            val bitmap = if (check.obfuscated && restored != null) {
+                scaleBitmapToMax(restored, THUMB_MAX_SIDE)
             } else {
-                check.restored?.recycle()
+                restored?.recycle()
                 decodeScaled(tmp, THUMB_MAX_SIDE)
             }
             if (bitmap != null) {

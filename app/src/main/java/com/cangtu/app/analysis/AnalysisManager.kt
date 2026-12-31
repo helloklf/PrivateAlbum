@@ -8,6 +8,7 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import com.cangtu.app.AppFeatures
 import com.cangtu.app.data.HashName
+import com.cangtu.app.engine.EngineManager
 import com.cangtu.app.data.MediaItem
 import com.cangtu.app.data.MediaStoreScanner
 import com.cangtu.app.data.PhotoCategory
@@ -61,7 +62,7 @@ data class EmbeddingIndexProgress(
 class AnalysisManager(
     private val context: Context,
     private val dao: PhotoDao,
-    private val analyzer: PhotoAnalyzer,
+    private val engines: EngineManager,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val _progress = MutableStateFlow(AnalysisProgress())
@@ -115,8 +116,8 @@ class AnalysisManager(
                 Log.w(TAG, "分析异常终止", e)
                 _progress.value = AnalysisProgress(AnalysisProgress.Phase.ERROR, message = "分析出错：${e.message ?: e.javaClass.simpleName}")
             }
-            // 扫描/分析结束后，后台给缺特征向量的历史照片补建相似索引（lite 版没有模型不执行）
-            if (!paused && AppFeatures.HAS_RECOGNITION_ENGINE) startEmbeddingIndex()
+            // 扫描/分析结束后，后台给缺特征向量的历史照片补建相似索引（未安装识别引擎插件时没有模型，不执行）
+            if (!paused && AppFeatures.hasRecognitionEngine) startEmbeddingIndex()
         }
     }
 
@@ -129,6 +130,12 @@ class AnalysisManager(
         if (embedJob?.isActive == true) return
         embedJob = scope.launch {
             try {
+                // 未安装识别引擎插件时没有视觉模型，不建立相似索引
+                val engine = engines.awaitActive()
+                if (engine is NoopRecognitionEngine) {
+                    _embeddingProgress.value = EmbeddingIndexProgress()
+                    return@launch
+                }
                 val missing = dao.getPhotosMissingEmbedding()
                 if (missing.isEmpty()) {
                     _embeddingProgress.value = EmbeddingIndexProgress()
@@ -144,14 +151,14 @@ class AnalysisManager(
                 coroutineScope {
                     repeat(workers) {
                         launch(Dispatchers.Default) {
-                            val worker = analyzer.newWorker()
+                            val worker = engine.newWorker()
                             try {
                                 while (true) {
                                     val idx = next.getAndIncrement()
                                     if (idx >= missing.size) break
                                     val photo = missing[idx]
                                     val embedding = try {
-                                        worker.embedPhoto(context.contentResolver, photo)
+                                        worker.embedPhoto(context.contentResolver, photo.uri, photo.width, photo.height, photo.obfuscated)
                                     } catch (e: CancellationException) {
                                         throw e
                                     } catch (e: Throwable) {
@@ -191,6 +198,9 @@ class AnalysisManager(
     }
 
     private suspend fun run(force: Boolean) {
+        // 若已安装引擎插件，等它加载完成再用对应引擎分析（未安装时返回轻量实现）
+        val engine = engines.awaitActive()
+        val hasEngine = engine !is NoopRecognitionEngine
         _progress.value = AnalysisProgress(AnalysisProgress.Phase.SCANNING, message = "正在扫描相册…")
         val media = try {
             withContext(Dispatchers.IO) {
@@ -273,8 +283,8 @@ class AnalysisManager(
 
         val total = todo.size
         val workers = workerCount()
-        // lite 版单张处理很快，攒更大批次落库减少 Room 整表刷新与界面重组
-        val batchSize = if (AppFeatures.HAS_RECOGNITION_ENGINE) FULL_BATCH_SIZE else LITE_BATCH_SIZE
+        // 轻量模式（未安装引擎）单张处理很快，攒更大批次落库减少 Room 整表刷新与界面重组
+        val batchSize = if (hasEngine) FULL_BATCH_SIZE else LITE_BATCH_SIZE
         val done = AtomicInteger(0)
         val failed = AtomicInteger(0)
         val startedAt = SystemClock.elapsedRealtime()
@@ -285,7 +295,7 @@ class AnalysisManager(
             coroutineScope {
                 repeat(workers) {
                     launch(Dispatchers.Default) {
-                        val worker = analyzer.newWorker()
+                        val worker = engine.newWorker()
                         // 攒批写入：减少对照片表的频繁失效通知（每次失效都会让界面整表重查一次）
                         val pending = ArrayList<PhotoEntity>(batchSize)
                         suspend fun flush() {

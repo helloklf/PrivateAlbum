@@ -1,8 +1,8 @@
 package com.cangtu.app.analysis
 
 /**
- * 视觉模型零样本类别定义（被完整版识别引擎与共享分类逻辑使用）。
- * 拆到公共源码集，lite 版不包含 ClipClassifier 也能编译共享代码与单元测试。
+ * 视觉模型零样本类别定义（被识别引擎插件与共享分类逻辑使用）。
+ * 拆到宿主与识别引擎插件共享的 engine-common 模块，两边编译共享代码与单元测试。
  */
 object ClipLabels {
     /** 必须与 tools/proto/export_protos.py 导出的顺序一致 */

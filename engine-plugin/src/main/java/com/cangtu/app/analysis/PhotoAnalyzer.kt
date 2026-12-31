@@ -6,7 +6,6 @@ import android.net.Uri
 import android.util.Log
 import com.cangtu.app.data.ImageObfuscator
 import com.cangtu.app.data.MediaItem
-import com.cangtu.app.data.PhotoEntity
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.face.FaceDetection
 import com.google.mlkit.vision.face.FaceDetectorOptions
@@ -25,7 +24,7 @@ import kotlinx.coroutines.withContext
  * [PhotoAnalyzer] 本身只持有共享的 CLIP 模型（ONNX Runtime 的 Session.run 线程安全）；
  * 多线程分析时每个线程通过 [newWorker] 拿到自己的 [AnalyzerWorker]（各自持有 ML Kit 检测器/识别器实例）。
  */
-class PhotoAnalyzer(context: Context) : AutoCloseable {
+class PhotoAnalyzer(context: Context) : RecognitionEngine {
 
     private val appContext = context.applicationContext
     private val clipClassifierHolder = lazy { ClipClassifier(appContext) }
@@ -44,7 +43,7 @@ class PhotoAnalyzer(context: Context) : AutoCloseable {
     }
 
     /** 创建一个可在独立线程上运行的分析 worker；用完需 close */
-    fun newWorker(): AnalyzerWorker = AnalyzerWorker(clipClassifier, animeRealClassifier, screenWidth, screenHeight)
+    override fun newWorker(): AnalyzerWorker = AnalyzerWorker(clipClassifier, animeRealClassifier, screenWidth, screenHeight)
 
     override fun close() {
         if (clipClassifierHolder.isInitialized()) clipClassifier.close()
@@ -65,7 +64,7 @@ class AnalyzerWorker internal constructor(
     private val animeRealClassifier: AnimeRealClassifier,
     private val screenWidth: Int,
     private val screenHeight: Int,
-) : AutoCloseable {
+) : RecognitionWorker {
 
     private val faceDetector = FaceDetection.getClient(
         FaceDetectorOptions.Builder()
@@ -80,7 +79,7 @@ class AnalyzerWorker internal constructor(
 
     private val textRecognizer = TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
 
-    suspend fun analyze(resolver: ContentResolver, item: MediaItem): AnalysisResult {
+    override suspend fun analyze(resolver: ContentResolver, item: MediaItem): AnalysisResult {
         // 扫描时顺便识别是否为混淆图：带拍摄时间/GPS 的相机原片跳过像素检测，其余走元数据标记/像素特征
         val check = if (item.looksLikeCameraOriginal) {
             ImageObfuscator.ObfuscationResult(false)
@@ -181,17 +180,23 @@ class AnalyzerWorker internal constructor(
      * 只计算并返回图片特征向量（fp16 BLOB），用于给已有分析结果的历史照片补建相似索引；
      * 不做人脸/OCR，比完整分析快很多。图片无法解码时返回 null。
      */
-    suspend fun embedPhoto(resolver: ContentResolver, photo: PhotoEntity): ByteArray? {
-        val uri = Uri.parse(photo.uri)
+    override suspend fun embedPhoto(
+        resolver: ContentResolver,
+        uri: String,
+        width: Int,
+        height: Int,
+        obfuscated: Boolean,
+    ): ByteArray? {
+        val parsedUri = Uri.parse(uri)
         val bitmap = withContext(Dispatchers.IO) {
-            val restored = if (photo.obfuscated) {
+            val restored = if (obfuscated) {
                 runCatching {
                     ImageObfuscator.detectObfuscated(
                         resolver,
-                        uri,
+                        parsedUri,
                         restore = true,
-                        widthHint = photo.width,
-                        heightHint = photo.height,
+                        widthHint = width,
+                        heightHint = height,
                     )
                 }.getOrNull()?.restored
             } else {
@@ -200,7 +205,7 @@ class AnalyzerWorker internal constructor(
             if (restored != null) {
                 BitmapLoader.scaleToMaxSide(restored, PhotoAnalyzer.MAX_SIDE)
             } else {
-                BitmapLoader.decode(resolver, uri, PhotoAnalyzer.MAX_SIDE)
+                BitmapLoader.decode(resolver, parsedUri, PhotoAnalyzer.MAX_SIDE)
             }
         } ?: return null
         return try {

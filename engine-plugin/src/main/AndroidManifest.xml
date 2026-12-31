@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- 引擎包只作为 zip/APK 容器被宿主进程内加载，不安装也不启动；
+         testOnly 让系统安装器/文件管理器直接拒绝安装（避免用户下载后误装出一个无用的 App） -->
+    <application
+        android:label="藏图识别引擎包"
+        android:testOnly="true">
+        <meta-data
+            android:name="com.cangtu.engine.api"
+            android:value="${engineApi}" />
+    </application>
+
+</manifest>

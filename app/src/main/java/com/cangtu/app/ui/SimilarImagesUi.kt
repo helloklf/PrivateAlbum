@@ -171,18 +171,19 @@ internal fun SimilarImagesScreen(
             .apply()
     }
 
-    // lite 版没有视觉模型，只提供「拍摄时间 / 拍摄地点」两个依赖元数据的标签页
-    val availableTabs = remember {
-        if (AppFeatures.HAS_RECOGNITION_ENGINE) {
+    // 未安装识别引擎插件时没有视觉模型，只提供「拍摄时间 / 拍摄地点」两个依赖元数据的标签页
+    val hasEngine = AppFeatures.hasRecognitionEngine
+    val availableTabs = remember(hasEngine) {
+        if (hasEngine) {
             SimilarTab.entries.toList()
         } else {
             listOf(SimilarTab.TIME, SimilarTab.PLACE)
         }
     }
-    // 默认标签：相机照片看「拍摄时间」；full 版普通图片看「画面内容」，lite 版有地点时看「拍摄地点」
+    // 默认标签：相机照片看「拍摄时间」；有引擎时普通图片看「画面内容」，无引擎有地点时看「拍摄地点」
     val defaultTab = when {
         source.dateTaken > 0L -> SimilarTab.TIME
-        AppFeatures.HAS_RECOGNITION_ENGINE -> SimilarTab.CONTENT
+        hasEngine -> SimilarTab.CONTENT
         source.hasLocation -> SimilarTab.PLACE
         else -> SimilarTab.TIME
     }

@@ -24,3 +24,5 @@ dependencyResolutionManagement {
 
 rootProject.name = "CangTu"
 include(":app")
+include(":engine-common")
+include(":engine-plugin")

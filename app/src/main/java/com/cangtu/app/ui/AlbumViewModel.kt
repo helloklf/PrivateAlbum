@@ -16,6 +16,7 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import com.cangtu.app.CangTuApp
 import com.cangtu.app.analysis.AnalysisProgress
 import com.cangtu.app.analysis.EmbeddingIndexProgress
+import com.cangtu.app.engine.EngineState
 import com.cangtu.app.analysis.SimilarResults
 import com.cangtu.app.analysis.SimilarSearch
 import com.cangtu.app.data.PhotoCategory
@@ -120,6 +121,17 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
     val embeddingProgress: StateFlow<EmbeddingIndexProgress> = manager.embeddingProgress
 
     fun startAnalysis(force: Boolean = false) = manager.start(force)
+
+    // ---------------- 识别引擎插件 ----------------
+
+    /** 识别引擎插件状态（安装/下载进度/加载结果），由 EngineManager 维护 */
+    val engineState: StateFlow<EngineState> = app.engineManager.state
+    /** 引擎安装成功事件：界面收到后触发重新分析，把之前的轻量扫描结果补成带模型识别的结果 */
+    val engineInstallEvents = app.engineManager.installEvents
+    fun downloadEngine() = app.engineManager.downloadAndInstall()
+    fun cancelEngineDownload() = app.engineManager.cancelDownload()
+    fun installEngineFromUri(uri: android.net.Uri) = app.engineManager.installFromUri(uri)
+    fun uninstallEngine() = app.engineManager.uninstall()
     /** 暂停图片扫描识别与相似索引进度（相册瘦身期间调用） */
     fun pauseAnalysis() = manager.pause()
     /** 恢复图片扫描识别（相册瘦身结束/取消后调用） */

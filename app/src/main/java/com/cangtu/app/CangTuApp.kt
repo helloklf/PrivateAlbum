@@ -6,9 +6,9 @@ import coil.ImageLoader
 import coil.ImageLoaderFactory
 import coil.disk.DiskCache
 import com.cangtu.app.analysis.AnalysisManager
-import com.cangtu.app.analysis.PhotoAnalyzer
 import com.cangtu.app.data.AppDatabase
 import com.cangtu.app.data.ShizukuHelper
+import com.cangtu.app.engine.EngineManager
 import com.cangtu.app.ui.MediaThumbFetcher
 import com.cangtu.app.ui.MediaThumbKeyer
 import com.topjohnwu.superuser.Shell
@@ -18,7 +18,7 @@ class CangTuApp : Application(), ImageLoaderFactory {
 
     lateinit var database: AppDatabase
         private set
-    lateinit var analyzer: PhotoAnalyzer
+    lateinit var engineManager: EngineManager
         private set
     lateinit var analysisManager: AnalysisManager
         private set
@@ -46,8 +46,9 @@ class CangTuApp : Application(), ImageLoaderFactory {
             )
             .fallbackToDestructiveMigration()
             .build()
-        analyzer = PhotoAnalyzer(this)
-        analysisManager = AnalysisManager(this, database.photoDao(), analyzer)
+        // 识别引擎改为可下载插件：先建 EngineManager 异步加载已安装插件，分析任务会等它就绪
+        engineManager = EngineManager(this)
+        analysisManager = AnalysisManager(this, database.photoDao(), engineManager)
         ShizukuHelper.init(this)
     }
 

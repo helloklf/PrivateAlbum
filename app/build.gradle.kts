@@ -14,8 +14,8 @@ android {
         // 只支持 Android 11（API 30）及以上，系统回收站、分区存储等能力可直接使用
         minSdk = 30
         targetSdk = 35
-        versionCode = 18
-        versionName = "1.8.0"
+        versionCode = 19
+        versionName = "1.9.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -25,20 +25,8 @@ android {
         resourceConfigurations += listOf("zh", "en")
     }
 
-    // 两个发行版本：full 带图片分组识别引擎；lite 不带模型，只做手动分组，包名加 .lite 可与完整版共存
-    flavorDimensions += "edition"
-    productFlavors {
-        create("full") {
-            dimension = "edition"
-            buildConfigField("boolean", "HAS_RECOGNITION_ENGINE", "true")
-        }
-        create("lite") {
-            dimension = "edition"
-            applicationIdSuffix = ".lite"
-            buildConfigField("boolean", "HAS_RECOGNITION_ENGINE", "false")
-        }
-    }
-
+    // 不再区分 full / lite：识别引擎（模型 + ML Kit + ONNX Runtime）改由应用内下载的插件包提供，
+    // 插件包见 :engine-plugin 模块，宿主通过 EngineManager 在进程内加载，未安装时退化为轻量扫描模式
     buildTypes {
         release {
             // R8 混淆 + 压缩代码 + 移除无用资源
@@ -61,30 +49,25 @@ android {
     }
     buildFeatures {
         compose = true
-        buildConfig = true
-    }
-    androidResources {
-        noCompress += "onnx"
     }
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
     }
-    // 输出文件名带上版本名，如完整版 cangtu-1.1.0-release.apk、lite 版 cangtu-lite-1.1.0-release.apk
+    // 输出文件名带上版本名，如 cangtu-1.9.0-release.apk
     @Suppress("DEPRECATION")
     applicationVariants.all {
         val version = versionName
-        val edition = flavorName
         outputs.all {
-            val prefix = if (edition == "lite") "cangtu-lite" else "cangtu"
             (this as com.android.build.gradle.internal.api.BaseVariantOutputImpl).outputFileName =
-                "$prefix-$version-${buildType.name}.apk"
+                "cangtu-$version-${buildType.name}.apk"
         }
     }
 }
 
 dependencies {
+    implementation(project(":engine-common"))
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.androidx.lifecycle.runtime.compose)
@@ -105,12 +88,6 @@ dependencies {
     implementation(libs.okhttp)
     // 读取照片 EXIF 里的拍摄地点（媒体库 LATITUDE/LONGITUDE 在新系统上可能为 null）
     implementation(libs.androidx.exifinterface)
-
-    // 识别引擎依赖（ONNX Runtime + ML Kit 人脸/中文 OCR）只打进完整版，lite 版不包含
-    add("fullImplementation", libs.kotlinx.coroutines.play.services)
-    add("fullImplementation", libs.mlkit.face.detection)
-    add("fullImplementation", libs.mlkit.text.recognition.chinese)
-    add("fullImplementation", libs.onnxruntime.android)
 
     debugImplementation(libs.androidx.compose.ui.tooling)
     testImplementation(libs.junit)

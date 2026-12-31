@@ -147,7 +147,7 @@ private fun PermissionWizardScreen(
                 fontWeight = FontWeight.Bold,
             )
             Text(
-                text = if (AppFeatures.HAS_RECOGNITION_ENGINE) {
+                text = if (AppFeatures.hasRecognitionEngine) {
                     "完成以下两项后才能进入藏图，照片分析和分类全程在本机离线处理。"
                 } else {
                     "完成以下两项后才能进入藏图，照片扫描和展示全程在本机离线处理。"
@@ -162,7 +162,7 @@ private fun PermissionWizardScreen(
                 description = when {
                     hasAlbumAccess -> "已获得完整的相册读取权限。"
                     hasPartialAccess -> "当前只允许访问部分照片，请在权限弹窗中选择「允许访问所有照片」，或到系统设置中开启完整访问。"
-                    else -> if (AppFeatures.HAS_RECOGNITION_ENGINE) {
+                    else -> if (AppFeatures.hasRecognitionEngine) {
                         "需要读取相册中的照片和视频，用于离线扫描、分类、展示与播放。"
                     } else {
                         "需要读取相册中的照片和视频，用于扫描、展示与播放。"

@@ -112,7 +112,7 @@ fun PhotoDetailSheet(
     onDelete: (PhotoEntity) -> Unit,
     /** 图片详情「隐藏」回调；为 null 时不显示隐藏按钮 */
     onHide: ((PhotoEntity) -> Unit)? = null,
-    /** 点击图片区域右下角「查找相似」；为 null 或 lite 版时不显示按钮 */
+    /** 点击图片区域右下角「查找相似」；为 null 或未安装识别引擎时不显示按钮 */
     onFindSimilar: ((PhotoEntity) -> Unit)? = null,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -427,9 +427,9 @@ private fun PhotoImageBox(
                     .padding(10.dp),
             )
         }
-        // full 版始终提供「查找相似」（含画面内容）；lite 版仅对带拍摄时间或地点的照片提供（只按时间/地点匹配）
+        // 已安装识别引擎时始终提供「查找相似」（含画面内容）；未安装时仅对带拍摄时间或地点的照片提供（只按时间/地点匹配）
         if (onFindSimilar != null && (
-                AppFeatures.HAS_RECOGNITION_ENGINE || photo.dateTaken > 0L || photo.hasLocation
+                AppFeatures.hasRecognitionEngine || photo.dateTaken > 0L || photo.hasLocation
                 )
         ) {
             FindSimilarButton(
@@ -491,7 +491,7 @@ private fun PhotoPageInfo(
         }
     }
     val shownCategory = pendingCategory ?: photo.effectiveCategory
-    val hasEngine = AppFeatures.HAS_RECOGNITION_ENGINE
+    val hasEngine = AppFeatures.hasRecognitionEngine
     // 只要用户手动点过分类（包括点成和模型相同的类别）就算自定义分组
     val showsCorrected = hasEngine && (pendingCategory != null || photo.userLabel != null)
 
