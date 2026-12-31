@@ -202,8 +202,9 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
                 val resolver = app.contentResolver
                 val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US).format(java.util.Date())
                 val baseName = photo.displayName.substringBeforeLast('.', photo.displayName)
+                val displayName = "${baseName}_超分${result.scale}x_$stamp.jpg"
                 val values = android.content.ContentValues().apply {
-                    put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, "${baseName}_超分${result.scale}x_$stamp.jpg")
+                    put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, displayName)
                     put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
                     put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/CangTu/")
                     put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1)
@@ -223,9 +224,30 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
                     throw e
                 }
                 tmp.delete()
+                refreshSavedMedia(uri, displayName)
                 Unit
             }
         }
+
+    /** 保存写入 MediaStore 后解析实际路径并触发媒体库扫描（同步等待完成），返回上级界面前确保相册已刷新 */
+    private suspend fun refreshSavedMedia(uri: Uri, fallbackName: String) {
+        val fallbackDir = "Pictures/CangTu/"
+        val path = runCatching {
+            val projection = arrayOf(
+                android.provider.MediaStore.MediaColumns.RELATIVE_PATH,
+                android.provider.MediaStore.MediaColumns.DISPLAY_NAME,
+            )
+            app.contentResolver.query(uri, projection, null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val rel = c.getString(0)?.takeIf { it.isNotBlank() } ?: fallbackDir
+                    val relWithSlash = if (rel.endsWith("/")) rel else "$rel/"
+                    val name = c.getString(1) ?: fallbackName
+                    android.os.Environment.getExternalStorageDirectory().absolutePath + "/" + relWithSlash + name
+                } else null
+            }
+        }.getOrNull() ?: (android.os.Environment.getExternalStorageDirectory().absolutePath + "/" + fallbackDir + fallbackName)
+        privateAlbum.rescanMediaFiles(listOf(path))
+    }
 
     /** 丢弃超分临时结果（删除临时文件） */
     fun discardUpscaleResult(result: UpscaleResult) {
@@ -267,8 +289,9 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
                 val resolver = app.contentResolver
                 val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US).format(java.util.Date())
                 val baseName = photo.displayName.substringBeforeLast('.', photo.displayName)
+                val displayName = "${baseName}_去水印_$stamp.jpg"
                 val values = android.content.ContentValues().apply {
-                    put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, "${baseName}_去水印_$stamp.jpg")
+                    put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, displayName)
                     put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
                     put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/CangTu/")
                     put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1)
@@ -288,6 +311,7 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
                     throw e
                 }
                 tmp.delete()
+                refreshSavedMedia(uri, displayName)
                 Unit
             }
         }
