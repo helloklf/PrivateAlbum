@@ -112,6 +112,10 @@ fun PhotoDetailSheet(
     onDelete: (PhotoEntity) -> Unit,
     /** 图片详情「隐藏」回调；为 null 时不显示隐藏按钮 */
     onHide: ((PhotoEntity) -> Unit)? = null,
+    /** 图片详情「超分」回调；为 null 或未安装超分插件时不显示按钮 */
+    onUpscale: ((PhotoEntity) -> Unit)? = null,
+    /** 图片详情「去水印」回调；为 null 时不显示菜单项 */
+    onRemoveWatermark: ((PhotoEntity) -> Unit)? = null,
     /** 点击图片区域右下角「查找相似」；为 null 或未安装识别引擎时不显示按钮 */
     onFindSimilar: ((PhotoEntity) -> Unit)? = null,
 ) {
@@ -313,6 +317,8 @@ fun PhotoDetailSheet(
                             onSetLabel = onSetLabel,
                             onDelete = onDelete,
                             onHide = onHide,
+                            onUpscale = onUpscale,
+                            onRemoveWatermark = onRemoveWatermark,
                             activeMode = pageMode,
                             transformedFile = preview.transformedFile(pageKey),
                         )
@@ -348,6 +354,8 @@ fun PhotoDetailSheet(
                         onSetLabel = onSetLabel,
                         onDelete = onDelete,
                         onHide = onHide,
+                        onUpscale = onUpscale,
+                        onRemoveWatermark = onRemoveWatermark,
                         activeMode = pageMode,
                         transformedFile = preview.transformedFile(pageKey),
                     )
@@ -475,6 +483,8 @@ private fun PhotoPageInfo(
     onSetLabel: (mediaId: Long, label: PhotoCategory?) -> Unit,
     onDelete: (PhotoEntity) -> Unit,
     onHide: ((PhotoEntity) -> Unit)? = null,
+    onUpscale: ((PhotoEntity) -> Unit)? = null,
+    onRemoveWatermark: ((PhotoEntity) -> Unit)? = null,
     activeMode: ObfuscateMode? = null,
     transformedFile: File? = null,
 ) {
@@ -611,24 +621,61 @@ private fun PhotoPageInfo(
 
     Spacer(Modifier.height(10.dp))
     val shareScope = rememberCoroutineScope()
+    var showToolsMenu by remember { mutableStateOf(false) }
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         val btnPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp)
-        FilledTonalButton(
-            onClick = {
-                // 左上角已选混淆/解混淆时，用处理后的图片设为壁纸
-                when {
-                    activeMode != null && transformedFile != null -> setFileAsWallpaper(context, transformedFile)
-                    activeMode != null -> Toast.makeText(context, "${activeMode.label}处理中，请稍候", Toast.LENGTH_SHORT).show()
-                    else -> setAsWallpaper(context, photo.uri)
+        // 设为壁纸、图片超分（以及后续的去水印等图片处理功能）统一收进「工具」菜单
+        Box {
+            FilledTonalButton(
+                onClick = { showToolsMenu = true },
+                contentPadding = btnPadding,
+                modifier = Modifier.height(36.dp),
+            ) {
+                Text("工具", style = MaterialTheme.typography.labelLarge)
+            }
+            CompactPopupMenu(
+                expanded = showToolsMenu,
+                onDismissRequest = { showToolsMenu = false },
+                width = 188.dp,
+            ) {
+                CompactMenuItem(
+                    text = "设为壁纸",
+                    onClick = {
+                        showToolsMenu = false
+                        // 左上角已选混淆/解混淆时，用处理后的图片设为壁纸
+                        when {
+                            activeMode != null && transformedFile != null -> setFileAsWallpaper(context, transformedFile)
+                            activeMode != null -> Toast.makeText(context, "${activeMode.label}处理中，请稍候", Toast.LENGTH_SHORT).show()
+                            else -> setAsWallpaper(context, photo.uri)
+                        }
+                    },
+                )
+                if (onUpscale != null) {
+                    val upscaleReady = AppFeatures.hasSuperResolution
+                    CompactMenuItem(
+                        text = if (upscaleReady) "图片超分" else "图片超分（需安装插件）",
+                        enabled = upscaleReady,
+                        onClick = {
+                            showToolsMenu = false
+                            onUpscale(photo)
+                        },
+                    )
                 }
-            },
-            contentPadding = btnPadding,
-            modifier = Modifier.height(36.dp),
-        ) {
-            Text("设为壁纸", style = MaterialTheme.typography.labelLarge)
+                if (onRemoveWatermark != null) {
+                    val wmReady = AppFeatures.hasWatermarkRemoval
+                    CompactMenuItem(
+                        text = if (wmReady) "去水印" else "去水印（需安装插件）",
+                        enabled = wmReady,
+                        onClick = {
+                            showToolsMenu = false
+                            onRemoveWatermark(photo)
+                        },
+                    )
+                }
+            }
         }
         Spacer(Modifier.width(8.dp))
         ShareMenuButton(

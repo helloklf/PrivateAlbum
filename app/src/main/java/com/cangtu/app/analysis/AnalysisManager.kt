@@ -8,7 +8,7 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import com.cangtu.app.AppFeatures
 import com.cangtu.app.data.HashName
-import com.cangtu.app.engine.EngineManager
+import com.cangtu.app.engine.PluginManager
 import com.cangtu.app.data.MediaItem
 import com.cangtu.app.data.MediaStoreScanner
 import com.cangtu.app.data.PhotoCategory
@@ -62,7 +62,7 @@ data class EmbeddingIndexProgress(
 class AnalysisManager(
     private val context: Context,
     private val dao: PhotoDao,
-    private val engines: EngineManager,
+    private val engines: PluginManager,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val _progress = MutableStateFlow(AnalysisProgress())
@@ -77,6 +77,10 @@ class AnalysisManager(
     /** 是否暂停了扫描分析（相册瘦身等批量操作进行中）：暂停期间 start 一律忽略，避免抢 CPU 和扫完又被移走 */
     @Volatile
     private var paused = false
+
+    /** 正在扫描/分析时又收到强制重新分析请求（如刚安装识别引擎），等当前任务结束后再补跑一次 */
+    @Volatile
+    private var pendingForce = false
 
     /** 暂停扫描/识别与相似索引补建（会取消正在跑的任务，已完成的结果已逐批落库） */
     @Synchronized
@@ -103,18 +107,29 @@ class AnalysisManager(
             Log.i(TAG, "扫描分析处于暂停中，跳过本次启动")
             return
         }
-        if (job?.isActive == true) return
+        if (job?.isActive == true) {
+            // 正在扫描/分析期间又要求强制重新分析（如刚安装识别引擎）：记下来，等当前任务结束后再跑一次
+            if (force) pendingForce = true
+            return
+        }
         // 强制重新分析会重算全部特征向量，正在跑的补建任务没必要继续
         if (force) embedJob?.cancel()
         job = scope.launch {
-            try {
-                run(force)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                // 分析在后台协程里跑，任何未捕获异常都不能让它把整个 App 带走
-                Log.w(TAG, "分析异常终止", e)
-                _progress.value = AnalysisProgress(AnalysisProgress.Phase.ERROR, message = "分析出错：${e.message ?: e.javaClass.simpleName}")
+            var runForce = force
+            while (true) {
+                try {
+                    run(runForce)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    // 分析在后台协程里跑，任何未捕获异常都不能让它把整个 App 带走
+                    Log.w(TAG, "分析异常终止", e)
+                    _progress.value = AnalysisProgress(AnalysisProgress.Phase.ERROR, message = "分析出错：${e.message ?: e.javaClass.simpleName}")
+                }
+                if (!pendingForce || paused) break
+                pendingForce = false
+                runForce = true
+                embedJob?.cancel()
             }
             // 扫描/分析结束后，后台给缺特征向量的历史照片补建相似索引（未安装识别引擎插件时没有模型，不执行）
             if (!paused && AppFeatures.hasRecognitionEngine) startEmbeddingIndex()

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- 插件运行时只作为 zip 容器被宿主进程内加载，testOnly 让系统安装器拒绝直接安装 -->
+    <application
+        android:label="藏图插件运行时"
+        android:testOnly="true">
+        <meta-data
+            android:name="com.cangtu.plugin.api"
+            android:value="${pluginApi}" />
+    </application>
+
+</manifest>

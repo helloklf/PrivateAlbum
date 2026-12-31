@@ -258,6 +258,8 @@ internal fun PhotoGroupDetailScreen(
     onRename: (String) -> Unit,
     onDissolve: () -> Unit,
     onHide: ((PhotoEntity) -> Unit)? = null,
+    onUpscale: ((PhotoEntity) -> Unit)? = null,
+    onRemoveWatermark: ((PhotoEntity) -> Unit)? = null,
     onFindSimilar: ((PhotoEntity) -> Unit)? = null,
 ) {
     val context = LocalContext.current
@@ -596,6 +598,18 @@ internal fun PhotoGroupDetailScreen(
             onCurrentChange = { selectedId = it.mediaId },
             onDelete = { photo -> deletePhotos(listOf(photo.mediaId)) },
             onHide = onHide,
+            onUpscale = onUpscale?.let { cb ->
+                { photo ->
+                    selectedId = null
+                    cb(photo)
+                }
+            },
+            onRemoveWatermark = onRemoveWatermark?.let { cb ->
+                { photo ->
+                    selectedId = null
+                    cb(photo)
+                }
+            },
             onFindSimilar = onFindSimilar?.let { cb ->
                 { photo ->
                     selectedId = null

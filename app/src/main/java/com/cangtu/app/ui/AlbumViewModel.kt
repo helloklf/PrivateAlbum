@@ -16,7 +16,9 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import com.cangtu.app.CangTuApp
 import com.cangtu.app.analysis.AnalysisProgress
 import com.cangtu.app.analysis.EmbeddingIndexProgress
-import com.cangtu.app.engine.EngineState
+import com.cangtu.app.engine.PluginKind
+import com.cangtu.app.image.NormalizedRect
+import com.cangtu.app.engine.PluginState
 import com.cangtu.app.analysis.SimilarResults
 import com.cangtu.app.analysis.SimilarSearch
 import com.cangtu.app.data.PhotoCategory
@@ -101,6 +103,21 @@ data class MediaScanState(
     val total: Int = 0,
 )
 
+/** 去水印临时结果（等待用户选择保存或丢弃） */
+data class WatermarkResult(
+    val filePath: String,
+    val width: Int,
+    val height: Int,
+)
+
+/** 超分临时结果（等待用户选择保存或丢弃） */
+data class UpscaleResult(
+    val filePath: String,
+    val width: Int,
+    val height: Int,
+    val scale: Int,
+)
+
 class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
 
     private val dao = app.database.photoDao()
@@ -122,16 +139,147 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
 
     fun startAnalysis(force: Boolean = false) = manager.start(force)
 
-    // ---------------- 识别引擎插件 ----------------
+    // ---------------- 插件（识别引擎 / 超分 / 运行时） ----------------
 
-    /** 识别引擎插件状态（安装/下载进度/加载结果），由 EngineManager 维护 */
-    val engineState: StateFlow<EngineState> = app.engineManager.state
-    /** 引擎安装成功事件：界面收到后触发重新分析，把之前的轻量扫描结果补成带模型识别的结果 */
-    val engineInstallEvents = app.engineManager.installEvents
-    fun downloadEngine() = app.engineManager.downloadAndInstall()
-    fun cancelEngineDownload() = app.engineManager.cancelDownload()
-    fun installEngineFromUri(uri: android.net.Uri) = app.engineManager.installFromUri(uri)
-    fun uninstallEngine() = app.engineManager.uninstall()
+    /** 各插件状态（安装/下载进度/加载结果），由 PluginManager 维护 */
+    val pluginStates: StateFlow<Map<PluginKind, PluginState>> = app.pluginManager.states
+    /** 插件安装成功事件：界面收到识别引擎安装成功后触发重新分析 */
+    val pluginInstallEvents = app.pluginManager.installEvents
+    /** 一次性提示（导入失败等） */
+    val pluginNotices = app.pluginManager.notices
+    fun downloadPlugin(kind: PluginKind) = app.pluginManager.downloadAndInstall(kind)
+    fun cancelPluginDownload(kind: PluginKind) = app.pluginManager.cancelDownload(kind)
+    fun installPluginFromUri(uri: android.net.Uri) = app.pluginManager.installFromUri(uri)
+    fun uninstallPlugin(kind: PluginKind) = app.pluginManager.uninstall(kind)
+    fun clearPluginError(kind: PluginKind) = app.pluginManager.clearError(kind)
+
+    /**
+     * 对指定图片执行超分，结果写入临时文件供对比预览；保存还是丢弃由用户决定。
+     * 进度通过 onProgress 回调 0..1（在工作线程上回调）。
+     */
+    suspend fun upscaleToTemp(
+        photo: PhotoEntity,
+        scale: Int,
+        onProgress: (Float) -> Unit,
+        isCancelled: () -> Boolean,
+        denoiseMode: String = com.cangtu.app.image.ImageTool.DENOISE_STANDARD,
+    ): Result<UpscaleResult> =
+        withContext(Dispatchers.Default) {
+            val tool = app.pluginManager.imageTool()
+                ?: return@withContext Result.failure(IllegalStateException("超分插件未安装或加载失败"))
+            val tmp = File(app.cacheDir, "sr_${photo.mediaId}_${scale}x_${System.currentTimeMillis()}.jpg")
+            val result = runCatching {
+                val out = tool.upscale(photo.uri, scale, tmp.absolutePath, onProgress, isCancelled, denoiseMode)
+                UpscaleResult(out.outputPath, out.width, out.height, scale)
+            }
+            if (result.isFailure) runCatching { tmp.delete() }
+            result
+        }
+
+    /** 把超分结果保存到系统相册 Pictures/CangTu/，保存成功后删除临时文件 */
+    suspend fun saveUpscaleToAlbum(photo: PhotoEntity, result: UpscaleResult): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val tmp = File(result.filePath)
+                if (!tmp.exists()) throw IllegalStateException("超分结果文件已丢失")
+                val resolver = app.contentResolver
+                val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US).format(java.util.Date())
+                val baseName = photo.displayName.substringBeforeLast('.', photo.displayName)
+                val values = android.content.ContentValues().apply {
+                    put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, "${baseName}_超分${result.scale}x_$stamp.jpg")
+                    put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+                    put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/CangTu/")
+                    put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+                val collection = android.provider.MediaStore.Images.Media.getContentUri(android.provider.MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                val uri = resolver.insert(collection, values) ?: throw java.io.IOException("保存到相册失败")
+                try {
+                    val out = resolver.openOutputStream(uri) ?: throw java.io.IOException("写入相册失败")
+                    out.use { o ->
+                        tmp.inputStream().use { i -> i.copyTo(o) }
+                    }
+                    values.clear()
+                    values.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0)
+                    resolver.update(uri, values, null, null)
+                } catch (e: Throwable) {
+                    runCatching { resolver.delete(uri, null, null) }
+                    throw e
+                }
+                tmp.delete()
+                Unit
+            }
+        }
+
+    /** 丢弃超分临时结果（删除临时文件） */
+    fun discardUpscaleResult(result: UpscaleResult) {
+        runCatching { File(result.filePath).delete() }
+    }
+
+    // ---------------- 去水印 ----------------
+
+    /** 自动检测右下角水印区域，检测不到返回 null（未安装去水印插件/识别引擎时也会返回 null） */
+    suspend fun detectWatermark(photo: PhotoEntity): NormalizedRect? = withContext(Dispatchers.Default) {
+        val tool = app.pluginManager.watermarkTool() ?: return@withContext null
+        runCatching { tool.detectWatermark(photo.uri) }.getOrNull()
+    }
+
+    /** 对指定区域执行去水印，结果写入临时文件供对比预览；保存还是丢弃由用户决定 */
+    suspend fun removeWatermarkToTemp(
+        photo: PhotoEntity,
+        region: NormalizedRect,
+        onProgress: (Float) -> Unit,
+        isCancelled: () -> Boolean,
+    ): Result<WatermarkResult> = withContext(Dispatchers.Default) {
+        val tool = app.pluginManager.watermarkTool()
+            ?: return@withContext Result.failure(IllegalStateException("去水印插件未安装或加载失败"))
+        val tmp = File(app.cacheDir, "wm_${photo.mediaId}_${System.currentTimeMillis()}.jpg")
+        val result = runCatching {
+            val out = tool.removeWatermark(photo.uri, region, tmp.absolutePath, onProgress, isCancelled)
+            WatermarkResult(out.outputPath, out.width, out.height)
+        }
+        if (result.isFailure) runCatching { tmp.delete() }
+        result
+    }
+
+    /** 把去水印结果保存到系统相册 Pictures/CangTu/，保存成功后删除临时文件 */
+    suspend fun saveWatermarkToAlbum(photo: PhotoEntity, result: WatermarkResult): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val tmp = File(result.filePath)
+                if (!tmp.exists()) throw IllegalStateException("去水印结果文件已丢失")
+                val resolver = app.contentResolver
+                val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US).format(java.util.Date())
+                val baseName = photo.displayName.substringBeforeLast('.', photo.displayName)
+                val values = android.content.ContentValues().apply {
+                    put(android.provider.MediaStore.MediaColumns.DISPLAY_NAME, "${baseName}_去水印_$stamp.jpg")
+                    put(android.provider.MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+                    put(android.provider.MediaStore.MediaColumns.RELATIVE_PATH, "Pictures/CangTu/")
+                    put(android.provider.MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+                val collection = android.provider.MediaStore.Images.Media.getContentUri(android.provider.MediaStore.VOLUME_EXTERNAL_PRIMARY)
+                val uri = resolver.insert(collection, values) ?: throw java.io.IOException("保存到相册失败")
+                try {
+                    val out = resolver.openOutputStream(uri) ?: throw java.io.IOException("写入相册失败")
+                    out.use { o ->
+                        tmp.inputStream().use { i -> i.copyTo(o) }
+                    }
+                    values.clear()
+                    values.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0)
+                    resolver.update(uri, values, null, null)
+                } catch (e: Throwable) {
+                    runCatching { resolver.delete(uri, null, null) }
+                    throw e
+                }
+                tmp.delete()
+                Unit
+            }
+        }
+
+    /** 丢弃去水印临时结果（删除临时文件） */
+    fun discardWatermarkResult(result: WatermarkResult) {
+        runCatching { File(result.filePath).delete() }
+    }
+
     /** 暂停图片扫描识别与相似索引进度（相册瘦身期间调用） */
     fun pauseAnalysis() = manager.pause()
     /** 恢复图片扫描识别（相册瘦身结束/取消后调用） */

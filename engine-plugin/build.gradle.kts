@@ -16,8 +16,8 @@ android {
         minSdk = 30
         targetSdk = 35
         // 插件包版本（与宿主版本独立演进），宿主安装时读取 versionCode/versionName 做校验与展示
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1.0"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
@@ -25,6 +25,7 @@ android {
         resourceConfigurations += listOf("zh", "en")
         // 宿主读取的引擎接口版本号，接口不兼容时宿主会拒绝加载旧插件
         manifestPlaceholders["engineApi"] = "1"
+        manifestPlaceholders["pluginApi"] = "1"
     }
 
     buildTypes {
@@ -65,5 +66,6 @@ dependencies {
     implementation(libs.kotlinx.coroutines.play.services)
     implementation(libs.mlkit.face.detection)
     implementation(libs.mlkit.text.recognition.chinese)
-    implementation(libs.onnxruntime.android)
+    // ONNX Runtime 改由运行时插件提供（宿主以运行时插件 ClassLoader 作为父加载器）
+    compileOnly(libs.onnxruntime.android)
 }

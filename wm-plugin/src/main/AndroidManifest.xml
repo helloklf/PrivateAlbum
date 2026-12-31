@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- 去水印插件只作为 zip 容器被宿主进程内加载，testOnly 让系统安装器拒绝直接安装 -->
+    <application
+        android:label="藏图去水印插件"
+        android:testOnly="true">
+        <meta-data
+            android:name="com.cangtu.plugin.api"
+            android:value="${pluginApi}" />
+        <!-- 复用运行时插件里的 ONNX Runtime，安装/加载前需要先有运行时插件 -->
+        <meta-data
+            android:name="com.cangtu.plugin.requiresRuntime"
+            android:value="true" />
+    </application>
+
+</manifest>

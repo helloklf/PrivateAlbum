@@ -23,3 +23,6 @@
 # Kotlin 类/成员改名（如 Continuation -> b2.d），插件调用或实现时方法签名对不上，会报
 # AbstractMethodError / NoSuchMethodError，因此标准库保持原样（体积只增加约 1MB）
 -keep class kotlin.** { *; }
+
+# 图像处理工具插件接口与结果类型（超分/去水印等插件实现）
+-keep class com.cangtu.app.image.** { *; }

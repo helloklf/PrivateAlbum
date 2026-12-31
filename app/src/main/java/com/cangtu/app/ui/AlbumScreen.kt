@@ -139,7 +139,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import com.cangtu.app.AppFeatures
-import com.cangtu.app.engine.EngineState
+import com.cangtu.app.engine.PluginKind
+import com.cangtu.app.engine.PluginState
 import com.cangtu.app.analysis.AnalysisProgress
 import com.cangtu.app.data.ChatImageSource
 import com.cangtu.app.data.PhotoCategory
@@ -375,7 +376,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
     val opProgress by vm.opProgress.collectAsStateWithLifecycle()
     val cloudAuth by vm.cloudAuth.collectAsStateWithLifecycle()
     val photoGroups by vm.photoGroups.collectAsStateWithLifecycle()
-    val engineState by vm.engineState.collectAsStateWithLifecycle()
+    val pluginStates by vm.pluginStates.collectAsStateWithLifecycle()
 
     var hasFull by remember { mutableStateOf(PermissionUtil.hasFullAccess(context)) }
     var hasPartial by remember { mutableStateOf(PermissionUtil.hasPartialAccess(context)) }
@@ -411,10 +412,18 @@ fun AlbumScreen(vm: AlbumViewModel) {
     }
     // 识别引擎插件刚安装完成：重新分析全部照片，把之前的轻量扫描结果补成带模型识别的结果
     LaunchedEffect(Unit) {
-        vm.engineInstallEvents.collect {
-            if (PermissionUtil.hasFullAccess(context) || PermissionUtil.hasPartialAccess(context)) {
+        vm.pluginInstallEvents.collect { kind ->
+            if (kind == PluginKind.ENGINE &&
+                (PermissionUtil.hasFullAccess(context) || PermissionUtil.hasPartialAccess(context))
+            ) {
                 vm.startAnalysis(force = true)
             }
+        }
+    }
+    // 插件导入/安装失败等一次性提示
+    LaunchedEffect(Unit) {
+        vm.pluginNotices.collect { msg ->
+            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
         }
     }
     // 从系统设置/其他页面回来时刷新权限并检查新照片
@@ -457,10 +466,14 @@ fun AlbumScreen(vm: AlbumViewModel) {
     // 打开详情时冻结的浏览序列（当前筛选结果的 id 顺序），用于详情弹窗左右横滑切换上一张/下一张
     var detailIds by remember { mutableStateOf<List<Long>>(emptyList()) }
     var showRescanDialog by remember { mutableStateOf(false) }
-    var showEngineDialog by remember { mutableStateOf(false) }
-    // 从本地文件导入引擎包（不经过网络，离线安装/开发调试用）
-    val engineImportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) vm.installEngineFromUri(uri)
+    var showPluginsDialog by remember { mutableStateOf(false) }
+    // 当前正在超分的图片
+    var upscaleTarget by remember { mutableStateOf<PhotoEntity?>(null) }
+    // 当前正在去水印的图片
+    var watermarkTarget by remember { mutableStateOf<PhotoEntity?>(null) }
+    // 从本地文件导入插件包（自动识别是运行时 / 识别引擎 / 超分插件）
+    val pluginImportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) vm.installPluginFromUri(uri)
     }
     // 「相册瘦身」全流程共用一个弹窗，随阶段切换内容：检索比对 -> 选择方式 -> 确认 -> 执行 -> 结果提示
     var cleanupStage by remember { mutableStateOf(CleanupStage.HIDDEN) }
@@ -1074,11 +1087,11 @@ fun AlbumScreen(vm: AlbumViewModel) {
                                                     thickness = 1.dp,
                                                     color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.3f),
                                                 )
-                                                // 识别引擎插件入口（模型/识别组件以应用内下载的插件提供）
+                                                // 插件管理入口（识别引擎 / 超分 / 运行时以应用内下载的插件提供）
                                                 Surface(
                                                     onClick = {
                                                         showMenu = false
-                                                        showEngineDialog = true
+                                                        showPluginsDialog = true
                                                     },
                                                     modifier = Modifier.fillMaxWidth().height(52.dp),
                                                     shape = RoundedCornerShape(18.dp),
@@ -1092,21 +1105,12 @@ fun AlbumScreen(vm: AlbumViewModel) {
                                                     ) {
                                                         Column(Modifier.weight(1f)) {
                                                             Text(
-                                                                "识别引擎",
+                                                                "插件管理",
                                                                 style = MaterialTheme.typography.titleSmall,
                                                                 fontWeight = FontWeight.SemiBold,
                                                             )
                                                             Text(
-                                                                text = when (engineState.busy) {
-                                                                    EngineState.Busy.DOWNLOADING -> "正在下载 ${(engineState.progress * 100).roundToInt()}%"
-                                                                    EngineState.Busy.INSTALLING -> "正在安装…"
-                                                                    EngineState.Busy.LOADING -> "正在加载…"
-                                                                    EngineState.Busy.NONE -> when {
-                                                                        engineState.engineActive -> "已安装 v${engineState.installedVersion.orEmpty()} · 点击管理"
-                                                                        engineState.installedVersion != null -> "加载失败 · 点击查看"
-                                                                        else -> "未安装 · 点击下载"
-                                                                    }
-                                                                },
+                                                                text = pluginMenuSummary(pluginStates),
                                                                 style = MaterialTheme.typography.labelSmall,
                                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                                 maxLines = 1,
@@ -1114,7 +1118,7 @@ fun AlbumScreen(vm: AlbumViewModel) {
                                                             )
                                                         }
                                                         Text(
-                                                            if (engineState.engineActive) "管理" else "前往",
+                                                            "管理",
                                                             style = MaterialTheme.typography.labelMedium,
                                                             color = MaterialTheme.colorScheme.primary,
                                                         )
@@ -1533,18 +1537,18 @@ fun AlbumScreen(vm: AlbumViewModel) {
         }
     }
 
-    if (showEngineDialog) {
-        EngineDialog(
-            state = engineState,
-            onDismiss = { showEngineDialog = false },
-            onDownload = { vm.downloadEngine() },
-            onCancelDownload = { vm.cancelEngineDownload() },
+    if (showPluginsDialog) {
+        PluginsDialog(
+            states = pluginStates,
+            onDismiss = { showPluginsDialog = false },
+            onDownload = { vm.downloadPlugin(it) },
+            onCancelDownload = { vm.cancelPluginDownload(it) },
             onImport = {
-                engineImportLauncher.launch(
+                pluginImportLauncher.launch(
                     arrayOf("application/zip", "*/*"),
                 )
             },
-            onUninstall = { vm.uninstallEngine() },
+            onUninstall = { vm.uninstallPlugin(it) },
         )
     }
 
@@ -1767,6 +1771,15 @@ fun AlbumScreen(vm: AlbumViewModel) {
                 startDelete(listOf(photo.mediaId))
             },
             onHide = { photo -> beginHide(listOf(photo.mediaId)) },
+            onUpscale = { photo ->
+                // 超分界面需要铺满整个 Activity 窗口，先收起详情底部弹窗（独立窗口会盖住全屏界面）
+                selectedId = null
+                upscaleTarget = photo
+            },
+            onRemoveWatermark = { photo ->
+                selectedId = null
+                watermarkTarget = photo
+            },
             onFindSimilar = { photo ->
                 selectedId = null
                 similarSourceId = photo.mediaId
@@ -1812,6 +1825,8 @@ fun AlbumScreen(vm: AlbumViewModel) {
                         onRename = { name -> vm.renamePhotoGroup(group.id, name) },
                         onDissolve = { vm.dissolvePhotoGroup(group.id) },
                         onHide = { photo -> beginHide(listOf(photo.mediaId)) },
+                        onUpscale = { photo -> upscaleTarget = photo },
+                        onRemoveWatermark = { photo -> watermarkTarget = photo },
                         onFindSimilar = { photo -> similarSourceId = photo.mediaId },
                     )
                 }
@@ -1844,6 +1859,14 @@ fun AlbumScreen(vm: AlbumViewModel) {
                 )
             }
         }
+    }
+
+    // 超分/去水印独立界面：作为根布局最后一个子项铺满全屏（在详情弹窗/图集详情/相似图片等所有内容之上）
+    upscaleTarget?.let { photo ->
+        UpscaleScreen(photo = photo, vm = vm, onClose = { upscaleTarget = null })
+    }
+    watermarkTarget?.let { photo ->
+        WatermarkScreen(photo = photo, vm = vm, onClose = { watermarkTarget = null })
     }
     }
 }
@@ -2630,4 +2653,34 @@ internal fun PhotoCell(
             }
         }
     }
+}
+
+
+/** 菜单里插件管理入口的状态摘要 */
+private fun pluginMenuSummary(states: Map<PluginKind, PluginState>): String {
+    val busy = PluginKind.entries.firstOrNull {
+        states[it]?.busy?.let { b -> b != PluginState.Busy.NONE } == true
+    }
+    if (busy != null) {
+        val st = states[busy]!!
+        return when (st.busy) {
+            PluginState.Busy.DOWNLOADING -> "正在下载${busy.displayName} ${(st.progress * 100).roundToInt()}%"
+            PluginState.Busy.INSTALLING -> "正在安装${busy.displayName}…"
+            PluginState.Busy.LOADING -> "正在加载${busy.displayName}…"
+            PluginState.Busy.NONE -> ""
+        }
+    }
+    val engine = states[PluginKind.ENGINE] ?: PluginState()
+    val sr = states[PluginKind.SR] ?: PluginState()
+    val engineText = when {
+        engine.active -> "识别 v${engine.installedVersion.orEmpty()}"
+        engine.installedVersion != null -> "识别加载失败"
+        else -> "识别未安装"
+    }
+    val srText = when {
+        sr.active -> "超分 v${sr.installedVersion.orEmpty()}"
+        sr.installedVersion != null -> "超分加载失败"
+        else -> "超分未安装"
+    }
+    return "$engineText · $srText"
 }

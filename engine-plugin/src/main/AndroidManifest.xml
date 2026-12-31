@@ -9,6 +9,13 @@
         <meta-data
             android:name="com.cangtu.engine.api"
             android:value="${engineApi}" />
+        <meta-data
+            android:name="com.cangtu.plugin.api"
+            android:value="${pluginApi}" />
+        <!-- 新版引擎包不再自带 ONNX Runtime，依赖运行时插件 -->
+        <meta-data
+            android:name="com.cangtu.plugin.requiresRuntime"
+            android:value="true" />
     </application>
 
 </manifest>

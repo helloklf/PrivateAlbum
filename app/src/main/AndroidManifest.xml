@@ -34,8 +34,10 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.CangTu">
+        <!-- 旋转/窗口尺寸变化不重建 Activity：超分、去水印等耗时处理中旋转屏幕时保持处理状态与进度不丢失 -->
         <activity
             android:name=".MainActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
             android:exported="true"
             android:theme="@style/Theme.CangTu"
             android:windowSoftInputMode="adjustResize">

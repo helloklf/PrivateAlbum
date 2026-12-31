@@ -26,3 +26,6 @@ rootProject.name = "CangTu"
 include(":app")
 include(":engine-common")
 include(":engine-plugin")
+include(":runtime-plugin")
+include(":sr-plugin")
+include(":wm-plugin")
