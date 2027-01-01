@@ -263,6 +263,8 @@ fun UpscaleScreen(
                                                 .onSuccess {
                                                     saving = false
                                                     Toast.makeText(context, "已保存到相册 Pictures/CangTu", Toast.LENGTH_LONG).show()
+                                                    // 媒体库已扫描完成，再触发应用内增量扫描，让新图立即出现在首页列表
+                                                    vm.startAnalysis()
                                                     onClose()
                                                 }
                                                 .onFailure {

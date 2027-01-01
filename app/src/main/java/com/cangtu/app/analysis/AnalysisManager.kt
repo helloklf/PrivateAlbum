@@ -82,6 +82,10 @@ class AnalysisManager(
     @Volatile
     private var pendingForce = false
 
+    /** 正在扫描/分析时又收到增量扫描请求（如保存/恢复新图后），等当前任务结束后再补扫一次，避免新图漏掉 */
+    @Volatile
+    private var pendingRescan = false
+
     /** 暂停扫描/识别与相似索引补建（会取消正在跑的任务，已完成的结果已逐批落库） */
     @Synchronized
     fun pause() {
@@ -109,11 +113,18 @@ class AnalysisManager(
         }
         if (job?.isActive == true) {
             // 正在扫描/分析期间又要求强制重新分析（如刚安装识别引擎）：记下来，等当前任务结束后再跑一次
-            if (force) pendingForce = true
+            if (force) {
+                pendingForce = true
+                pendingRescan = false
+            } else {
+                // 普通增量扫描请求：当前任务可能已经扫过相册快照、看不到刚保存/恢复的新图，结束后再补扫一次
+                pendingRescan = true
+            }
             return
         }
         // 强制重新分析会重算全部特征向量，正在跑的补建任务没必要继续
         if (force) embedJob?.cancel()
+        pendingRescan = false
         job = scope.launch {
             var runForce = force
             while (true) {
@@ -126,10 +137,20 @@ class AnalysisManager(
                     Log.w(TAG, "分析异常终止", e)
                     _progress.value = AnalysisProgress(AnalysisProgress.Phase.ERROR, message = "分析出错：${e.message ?: e.javaClass.simpleName}")
                 }
-                if (!pendingForce || paused) break
-                pendingForce = false
-                runForce = true
-                embedJob?.cancel()
+                if (paused) break
+                if (pendingForce) {
+                    pendingForce = false
+                    pendingRescan = false
+                    runForce = true
+                    embedJob?.cancel()
+                    continue
+                }
+                if (pendingRescan) {
+                    pendingRescan = false
+                    runForce = false
+                    continue
+                }
+                break
             }
             // 扫描/分析结束后，后台给缺特征向量的历史照片补建相似索引（未安装识别引擎插件时没有模型，不执行）
             if (!paused && AppFeatures.hasRecognitionEngine) startEmbeddingIndex()
