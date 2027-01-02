@@ -118,6 +118,12 @@ data class UpscaleResult(
     val scale: Int,
 )
 
+/** 从隐私相册详情进入图片工具时携带的分类：处理结果可额外「保存到隐私相册」 */
+data class PrivacySaveTarget(
+    /** 保存进隐私相册时归入的分类 key（见 PhotoCategory） */
+    val categoryKey: String,
+)
+
 class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
 
     private val dao = app.database.photoDao()
@@ -413,6 +419,121 @@ class AlbumViewModel(private val app: CangTuApp) : AndroidViewModel(app) {
     /** 丢弃去水印临时结果（删除临时文件） */
     fun discardWatermarkResult(result: WatermarkResult) {
         runCatching { File(result.filePath).delete() }
+    }
+
+    // ---------------- 图片工具结果保存到隐私相册 ----------------
+
+    /**
+     * 把工具生成的临时文件导入隐私相册（Pictures/.PrivateAlbum/<分类>/，文件名为内容 SHA-256，
+     * 与原隐藏照片一致），写入数据库与清单并触发后台上传。调用方负责传入的临时文件生命周期。
+     */
+    private suspend fun importGeneratedToPrivacyAlbum(temp: File, displayName: String, categoryKey: String) {
+        if (!temp.exists() || temp.length() <= 0L) throw IllegalStateException("处理结果文件已丢失")
+        if (!privateAlbum.canAccessHiddenFiles()) {
+            throw IllegalStateException("需要 root 或已授权 Pictures 目录才能写入隐私相册")
+        }
+        val sha = HashName.sha256File(temp)
+        val ext = HashName.extFromName(displayName) ?: "jpg"
+        val hiddenName = HashName.fileName(sha, ext)
+        val existingMin = listOfNotNull(
+            dao.getHidden().minOfOrNull { it.mediaId },
+            dao.minCloudBackupMediaId(),
+            0L,
+        ).min()
+        val mediaId = existingMin - 1
+        val category = PhotoCategory.fromKey(categoryKey)
+        val row = privateAlbum.importHiddenFromTemp(
+            temp = temp,
+            categoryLabel = category.label,
+            fileName = hiddenName,
+            categoryKey = category.key,
+            mediaId = mediaId,
+            source = HiddenPhotoEntity.SOURCE_LOCAL,
+            displayName = displayName,
+        ) ?: throw IllegalStateException("写入隐私相册失败")
+        dao.upsertHidden(listOf(row))
+        runCatching { privateAlbum.writeHiddenManifest() }
+        autoUploadAfterHide()
+    }
+
+    /** 把超分结果另存一份到隐私相册（临时结果文件在成功后删除） */
+    suspend fun saveUpscaleResultToPrivacyAlbum(
+        photo: PhotoEntity,
+        result: UpscaleResult,
+        target: PrivacySaveTarget,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val tmp = File(result.filePath)
+            val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US).format(java.util.Date())
+            val baseName = photo.displayName.substringBeforeLast('.', photo.displayName)
+            val displayName = "${baseName}_超分${result.scale}x_$stamp.jpg"
+            importGeneratedToPrivacyAlbum(tmp, displayName, target.categoryKey)
+            runCatching { tmp.delete() }
+            Unit
+        }
+    }
+
+    /** 把去水印结果另存一份到隐私相册（临时结果文件在成功后删除） */
+    suspend fun saveWatermarkResultToPrivacyAlbum(
+        photo: PhotoEntity,
+        result: WatermarkResult,
+        target: PrivacySaveTarget,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val tmp = File(result.filePath)
+            val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US).format(java.util.Date())
+            val baseName = photo.displayName.substringBeforeLast('.', photo.displayName)
+            val displayName = "${baseName}_去水印_$stamp.jpg"
+            importGeneratedToPrivacyAlbum(tmp, displayName, target.categoryKey)
+            runCatching { tmp.delete() }
+            Unit
+        }
+    }
+
+    /** 压缩裁剪结果另存到隐私相册：本地编码到临时文件后导入，最后删除临时文件 */
+    suspend fun saveCropCompressToPrivacyAlbum(
+        photo: PhotoEntity,
+        crop: NormalizedRect,
+        format: String,
+        quality: Int,
+        scalePercent: Int,
+        target: PrivacySaveTarget,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val isPng = format == com.cangtu.app.data.CropCompressor.FORMAT_PNG
+            val ext = if (isPng) "png" else "jpg"
+            val tmp = File(app.cacheDir, "crop_${photo.mediaId}_${System.currentTimeMillis()}.$ext")
+            try {
+                com.cangtu.app.data.CropCompressor.encodeToFile(
+                    context = app,
+                    uri = Uri.parse(photo.uri),
+                    crop = crop,
+                    format = format,
+                    quality = quality,
+                    outFile = tmp,
+                    scalePercent = scalePercent,
+                )
+            } catch (e: OutOfMemoryError) {
+                runCatching { tmp.delete() }
+                throw IllegalStateException("内存不足，图片过大，无法裁剪")
+            } catch (e: Throwable) {
+                runCatching { tmp.delete() }
+                throw e
+            }
+            if (!tmp.exists() || tmp.length() <= 0L) {
+                runCatching { tmp.delete() }
+                throw IllegalStateException("图片编码失败")
+            }
+            try {
+                val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US).format(java.util.Date())
+                val baseName = photo.displayName.substringBeforeLast('.', photo.displayName)
+                val displayName = "${baseName}_裁剪_$stamp.$ext"
+                importGeneratedToPrivacyAlbum(tmp, displayName, target.categoryKey)
+            } finally {
+                runCatching { tmp.delete() }
+            }
+            Unit
+        }
     }
 
     /** 暂停图片扫描识别与相似索引进度（相册瘦身期间调用） */

@@ -131,12 +131,14 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.cangtu.app.AppFeatures
 import com.cangtu.app.data.Cloud139Client
 import com.cangtu.app.data.Cloud139Store
 import com.cangtu.app.data.CloudBackupManager
 import com.cangtu.app.data.HiddenPhotoEntity
 import com.cangtu.app.data.ImageObfuscator
 import com.cangtu.app.data.PhotoCategory
+import com.cangtu.app.data.PhotoEntity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -152,6 +154,61 @@ private val HiddenPathsSaver = listSaver<Set<String>, String>(
 )
 
 private enum class HiddenConfirmAction { RESTORE, DELETE }
+
+/** 隐私相册详情「工具」里可打开的图片处理界面 */
+private enum class HiddenImageTool { UPSCALE, WATERMARK, CROP }
+
+/** 从隐私相册详情打开图片工具时传给全屏工具界面的启动参数 */
+private data class HiddenToolLaunch(
+    val kind: HiddenImageTool,
+    val photo: PhotoEntity,
+    val privacyTarget: PrivacySaveTarget,
+)
+
+/**
+ * 为隐私相册/云端照片构造图片工具所需的 PhotoEntity：
+ * uri 通过 FileProvider 暴露已缓存的本地原图（hidden_detail / cloud139_view 目录），
+ * 宽高优先沿用详情页已解析的分辨率，缺失时现场解码图片头。
+ */
+private suspend fun buildHiddenToolPhoto(
+    context: Context,
+    file: File,
+    displayName: String,
+    categoryKey: String,
+    mediaId: Long,
+    knownSize: Pair<Int, Int>?,
+): PhotoEntity? = withContext(Dispatchers.IO) {
+    val uri = runCatching {
+        FileProvider.getUriForFile(context, context.packageName + ".fileprovider", file).toString()
+    }.getOrNull() ?: return@withContext null
+    val size = knownSize ?: run {
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        runCatching { BitmapFactory.decodeFile(file.absolutePath, opts) }
+        if (opts.outWidth > 0 && opts.outHeight > 0) opts.outWidth to opts.outHeight else null
+    }
+    val width = size?.first ?: 0
+    val height = size?.second ?: 0
+    PhotoEntity(
+        mediaId = mediaId,
+        uri = uri,
+        displayName = displayName,
+        bucketName = null,
+        dateModified = file.lastModified(),
+        dateTaken = 0L,
+        size = file.length(),
+        width = width,
+        height = height,
+        signature = "hidden-tool-${file.absolutePath}-${file.length()}",
+        analyzedAt = 0L,
+        category = categoryKey,
+        confidence = 0f,
+        reasons = "",
+        faceCount = 0,
+        animeScore = 0f,
+        realScore = 0f,
+        aspectRatio = if (width > 0 && height > 0) width.toFloat() / height else 1f,
+    )
+}
 
 /** 隐私相册右上角过滤条件：本地 4 项 + 云端浏览 3 项 */
 private enum class HiddenFilter(val label: String, val description: String, val isCloud: Boolean = false) {
@@ -321,6 +378,8 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
     var cloudBatchDeleteConfirm by remember { mutableStateOf(false) }
     var selectedTab by rememberSaveable { mutableStateOf(0) }
     var detailPath by rememberSaveable { mutableStateOf<String?>(null) }
+    // 从详情「工具」打开的图片处理界面（超分 / 去水印 / 压缩裁剪）
+    var toolLaunch by remember { mutableStateOf<HiddenToolLaunch?>(null) }
     var restoring by remember { mutableStateOf(false) }
     // 本地分类分页：横向滑动时画面跟手连续滑动，每个分组各自记住网格滚动位置
     val hiddenTabPagerState = rememberPagerState(
@@ -356,6 +415,31 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
     // 刚授权完读取隐藏原图（root/SAF）后，等云端列表加载好就自动开始上传待备份照片
     var autoUploadAfterPermission by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+
+    /** 从详情「工具」打开超分/去水印/压缩裁剪：先用本地缓存原图构造 PhotoEntity，成功后收起详情并打开全屏工具界面 */
+    fun openHiddenTool(
+        kind: HiddenImageTool,
+        file: File?,
+        displayName: String,
+        categoryKey: String,
+        mediaId: Long,
+        knownSize: Pair<Int, Int>?,
+        closeDetail: () -> Unit,
+    ) {
+        if (file == null) {
+            Toast.makeText(context, "原图加载中，请稍候", Toast.LENGTH_SHORT).show()
+            return
+        }
+        scope.launch {
+            val photo = buildHiddenToolPhoto(context, file, displayName, categoryKey, mediaId, knownSize)
+            if (photo == null) {
+                Toast.makeText(context, "无法打开原图", Toast.LENGTH_SHORT).show()
+            } else {
+                closeDetail()
+                toolLaunch = HiddenToolLaunch(kind, photo, PrivacySaveTarget(categoryKey))
+            }
+        }
+    }
 
     /** 打开云备份面板前检查是否已加入后台运行白名单；没有则先提示去设置（每次都提示，直到加入白名单） */
     fun openCloudSheetWithCheck() {
@@ -2172,24 +2256,87 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                     ) {
                         val btnPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp)
                         if (!isVideoItem) {
-                        FilledTonalButton(
-                            onClick = {
-                                // 左上角已选混淆/解混淆时，用处理后的图片设为壁纸
-                                if (activeMode != null && transformedFile == null) {
-                                    Toast.makeText(context, "${activeMode.label}处理中，请稍候", Toast.LENGTH_SHORT).show()
-                                    return@FilledTonalButton
-                                }
-                                val f = transformedFile ?: originalFile
-                                if (f == null) {
-                                    Toast.makeText(context, "原图加载中，请稍候", Toast.LENGTH_SHORT).show()
-                                } else {
-                                    setFileAsWallpaper(context, f)
-                                }
-                            },
-                            contentPadding = btnPadding,
-                            modifier = Modifier.height(36.dp),
-                        ) {
-                            Text("设为壁纸", style = MaterialTheme.typography.labelLarge)
+                        var showToolsMenu by remember { mutableStateOf(false) }
+                        Box {
+                            FilledTonalButton(
+                                onClick = { showToolsMenu = true },
+                                contentPadding = btnPadding,
+                                modifier = Modifier.height(36.dp),
+                            ) {
+                                Text("工具", style = MaterialTheme.typography.labelLarge)
+                            }
+                            CompactPopupMenu(
+                                expanded = showToolsMenu,
+                                onDismissRequest = { showToolsMenu = false },
+                                width = 188.dp,
+                            ) {
+                                CompactMenuItem(
+                                    text = "设为壁纸",
+                                    onClick = {
+                                        showToolsMenu = false
+                                        // 左上角已选混淆/解混淆时，用处理后的图片设为壁纸
+                                        if (activeMode != null && transformedFile == null) {
+                                            Toast.makeText(context, "${activeMode.label}处理中，请稍候", Toast.LENGTH_SHORT).show()
+                                        } else {
+                                            val f = transformedFile ?: originalFile
+                                            if (f == null) {
+                                                Toast.makeText(context, "原图加载中，请稍候", Toast.LENGTH_SHORT).show()
+                                            } else {
+                                                setFileAsWallpaper(context, f)
+                                            }
+                                        }
+                                    },
+                                )
+                                val srReady = AppFeatures.hasSuperResolution
+                                CompactMenuItem(
+                                    text = if (srReady) "图片超分" else "图片超分（需安装插件）",
+                                    enabled = srReady,
+                                    onClick = {
+                                        showToolsMenu = false
+                                        openHiddenTool(
+                                            kind = HiddenImageTool.UPSCALE,
+                                            file = originalFile,
+                                            displayName = item.displayName,
+                                            categoryKey = item.category,
+                                            mediaId = item.mediaId,
+                                            knownSize = resolutionMap[item.hiddenPath],
+                                            closeDetail = { detailPath = null },
+                                        )
+                                    },
+                                )
+                                val wmReady = AppFeatures.hasWatermarkRemoval
+                                CompactMenuItem(
+                                    text = if (wmReady) "去水印" else "去水印（需安装插件）",
+                                    enabled = wmReady,
+                                    onClick = {
+                                        showToolsMenu = false
+                                        openHiddenTool(
+                                            kind = HiddenImageTool.WATERMARK,
+                                            file = originalFile,
+                                            displayName = item.displayName,
+                                            categoryKey = item.category,
+                                            mediaId = item.mediaId,
+                                            knownSize = resolutionMap[item.hiddenPath],
+                                            closeDetail = { detailPath = null },
+                                        )
+                                    },
+                                )
+                                CompactMenuItem(
+                                    text = "压缩裁剪",
+                                    onClick = {
+                                        showToolsMenu = false
+                                        openHiddenTool(
+                                            kind = HiddenImageTool.CROP,
+                                            file = originalFile,
+                                            displayName = item.displayName,
+                                            categoryKey = item.category,
+                                            mediaId = item.mediaId,
+                                            knownSize = resolutionMap[item.hiddenPath],
+                                            closeDetail = { detailPath = null },
+                                        )
+                                    },
+                                )
+                            }
                         }
                         Spacer(Modifier.width(8.dp))
                         ShareMenuButton(
@@ -2621,24 +2768,89 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                     ) {
                         val btnPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp)
                         if (!isVideo) {
-                        FilledTonalButton(
-                            onClick = {
-                                // 左上角已选混淆/解混淆时，用处理后的图片设为壁纸
-                                if (activeMode != null && transformedFile == null) {
-                                    Toast.makeText(context, "${activeMode.label}处理中，请稍候", Toast.LENGTH_SHORT).show()
-                                    return@FilledTonalButton
-                                }
-                                val f = transformedFile ?: originalFile
-                                if (f == null) {
-                                    Toast.makeText(context, "原图加载中，请稍候", Toast.LENGTH_SHORT).show()
-                                } else {
-                                    setFileAsWallpaper(context, f)
-                                }
-                            },
-                            contentPadding = btnPadding,
-                            modifier = Modifier.height(36.dp),
-                        ) {
-                            Text("设为壁纸", style = MaterialTheme.typography.labelLarge)
+                        var showToolsMenu by remember { mutableStateOf(false) }
+                        val cloudToolMediaId = localMatch?.mediaId
+                            ?: -(kotlin.math.abs(cf.fileId.hashCode().toLong()) + 1L)
+                        Box {
+                            FilledTonalButton(
+                                onClick = { showToolsMenu = true },
+                                contentPadding = btnPadding,
+                                modifier = Modifier.height(36.dp),
+                            ) {
+                                Text("工具", style = MaterialTheme.typography.labelLarge)
+                            }
+                            CompactPopupMenu(
+                                expanded = showToolsMenu,
+                                onDismissRequest = { showToolsMenu = false },
+                                width = 188.dp,
+                            ) {
+                                CompactMenuItem(
+                                    text = "设为壁纸",
+                                    onClick = {
+                                        showToolsMenu = false
+                                        // 左上角已选混淆/解混淆时，用处理后的图片设为壁纸
+                                        if (activeMode != null && transformedFile == null) {
+                                            Toast.makeText(context, "${activeMode.label}处理中，请稍候", Toast.LENGTH_SHORT).show()
+                                        } else {
+                                            val f = transformedFile ?: originalFile
+                                            if (f == null) {
+                                                Toast.makeText(context, "原图加载中，请稍候", Toast.LENGTH_SHORT).show()
+                                            } else {
+                                                setFileAsWallpaper(context, f)
+                                            }
+                                        }
+                                    },
+                                )
+                                val srReady = AppFeatures.hasSuperResolution
+                                CompactMenuItem(
+                                    text = if (srReady) "图片超分" else "图片超分（需安装插件）",
+                                    enabled = srReady,
+                                    onClick = {
+                                        showToolsMenu = false
+                                        openHiddenTool(
+                                            kind = HiddenImageTool.UPSCALE,
+                                            file = originalFile,
+                                            displayName = cf.name,
+                                            categoryKey = cat.key,
+                                            mediaId = cloudToolMediaId,
+                                            knownSize = resolutionMap[cf.fileId],
+                                            closeDetail = { cloudDetailKey = null },
+                                        )
+                                    },
+                                )
+                                val wmReady = AppFeatures.hasWatermarkRemoval
+                                CompactMenuItem(
+                                    text = if (wmReady) "去水印" else "去水印（需安装插件）",
+                                    enabled = wmReady,
+                                    onClick = {
+                                        showToolsMenu = false
+                                        openHiddenTool(
+                                            kind = HiddenImageTool.WATERMARK,
+                                            file = originalFile,
+                                            displayName = cf.name,
+                                            categoryKey = cat.key,
+                                            mediaId = cloudToolMediaId,
+                                            knownSize = resolutionMap[cf.fileId],
+                                            closeDetail = { cloudDetailKey = null },
+                                        )
+                                    },
+                                )
+                                CompactMenuItem(
+                                    text = "压缩裁剪",
+                                    onClick = {
+                                        showToolsMenu = false
+                                        openHiddenTool(
+                                            kind = HiddenImageTool.CROP,
+                                            file = originalFile,
+                                            displayName = cf.name,
+                                            categoryKey = cat.key,
+                                            mediaId = cloudToolMediaId,
+                                            knownSize = resolutionMap[cf.fileId],
+                                            closeDetail = { cloudDetailKey = null },
+                                        )
+                                    },
+                                )
+                            }
                         }
                         Spacer(Modifier.width(8.dp))
                         ShareMenuButton(
@@ -2715,6 +2927,31 @@ fun PrivateAlbumScreen(vm: AlbumViewModel, onBack: () -> Unit) {
                 )
             }
             }
+        }
+    }
+
+    // 图片工具全屏界面（超分 / 去水印 / 压缩裁剪）：作为最后一个子项铺满全屏，返回后回到隐私相册列表
+    toolLaunch?.let { launch ->
+        val closeTool: () -> Unit = { toolLaunch = null }
+        when (launch.kind) {
+            HiddenImageTool.UPSCALE -> UpscaleScreen(
+                photo = launch.photo,
+                vm = vm,
+                onClose = closeTool,
+                privacyTarget = launch.privacyTarget,
+            )
+            HiddenImageTool.WATERMARK -> WatermarkScreen(
+                photo = launch.photo,
+                vm = vm,
+                onClose = closeTool,
+                privacyTarget = launch.privacyTarget,
+            )
+            HiddenImageTool.CROP -> CropCompressScreen(
+                photo = launch.photo,
+                vm = vm,
+                onClose = closeTool,
+                privacyTarget = launch.privacyTarget,
+            )
         }
     }
 }

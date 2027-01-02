@@ -85,6 +85,8 @@ fun CropCompressScreen(
     photo: PhotoEntity,
     vm: AlbumViewModel,
     onClose: () -> Unit,
+    /** 从隐私相册进入时非空：底部额外提供「保存到隐私相册」 */
+    privacyTarget: PrivacySaveTarget? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -97,6 +99,7 @@ fun CropCompressScreen(
     var scaleText by remember { mutableStateOf("100") }
     val scalePercent = (scaleText.toIntOrNull() ?: 100).coerceIn(1, 100)
     var saving by remember { mutableStateOf(false) }
+    var savingToPrivacy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var estimatedBytes by remember { mutableStateOf<Long?>(null) }
     var estimating by remember { mutableStateOf(true) }
@@ -119,7 +122,7 @@ fun CropCompressScreen(
         estimating = false
     }
 
-    val locked = saving
+    val locked = saving || savingToPrivacy
     val handleBack: () -> Unit = { if (!locked) onClose() }
 
     Surface(
@@ -139,7 +142,7 @@ fun CropCompressScreen(
                     .padding(horizontal = 4.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                IconButton(onClick = handleBack, enabled = !saving) {
+                IconButton(onClick = handleBack, enabled = !locked) {
                     Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
                 }
                 Text("压缩裁剪", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
@@ -152,7 +155,7 @@ fun CropCompressScreen(
                         quality = 95
                         scaleText = "100"
                     },
-                    enabled = !saving,
+                    enabled = !locked,
                 ) { Text("重置") }
             }
 
@@ -232,7 +235,7 @@ fun CropCompressScreen(
                         title = "PNG",
                         desc = "无损画质，文件较大",
                         selected = format == CropCompressor.FORMAT_PNG,
-                        enabled = !saving,
+                        enabled = !locked,
                         onClick = { format = CropCompressor.FORMAT_PNG },
                         modifier = Modifier.weight(1f),
                     )
@@ -240,7 +243,7 @@ fun CropCompressScreen(
                         title = "JPG",
                         desc = "有损压缩，文件较小",
                         selected = format == CropCompressor.FORMAT_JPG,
-                        enabled = !saving,
+                        enabled = !locked,
                         onClick = { format = CropCompressor.FORMAT_JPG },
                         modifier = Modifier.weight(1f),
                     )
@@ -269,7 +272,7 @@ fun CropCompressScreen(
                             value = quality.toFloat(),
                             onValueChange = { quality = it.roundToInt() },
                             valueRange = 10f..100f,
-                            enabled = !saving,
+                            enabled = !locked,
                             modifier = Modifier.fillMaxWidth(),
                         )
                         Text(
@@ -316,30 +319,69 @@ fun CropCompressScreen(
                     Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                 }
                 Spacer(Modifier.height(2.dp))
-                Button(
-                    onClick = {
-                        if (!saving) {
-                            saving = true
-                            error = null
-                            scope.launch {
-                                vm.saveCropCompressToAlbum(photo, crop, format, quality, scalePercent)
-                                    .onSuccess {
-                                        saving = false
-                                        Toast.makeText(context, "已保存到相册 Pictures/CangTu", Toast.LENGTH_LONG).show()
-                                        // 媒体库已扫描完成，再触发应用内增量扫描，让新图立即出现在首页列表
-                                        vm.startAnalysis()
-                                        onClose()
-                                    }
-                                    .onFailure {
-                                        saving = false
-                                        error = "保存失败：${it.message ?: it.javaClass.simpleName}"
-                                    }
-                            }
+                val saveEnabled = !locked && pixelRect != null
+                val saveToGallery: () -> Unit = {
+                    if (!locked) {
+                        saving = true
+                        error = null
+                        scope.launch {
+                            vm.saveCropCompressToAlbum(photo, crop, format, quality, scalePercent)
+                                .onSuccess {
+                                    saving = false
+                                    Toast.makeText(context, "已保存到相册 Pictures/CangTu", Toast.LENGTH_LONG).show()
+                                    // 媒体库已扫描完成，再触发应用内增量扫描，让新图立即出现在首页列表
+                                    vm.startAnalysis()
+                                    onClose()
+                                }
+                                .onFailure {
+                                    saving = false
+                                    error = "保存失败：${it.message ?: it.javaClass.simpleName}"
+                                }
                         }
-                    },
-                    enabled = !saving && pixelRect != null,
-                    modifier = Modifier.fillMaxWidth().height(48.dp),
-                ) { Text(if (saving) "保存中…" else "保存到相册", style = MaterialTheme.typography.titleSmall) }
+                    }
+                }
+                val saveToPrivacy: () -> Unit = {
+                    val target = privacyTarget
+                    if (target != null && !locked) {
+                        savingToPrivacy = true
+                        error = null
+                        scope.launch {
+                            vm.saveCropCompressToPrivacyAlbum(photo, crop, format, quality, scalePercent, target)
+                                .onSuccess {
+                                    savingToPrivacy = false
+                                    Toast.makeText(context, "已保存到隐私相册", Toast.LENGTH_LONG).show()
+                                    onClose()
+                                }
+                                .onFailure {
+                                    savingToPrivacy = false
+                                    error = "保存失败：${it.message ?: it.javaClass.simpleName}"
+                                }
+                        }
+                    }
+                }
+                if (privacyTarget != null) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Button(
+                            onClick = saveToGallery,
+                            enabled = saveEnabled,
+                            modifier = Modifier.weight(1f).height(48.dp),
+                        ) { Text(if (saving) "保存中…" else "保存到相册", style = MaterialTheme.typography.titleSmall) }
+                        Button(
+                            onClick = saveToPrivacy,
+                            enabled = saveEnabled,
+                            modifier = Modifier.weight(1f).height(48.dp),
+                        ) { Text(if (savingToPrivacy) "保存中…" else "保存到隐私相册", style = MaterialTheme.typography.titleSmall) }
+                    }
+                } else {
+                    Button(
+                        onClick = saveToGallery,
+                        enabled = saveEnabled,
+                        modifier = Modifier.fillMaxWidth().height(48.dp),
+                    ) { Text(if (saving) "保存中…" else "保存到相册", style = MaterialTheme.typography.titleSmall) }
+                }
                 Spacer(Modifier.height(8.dp))
             }
         }

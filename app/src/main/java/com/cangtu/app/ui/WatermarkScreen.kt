@@ -76,6 +76,8 @@ fun WatermarkScreen(
     photo: PhotoEntity,
     vm: AlbumViewModel,
     onClose: () -> Unit,
+    /** 从隐私相册进入时非空：结果页额外提供「保存到隐私相册」 */
+    privacyTarget: PrivacySaveTarget? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -88,6 +90,7 @@ fun WatermarkScreen(
     var result by remember { mutableStateOf<WatermarkResult?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var saving by remember { mutableStateOf(false) }
+    var savingToPrivacy by remember { mutableStateOf(false) }
     var cancelling by remember { mutableStateOf(false) }
     val cancelFlag = remember { AtomicBoolean(false) }
     var dragStart by remember { mutableStateOf<Pair<Float, Float>?>(null) }
@@ -128,7 +131,7 @@ fun WatermarkScreen(
         stage = WmStage.SETTINGS
     }
 
-    val locked = saving
+    val locked = saving || savingToPrivacy
     val handleBack: () -> Unit = {
         if (!locked) {
             when (stage) {
@@ -156,7 +159,7 @@ fun WatermarkScreen(
                     .padding(horizontal = 4.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                IconButton(onClick = handleBack, enabled = !saving) {
+                IconButton(onClick = handleBack, enabled = !locked) {
                     Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
                 }
                 Text("去水印", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
@@ -235,10 +238,12 @@ fun WatermarkScreen(
                             photoUri = photo.uri,
                             result = res,
                             saving = saving,
+                            savingToPrivacy = savingToPrivacy,
+                            canSavePrivacy = privacyTarget != null,
                             error = error,
-                            onDiscard = { if (!saving) discardResult() },
+                            onDiscard = { if (!saving && !savingToPrivacy) discardResult() },
                             onSave = {
-                                if (!saving) {
+                                if (!saving && !savingToPrivacy) {
                                     saving = true
                                     error = null
                                     scope.launch {
@@ -252,6 +257,25 @@ fun WatermarkScreen(
                                             }
                                             .onFailure {
                                                 saving = false
+                                                error = "保存失败：${it.message ?: it.javaClass.simpleName}"
+                                            }
+                                    }
+                                }
+                            },
+                            onSavePrivacy = {
+                                val target = privacyTarget
+                                if (target != null && !saving && !savingToPrivacy) {
+                                    savingToPrivacy = true
+                                    error = null
+                                    scope.launch {
+                                        vm.saveWatermarkResultToPrivacyAlbum(photo, res, target)
+                                            .onSuccess {
+                                                savingToPrivacy = false
+                                                Toast.makeText(context, "已保存到隐私相册", Toast.LENGTH_LONG).show()
+                                                onClose()
+                                            }
+                                            .onFailure {
+                                                savingToPrivacy = false
                                                 error = "保存失败：${it.message ?: it.javaClass.simpleName}"
                                             }
                                     }
@@ -431,10 +455,14 @@ private fun WatermarkResultContent(
     photoUri: String,
     result: WatermarkResult,
     saving: Boolean,
+    savingToPrivacy: Boolean,
+    canSavePrivacy: Boolean,
     error: String?,
     onDiscard: () -> Unit,
     onSave: () -> Unit,
+    onSavePrivacy: () -> Unit,
 ) {
+    val busy = saving || savingToPrivacy
     Column(modifier = Modifier.fillMaxSize()) {
         BeforeAfterCompare(
             originalModel = photoUri,
@@ -458,19 +486,27 @@ private fun WatermarkResultContent(
                 Text(error, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
             }
             Row(
-                modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                modifier = Modifier.fillMaxWidth().padding(top = 12.dp, bottom = if (canSavePrivacy) 4.dp else 12.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 OutlinedButton(
                     onClick = onDiscard,
-                    enabled = !saving,
+                    enabled = !busy,
                     modifier = Modifier.weight(1f).height(46.dp),
                 ) { Text("丢弃结果") }
                 Button(
                     onClick = onSave,
-                    enabled = !saving,
+                    enabled = !busy,
                     modifier = Modifier.weight(1f).height(46.dp),
                 ) { Text(if (saving) "保存中…" else "保存到相册") }
+            }
+            if (canSavePrivacy) {
+                Button(
+                    onClick = onSavePrivacy,
+                    enabled = !busy,
+                    modifier = Modifier.fillMaxWidth().height(46.dp),
+                ) { Text(if (savingToPrivacy) "保存中…" else "保存到隐私相册") }
+                Spacer(Modifier.height(10.dp))
             }
         }
     }
